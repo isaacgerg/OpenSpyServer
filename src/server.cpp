@@ -1,4 +1,4 @@
-// OpenSpyServer: streams a radio's whole band to network clients as compactly coded IQ.
+// OpenSpyServer: streams the full IQ band of an Airspy HF+ to network clients, compressed.
 //
 // Three threads. The radio's own thread hands samples to the Blocker, which cuts them into blocks. The coding thread
 // (Pipeline) estimates the noise floor, chooses the step and codes each block once, for all clients. The network
@@ -703,18 +703,18 @@ int Server::run()
 void usage()
 {
     std::printf(
-        "OpenSpyServer %s: streams a radio's whole band to network clients as compactly coded IQ.\n\n"
-        "  --port N             TCP port to listen on (default %d; 0 = any, printed as 'listening on N')\n"
-        "  --bind ADDRESS       IPv4 address to listen on (default 0.0.0.0, every interface)\n"
-        "  --device NAME        airspyhf (default) or sim (a simulated radio; sim:overrun=N to lose samples)\n"
-        "  --serial HEX         which Airspy HF+ when there are several (default: the first found)\n"
-        "  --rate N             samples a second until a client chooses (default 768000)\n"
-        "  --centre HZ          centre frequency until a client chooses (default 7200000)\n"
-        "  --quality Q          floor:N = step N dB below the noise floor's sigma (default floor:6), or bits:N\n"
-        "  --buffer-seconds S   how much of the stream may wait for a slow client before it is left out (default 5)\n"
-        "  --max-clients N      (default 4; the first connected controls the radio)\n"
-        "  --settle-ms N        samples thrown away after a retune while the radio settles (default 100)\n"
-        "  --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    told to clients\n"
+        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+ to network clients, compressed.\n\n"
+        "  --port N             TCP port (default %d; 0 picks a free one and prints 'listening on N')\n"
+        "  --bind ADDRESS       IPv4 address to listen on (default 0.0.0.0 = all interfaces)\n"
+        "  --device NAME        airspyhf (default), or sim for a simulated radio\n"
+        "  --serial HEX         which Airspy HF+ to use if there are several (default: the first one found)\n"
+        "  --rate N             sample rate until a client picks one (default 768000)\n"
+        "  --centre HZ          centre frequency until a client picks one (default 7200000)\n"
+        "  --quality Q          floor:N (round N dB below the noise floor; default floor:6) or bits:N (fixed N-bit samples)\n"
+        "  --buffer-seconds S   how much to queue for a slow client before dropping samples (default 5)\n"
+        "  --max-clients N      default 4; the first to connect controls the radio\n"
+        "  --settle-ms N        samples to discard after a retune while the radio settles (default 100)\n"
+        "  --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    station details passed on to clients\n"
         "  --version  --help\n",
         Version, DefaultPort);
 }

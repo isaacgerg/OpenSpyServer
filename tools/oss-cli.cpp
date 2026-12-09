@@ -14,14 +14,15 @@ using namespace std::chrono;
 static void usage()
 {
     std::printf(
-        "oss-cli HOST[:PORT] [options]\n\n"
-        "  --rate N          samples a second (one of the radio's rates)\n"
+        "oss-cli HOST[:PORT] [options]\n"
+        "Connects to an OpenSpyServer, streams for a while, and reports how the stream did.\n\n"
+        "  --rate N          sample rate (must be one the radio supports)\n"
         "  --centre HZ       centre frequency\n"
-        "  --quality Q       floor:N (step N dB below the noise floor's sigma) or bits:N\n"
-        "  --att DB          attenuator        --agc 0|1    the radio's AGC        --lna 0|1    preamplifier\n"
-        "  --seconds S       how long to stream (default 10; 0 = only show the server's Info and State)\n"
-        "  --out FILE        save the samples: 32-bit float I, Q pairs (.cf32)\n"
-        "  --quiet           only the summary line\n");
+        "  --quality Q       floor:N (round N dB below the noise floor) or bits:N (fixed N-bit samples)\n"
+        "  --att DB          attenuator        --agc 0|1    radio AGC        --lna 0|1    preamp\n"
+        "  --seconds S       how long to stream (default 10; 0 just prints the server's Info and State)\n"
+        "  --out FILE        save the samples as 32-bit float I/Q pairs (.cf32)\n"
+        "  --quiet           print only the summary line\n");
 }
 
 static std::string field(const oss::Fields& f, const char* key) { auto* v = oss::find(f, key); return v ? *v : std::string(); }

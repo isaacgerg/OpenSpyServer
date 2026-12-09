@@ -1,6 +1,6 @@
 #pragma once
-// The OpenSpyServer protocol, version 1: message framing, the IQ block header, and the key=value text that every
-// other message carries. docs/PROTOCOL.md is the description; this is the reference implementation of it.
+// OpenSpyServer protocol, version 1: message framing, the IQ block header, and the key=value text used by every
+// other message. docs/PROTOCOL.md is the specification and this is the reference implementation.
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -15,17 +15,17 @@ constexpr int ProtocolVersion = 1;
 constexpr uint16_t DefaultPort = 5556;
 
 enum class Msg : uint8_t {
-    Info = 1,      ///< server: what the server and its radio are (text)
-    State = 2,     ///< server: the settings a numbered epoch of blocks was received with (text)
+    Info = 1,      ///< server: describes the server and the radio (text)
+    State = 2,     ///< server: the radio settings for one epoch (text)
     Iq = 3,        ///< server: a block of samples (IqHeader, then the coded samples)
-    Status = 4,    ///< server: once a second, how the stream and the machine are doing (text)
-    Notice = 5,    ///< server: something the user should read (text: level, text)
-    Dropped = 6,   ///< server: samples that were left out for this client (DropNotice)
+    Status = 4,    ///< server: stream and machine health, once a second (text)
+    Notice = 5,    ///< server: a message to show to the user (text: level, text)
+    Dropped = 6,   ///< server: which samples were skipped for this client (DropNotice)
     Set = 16,      ///< client: settings to change (text)
 };
 
 constexpr size_t MsgHeaderSize = 8;
-constexpr uint32_t MaxPayload = 4u << 20;      ///< no message is larger; a header that claims more is not ours
+constexpr uint32_t MaxPayload = 4u << 20;      ///< a header claiming more than this is not this protocol
 
 struct MsgHeader { Msg type; uint32_t length; };
 enum class Parse { Ok, NeedMore, Bad };
@@ -33,7 +33,7 @@ enum class Parse { Ok, NeedMore, Bad };
 /// 'O' 'S' type 0 length(u32, little-endian)
 void writeMsgHeader(uint8_t* p, Msg type, uint32_t length);
 Parse readMsgHeader(const uint8_t* p, size_t n, MsgHeader& h);
-/// A whole message: the header and then the payload.
+/// Builds a complete message: header followed by payload.
 std::vector<uint8_t> message(Msg type, const void* payload, size_t n);
 
 // ---- text messages ----
@@ -42,53 +42,53 @@ using Fields = std::vector<std::pair<std::string, std::string>>;
 std::string encodeFields(const Fields& f);
 /// Lines without '=' and empty lines are skipped; the value is everything after the first '='.
 Fields parseFields(std::string_view text);
-/// The value of the last field with this key; nullptr when there is none.
+/// Returns the value of the last field with this key, or nullptr if there isn't one.
 const std::string* find(const Fields& f, std::string_view key);
 std::vector<uint8_t> textMessage(Msg type, const Fields& f);
 
 // ---- IQ blocks ----
-constexpr uint8_t CodecRice = 1;            ///< the samples themselves, rounded to the step and Rice coded
-constexpr uint8_t CodecTransformRice = 2;   ///< Fourier transforms of the block's samples, rounded to the step and Rice coded
-/// The block is transformed in consecutive pieces of 2^transformLog2 samples (IqHeader), a whole number of them.
+constexpr uint8_t CodecRice = 1;            ///< samples rounded to the step, then Rice coded
+constexpr uint8_t CodecTransformRice = 2;   ///< the block's DFT rounded to the step, then Rice coded
+/// A block is transformed in consecutive pieces of 2^transformLog2 samples (see IqHeader).
 constexpr uint8_t MinTransformLog2 = 8, MaxTransformLog2 = 16, PreferredTransformLog2 = 11;
-/// How encodeIq codes a block. Auto: whichever of the two comes out smaller (the transform where carriers and
-/// narrow signals stand over the noise, the samples where there are sharp pulses), judged before coding.
+/// Which codec encodeIq uses. Auto picks whichever gives the smaller block: usually the transform when carriers
+/// and narrowband signals dominate, and samples when the band is full of sharp impulses.
 enum class Coding { Auto, Samples, Transform };
 enum IqFlags : uint8_t {
-    IqGap = 1,             ///< this block does not follow on from the one before it (samples lost, a retune, a restart)
-    IqDeviceOverrun = 2,   ///< the radio itself lost samples just before this block (lostBefore says how many)
+    IqGap = 1,             ///< there is a gap before this block (lost samples, a retune or a restart)
+    IqDeviceOverrun = 2,   ///< the radio lost samples just before this block (lostBefore has the count)
 };
 
 struct IqHeader {
-    uint64_t sampleIndex = 0;   ///< index of the first sample since the stream started at this rate; lost samples are counted
-    int64_t timeNs = 0;         ///< when the first sample was received: nanoseconds since 1970 UTC by the server's clock
-    uint32_t epoch = 0;         ///< which State message's settings these samples were received with
-    uint32_t count = 0;         ///< samples in the block
-    float step = 0;             ///< a sample is (I + jQ) * step, full scale being 1.0
-    float floorDb = 0;          ///< the band's noise floor: power of one sample of it, dB below full scale
-    uint32_t clipped = 0;       ///< samples in the block at or beyond full scale
-    uint32_t lostBefore = 0;    ///< samples the radio lost immediately before this block
+    uint64_t sampleIndex = 0;   ///< index of the first sample, counted from the start of the stream at this rate (lost samples included)
+    int64_t timeNs = 0;         ///< time the first sample was received: ns since 1970 UTC, server clock
+    uint32_t epoch = 0;         ///< epoch number of the State message these samples belong to
+    uint32_t count = 0;         ///< number of samples in the block
+    float step = 0;             ///< a decoded sample is (I + jQ) * step; full scale is 1.0
+    float floorDb = 0;          ///< noise floor of the band: power of one complex noise sample, dB relative to full scale
+    uint32_t clipped = 0;       ///< number of samples at or above full scale
+    uint32_t lostBefore = 0;    ///< number of samples the radio lost just before this block
     uint8_t codec = CodecRice;
     uint8_t flags = 0;
-    uint8_t transformLog2 = 0;  ///< CodecTransformRice: each transform is of 2^this samples
+    uint8_t transformLog2 = 0;  ///< CodecTransformRice only: log2 of the transform size
 };
 constexpr size_t IqHeaderSize = 48;
 void writeIqHeader(uint8_t* p, const IqHeader& h);
 bool readIqHeader(const uint8_t* p, size_t n, IqHeader& h);
 
-/// A whole Iq message for x[0..h.count), rounded to h.step and coded (h.codec and h.transformLog2 are set by this).
-/// A block that cannot be transformed (not a whole number of pieces of 256 samples or more) is coded as samples.
+/// Builds a complete Iq message from x[0..h.count), rounded to h.step. Sets h.codec and h.transformLog2 itself.
+/// A block that can't be split into whole pieces of at least 256 samples is always coded as samples.
 std::vector<uint8_t> encodeIq(const IqHeader& h, const cfloat* x, Coding coding = Coding::Auto);
-/// From an Iq message's payload. false when it is malformed. Never reads outside payload[0..n).
+/// Decodes an Iq message payload. Returns false if it is malformed. Never reads outside payload[0..n).
 bool decodeIq(const uint8_t* payload, size_t n, IqHeader& h, std::vector<cfloat>& samples);
-/// The most samples a block may hold.
+/// Maximum number of samples in a block.
 constexpr uint32_t MaxBlockSamples = 1u << 18;
 
-// ---- samples left out ----
-enum DropCause : uint8_t { DropQueue = 1 };   ///< this client did not take the stream as fast as it was produced
+// ---- dropped samples ----
+enum DropCause : uint8_t { DropQueue = 1 };   ///< this client's queue filled up
 struct DropNotice {
-    uint64_t firstIndex = 0;    ///< the first sample left out
-    uint64_t count = 0;         ///< how many
+    uint64_t firstIndex = 0;    ///< index of the first skipped sample
+    uint64_t count = 0;         ///< number of samples skipped
     uint32_t epoch = 0;
     uint8_t cause = DropQueue;
 };

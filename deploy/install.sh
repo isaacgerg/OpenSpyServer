@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs the built server as a systemd service. Run from the build directory, on the machine with the radio:
-#     sh ../deploy/install.sh        (asks sudo for the copying and for systemctl)
+# Installs the server as a systemd service. Run it from the build directory on the machine with the radio:
+#     sh ../deploy/install.sh        (uses sudo to copy files and call systemctl)
 set -e
 here=$(dirname "$0")
 [ -x ./openspyserver ] || { echo "run this from the build directory, after building"; exit 1; }

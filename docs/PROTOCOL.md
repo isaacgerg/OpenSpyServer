@@ -1,211 +1,214 @@
-# The OpenSpyServer protocol, version 1
+# OpenSpyServer protocol, version 1
 
-One TCP connection carries everything. The server listens on port 5556 unless told otherwise. All numbers are
-little-endian. `include/oss/protocol.h` and `include/oss/codec.h` are the reference implementation of this document,
-and depend on nothing but the C++ standard library.
+Everything goes over a single TCP connection. The default port is 5556. All integers and floats are little-endian.
 
-## Messages
+`include/oss/protocol.h` and `include/oss/codec.h` are the reference implementation. They only need the C++ standard
+library, so you can drop them into a client as they are.
 
-Every message, in either direction, is an 8-byte header followed by a payload:
+## Message format
 
-| Offset | Size | Field                                             |
-|-------:|-----:|---------------------------------------------------|
-| 0      | 1    | `'O'` (0x4F)                                      |
-| 1      | 1    | `'S'` (0x53)                                      |
-| 2      | 1    | message type                                      |
-| 3      | 1    | 0 (reserved: a receiver ignores it)               |
-| 4      | 4    | payload length in bytes (at most 4 MiB = 4194304) |
+Every message in either direction is an 8-byte header followed by a payload.
 
-A header that does not start with `OS`, or claims a longer payload, is not this protocol: the receiver of it closes
-the connection.
+| Offset | Size | Field                                         |
+|-------:|-----:|-----------------------------------------------|
+| 0      | 1    | `'O'` (0x4F)                                  |
+| 1      | 1    | `'S'` (0x53)                                  |
+| 2      | 1    | Message type                                  |
+| 3      | 1    | Reserved. Send 0, ignore on receive           |
+| 4      | 4    | Payload length in bytes (max 4 MiB = 4194304) |
 
-| Type | Name    | From   | Payload                                               |
-|-----:|---------|--------|-------------------------------------------------------|
-| 1    | Info    | server | text: what the server and its radio are               |
-| 2    | State   | server | text: the settings of one numbered epoch of blocks    |
-| 3    | Iq      | server | a block of samples (binary, below)                    |
-| 4    | Status  | server | text: once a second, how stream and machine are doing |
-| 5    | Notice  | server | text: something the user should read                  |
-| 6    | Dropped | server | samples that were left out for this client (binary)   |
-| 16   | Set     | client | text: settings to change                              |
+If a header doesn't start with `OS`, or its length is over the maximum, the other end isn't speaking this protocol:
+close the connection.
 
-A receiver ignores message types it does not know, and fields it does not know in text messages.
+| Type | Name    | Sent by | Payload                                             |
+|-----:|---------|---------|-----------------------------------------------------|
+| 1    | Info    | server  | Text. Describes the server and the radio            |
+| 2    | State   | server  | Text. The radio settings for one epoch              |
+| 3    | Iq      | server  | Binary. A block of samples                          |
+| 4    | Status  | server  | Text. Stream and machine health, once a second      |
+| 5    | Notice  | server  | Text. A message meant to be shown to the user       |
+| 6    | Dropped | server  | Binary. Which samples were skipped for this client  |
+| 16   | Set     | client  | Text. Settings to change                            |
 
-Text payloads are UTF-8 lines of `key=value`, each ended by a newline (`\n`). Keys are lower-case letters, digits and
-underscores. A value runs to the end of its line.
+Ignore message types you don't recognise, and ignore keys you don't recognise in text messages. That is how the
+protocol will grow.
 
-## The conversation
+Text payloads are UTF-8, one `key=value` per line, each line ending in `\n`. Keys are lower-case letters, digits and
+underscores. The value is everything after the first `=` up to the end of the line.
 
-1. The client connects. The server sends **Info**, then **State**.
-2. The client sends **Set** messages whenever it likes. `streaming=1` asks for the samples.
-3. While a client is streaming it receives **Iq** blocks, a **State** before the first block of every epoch, **Status**
-   once a second, and **Dropped** and **Notice** when there is something to say.
+## Session flow
 
-The first client connected controls the radio (`control=1` in its State). Others can listen (they get the same
-blocks) but their requests to change the radio are answered with a warning Notice. When the controlling client
-leaves, the client that has been connected longest takes control, and is sent a State that says so.
+1. The client connects. The server sends **Info** and then **State**.
+2. The client sends **Set** whenever it wants to change something. `streaming=1` starts the samples.
+3. While streaming, the client receives **Iq** blocks, a **State** before the first block of each new epoch,
+   a **Status** every second, and **Dropped** or **Notice** when there is something to report.
 
-The server opens the radio only while at least one client is streaming, and lets go of it when none is.
+The first client to connect controls the radio (its State has `control=1`). Other clients receive the same blocks
+but can't change the radio; if they try, they get a warning Notice. When the controlling client disconnects, control
+passes to the client that has been connected longest, and it gets a new State saying so.
+
+The server only opens the radio while at least one client is streaming.
 
 ## Set (client to server)
 
-| Key         | Value                                                                              |
-|-------------|------------------------------------------------------------------------------------|
-| `name`      | what the client calls itself (for the server's log; at most 64 characters)         |
-| `streaming` | `1` to receive samples, `0` to stop                                                |
-| `centre_hz` | centre frequency of the band, Hz (within `min_hz`..`max_hz` of Info)               |
-| `rate`      | samples a second: one of `rates` of Info                                           |
-| `att_db`    | the radio's attenuator, dB: one of `att_db` of Info                                |
-| `agc`       | `1`/`0`: the radio's own automatic gain                                            |
-| `lna`       | `1`/`0`: the radio's preamplifier                                                  |
-| `quality`   | `floor:N` or `bits:N` (below)                                                      |
-| `coding`    | `auto` (default), `samples` or `transform` (below)                                 |
+| Key         | Value                                                                |
+|-------------|----------------------------------------------------------------------|
+| `name`      | A name for this client, used in the server's log (up to 64 chars)    |
+| `streaming` | `1` to start receiving samples, `0` to stop                          |
+| `centre_hz` | Centre frequency in Hz, between `min_hz` and `max_hz` from Info      |
+| `rate`      | Sample rate in samples per second. Must be one of `rates` from Info  |
+| `att_db`    | Attenuator setting in dB. Must be one of `att_db` from Info          |
+| `agc`       | `1` or `0`: the radio's own AGC                                      |
+| `lna`       | `1` or `0`: the radio's preamp                                       |
+| `quality`   | `floor:N` or `bits:N`, see below                                     |
+| `coding`    | `auto` (default), `samples` or `transform`, see below                |
 
-Any number of keys may be in one message; they are applied together. A value that cannot be is refused with a warning
-Notice, and the rest of the message is still applied.
+A message can carry any number of keys and they are applied together. If one value is invalid the server sends a
+warning Notice for it and still applies the rest.
 
 ### Quality
 
-Samples are rounded to a step before they are coded. Rounding to a step adds noise of step²/12 to I and to Q.
+Before samples are coded they are rounded to a step size. Rounding adds noise with a power of step²/12 to each of I
+and Q.
 
-* `floor:N` (N from −6 to 40; the default is `floor:6`): the step is N dB below the standard deviation of the band's
-  own noise in I (or Q). The server measures that noise floor continuously. `floor:0` adds 0.35 dB to the band's noise
-  floor, `floor:6` adds 0.09 dB, `floor:12` adds 0.02 dB. The step follows the floor, so a quiet band and a noisy one
-  cost about the same number of bits.
-* `bits:N` (N from 4 to 24): the step is fixed at 2^(1−N) of full scale, whatever the band holds: `bits:16` is the
-  step of 16-bit samples (1/32768), `bits:12` of 12-bit samples. These are always coded as samples.
+* `floor:N`, with N from −6 to 40 (default `floor:6`). The step is set N dB below the standard deviation of the
+  band's noise in I (or Q). The server measures the noise floor continuously and the step follows it, so a quiet
+  band and a noisy band cost about the same number of bits. `floor:0` raises the noise floor by 0.35 dB, `floor:6`
+  by 0.09 dB and `floor:12` by 0.02 dB.
+* `bits:N`, with N from 4 to 24. The step is fixed at 2^(1−N) of full scale, regardless of the band. `bits:16` is
+  the step of ordinary 16-bit samples (1/32768) and `bits:12` that of 12-bit samples. These always use codec 1.
 
 ## Info (server to client)
 
-| Key              | Value                                                                  |
-|------------------|------------------------------------------------------------------------|
-| `protocol`       | `1`                                                                    |
-| `server`         | the server's name and version                                          |
-| `device`         | the radio                                                              |
-| `serial`, `firmware`, `library` | of the radio and of the library that drives it          |
-| `rates`          | the rates it offers, samples a second, separated by commas             |
-| `min_hz`, `max_hz` | the centre frequencies it can be tuned to                            |
-| `att_db`         | the attenuator's settings, dB, separated by commas                     |
-| `agc`, `lna`     | `1` when the radio has one                                             |
-| `buffer_seconds` | how much of the stream the server keeps waiting for a slow client      |
-| `station`, `antenna`, `latitude`, `longitude` | as the server's owner described the station, when they did |
+| Key                             | Value                                                         |
+|---------------------------------|---------------------------------------------------------------|
+| `protocol`                      | `1`                                                           |
+| `server`                        | Server name and version                                       |
+| `device`                        | Radio model                                                   |
+| `serial`, `firmware`, `library` | The radio's serial number and firmware, and the driver library version |
+| `rates`                         | Supported sample rates, comma-separated                       |
+| `min_hz`, `max_hz`              | Tuning range for the centre frequency                         |
+| `att_db`                        | Supported attenuator settings in dB, comma-separated          |
+| `agc`, `lna`                    | `1` if the radio has that feature                             |
+| `buffer_seconds`                | How many seconds of stream the server will hold for a slow client |
+| `station`, `antenna`, `latitude`, `longitude` | Optional. Whatever the server was started with  |
 
 ## State (server to client)
 
-| Key             | Value                                                                                |
-|-----------------|--------------------------------------------------------------------------------------|
-| `epoch`         | the number Iq blocks received with these settings carry                              |
-| `stream`        | a number that changes when the sample count starts again from 0 (a new rate)         |
-| `centre_hz`, `rate`, `att_db`, `agc`, `lna`, `quality`, `coding` | the settings                        |
-| `control`       | `1` when this client controls the radio                                              |
-| `block_samples` | samples in a block at this rate                                                      |
+| Key             | Value                                                                  |
+|-----------------|------------------------------------------------------------------------|
+| `epoch`         | Epoch number. Iq blocks received with these settings carry the same number |
+| `stream`        | Changes whenever the sample index restarts from 0 (a rate change)      |
+| `centre_hz`, `rate`, `att_db`, `agc`, `lna`, `quality`, `coding` | The current settings  |
+| `control`       | `1` if this client controls the radio                                  |
+| `block_samples` | Number of samples per block at this rate                               |
 
-Every change of the radio's settings starts a new epoch. A streaming client is always sent the State of an epoch
-before that epoch's first block, so a block's centre frequency and rate are known exactly: they are those of the
-State with the block's epoch number. Blocks of the previous epoch that were already on their way arrive first, and
-still belong to the previous settings.
+Every change to the radio's settings starts a new epoch. A streaming client always receives the State for an epoch
+before the first block of that epoch, so the centre frequency and rate of any block are known exactly: look up the
+State with the block's epoch number. Blocks from the previous epoch that were already in flight arrive first and
+still belong to the old settings.
 
-After a retune the server sets aside the samples the radio delivers while it settles (100 ms unless the server was
-started with another `--settle-ms`). They are counted in the sample index, and the first block after them is flagged
-as following a gap. A change of rate starts the sample index again from 0.
+After a retune the server discards the samples the radio produces while it settles (100 ms by default, set with
+`--settle-ms`). Those samples still count in the sample index, and the first block after them has the gap flag set.
+A rate change restarts the sample index from 0.
 
 ## Iq (server to client)
 
-A 48-byte header, then the coded samples.
+A 48-byte header followed by the coded samples.
 
-| Offset | Size | Type | Field                                                                              |
-|-------:|-----:|------|------------------------------------------------------------------------------------|
-| 0      | 8    | u64  | index of the block's first sample, counted since the stream started at this rate; samples lost anywhere are counted |
-| 8      | 8    | i64  | when the first sample was received: nanoseconds since 1970-01-01 UTC, by the server's clock |
-| 16     | 4    | u32  | epoch                                                                              |
-| 20     | 4    | u32  | number of samples in the block (at most 262144)                                    |
-| 24     | 4    | f32  | step: a sample is (I + jQ) × step, full scale being 1.0                            |
-| 28     | 4    | f32  | the band's noise floor: power of one complex sample of it, dB relative to full scale |
-| 32     | 4    | u32  | samples in the block at or beyond full scale (the radio was overloaded)            |
-| 36     | 4    | u32  | samples the radio lost immediately before this block                               |
-| 40     | 1    | u8   | codec: 1 samples, 2 transform                                                      |
-| 41     | 1    | u8   | flags: 1 this block does not follow on from the one before it; 2 the radio itself lost samples just before it |
-| 42     | 1    | u8   | codec 2: log2 of the transform size                                                |
-| 43     | 5    |      | 0                                                                                  |
+| Offset | Size | Type | Field                                                                           |
+|-------:|-----:|------|---------------------------------------------------------------------------------|
+| 0      | 8    | u64  | Index of the first sample in the block, counted from the start of the stream at this rate. Lost and skipped samples are included in the count |
+| 8      | 8    | i64  | Time the first sample was received, in nanoseconds since 1970-01-01 UTC, from the server's clock |
+| 16     | 4    | u32  | Epoch                                                                           |
+| 20     | 4    | u32  | Number of samples in the block (max 262144)                                     |
+| 24     | 4    | f32  | Step. A decoded sample is (I + jQ) × step, where full scale is 1.0              |
+| 28     | 4    | f32  | Noise floor of the band: power of one complex sample of noise, in dB relative to full scale |
+| 32     | 4    | u32  | Number of samples in the block at or above full scale (the radio was overloaded) |
+| 36     | 4    | u32  | Number of samples the radio lost immediately before this block                  |
+| 40     | 1    | u8   | Codec: 1 = samples, 2 = transform                                               |
+| 41     | 1    | u8   | Flags. Bit 0: there is a gap before this block. Bit 1: the radio lost samples just before it |
+| 42     | 1    | u8   | Codec 2 only: log2 of the transform size                                        |
+| 43     | 5    |      | Reserved, 0                                                                     |
 
-The block size is the smallest power of two that is at least a hundredth of a second of samples.
+The block size is the smallest power of two that covers at least 10 ms of samples.
 
 ### Codec 1: samples
 
-The integers `round(I / step)`, `round(Q / step)` of each sample in turn (2 × count integers, each rounded to
-the nearest), Rice coded as below. The receiver multiplies by the step.
+For each sample in order, the two integers `round(I / step)` and `round(Q / step)`, giving 2 × count integers,
+Rice coded as described below. To decode, multiply by the step.
 
 ### Codec 2: transform
 
-The block is cut into consecutive pieces of N = 2^(byte 42) samples (N from 256 to 65536; the count is a whole number
-of pieces). Each piece is transformed:
+The block is split into consecutive pieces of N = 2^(byte 42) samples. N is between 256 and 65536, and the sample
+count is always a whole number of pieces. Each piece is transformed with a scaled DFT:
 
     X[k] = (1/√N) · Σ x[n] · e^(−2πj·k·n/N),   k = 0 .. N−1
 
-and the integers `round(Re X[k] / step)`, `round(Im X[k] / step)` are coded, piece after piece, k from 0 up, as one
-run of 2 × count integers in the same Rice code. The receiver multiplies by the step and transforms back:
+Then `round(Re X[k] / step)` and `round(Im X[k] / step)` are coded for k = 0 to N−1, one piece after another, as a
+single run of 2 × count integers with the same Rice code. To decode, multiply by the step and apply the inverse:
 
     x[n] = (1/√N) · Σ X[k] · e^(+2πj·k·n/N)
 
-With this scaling, rounding the transform to the step adds exactly the noise that rounding the samples to it would,
-spread evenly over the piece. What is gained is that a carrier or a narrow signal standing far over the noise costs
-its many bits in a few numbers only, instead of in every sample. With `coding=auto` the server codes each block the
-way that comes out smaller: on short-wave bands that is the transform nearly always; a band of sharp pulses is
-smaller as samples.
+Because of the 1/√N scaling, rounding in the frequency domain adds exactly the same noise power as rounding the
+samples would, spread evenly over the piece. The benefit is that a strong carrier or narrowband signal puts its large
+values into a few bins instead of into every sample. With `coding=auto` the server picks whichever codec gives the
+smaller block. On HF that is nearly always the transform; a band dominated by sharp impulses comes out smaller as
+samples.
 
-### The Rice code
+### Rice code
 
-The integers are coded in chunks of 256 (the last chunk may be shorter). Bits are written most significant first; the
-last byte of the payload is filled with zero bits.
+The integers are coded in chunks of 256 (the last chunk can be shorter). Bits are written most-significant first,
+and the final byte of the payload is padded with zero bits.
 
 For each chunk:
 
-* 5 bits: the parameter k (0 to 30) for this chunk;
-* then each integer v, as u = 2v when v ≥ 0 and u = −2v − 1 when v < 0:
-  * if u >> k is less than 24: that many 1 bits, a 0 bit, then the low k bits of u;
-  * otherwise: 24 one-bits, then u as 32 bits.
+* 5 bits: the Rice parameter k for the chunk, 0 to 30.
+* Then for each integer v, first map it to unsigned: u = 2v if v ≥ 0, otherwise u = −2v − 1. Then:
+  * if (u >> k) < 24: write that many 1 bits, a 0 bit, and the low k bits of u;
+  * otherwise (escape): write 24 one-bits followed by u as a 32-bit number.
 
-An integer's magnitude is at most 2^30 − 1. The sender may choose any k; the reference encoder tries those near the
-size of the chunk's median number and takes the one that gives the fewest bits.
+Integer magnitudes are at most 2^30 − 1. An encoder can choose k however it likes. The reference encoder tries
+values near the bit length of the chunk's median and keeps the best.
 
-A receiver must check as it decodes that it stays inside the payload, and refuse a block whose count, step (not
-finite, or not above zero), codec or transform size cannot be.
+A decoder must check it never reads past the end of the payload, and must reject a block with an impossible sample
+count, step (not finite, or not positive), codec or transform size.
 
 ## Dropped (server to client)
 
-The server keeps at most `buffer_seconds` of the stream waiting for a client that is not taking it as fast as it is
-produced (a slow link, or a busy client). Beyond that it leaves out all the blocks that are waiting and not yet partly
-sent, at once, and says exactly what it left out, in the stream at the place where they would have been:
+If a client can't keep up (slow link or busy client), the server queues up to `buffer_seconds` of stream for it.
+Once the queue is over that, the server throws away every queued block that it hasn't started sending and puts a
+Dropped message in their place:
 
-| Offset | Size | Type | Field                                  |
-|-------:|-----:|------|----------------------------------------|
-| 0      | 8    | u64  | index of the first sample left out     |
-| 8      | 8    | u64  | how many samples                       |
-| 16     | 4    | u32  | epoch of the first                     |
-| 20     | 1    | u8   | cause: 1 this client's queue was full  |
-| 21     | 3    |      | 0                                      |
+| Offset | Size | Type | Field                                 |
+|-------:|-----:|------|---------------------------------------|
+| 0      | 8    | u64  | Index of the first skipped sample     |
+| 8      | 8    | u64  | Number of samples skipped             |
+| 16     | 4    | u32  | Epoch of the first skipped sample     |
+| 20     | 1    | u8   | Cause. 1 = this client's queue filled |
+| 21     | 3    |      | Reserved, 0                           |
 
-Text messages (State, Notice) are never left out. The block after a Dropped message carries the flag "does not
-follow on", and its sample index is that of the first sample after those left out.
+Text messages (State, Notice) are never dropped. The Iq block after a Dropped message has the gap flag set, and its
+sample index is the first sample after the skipped ones.
 
 ## Status (server to client, once a second while streaming)
 
-| Key                 | Value                                                                        |
-|---------------------|------------------------------------------------------------------------------|
-| `time_ns`           | the server's clock, nanoseconds since 1970 UTC                               |
-| `radio`             | `1` while the radio is delivering samples                                    |
-| `clients`           | clients connected                                                            |
-| `queue_ms`, `queue_bytes` | what is waiting on the server for this client                          |
-| `queue_dropped`, `queue_drop_events` | samples left out for this client so far, and in how many goes |
-| `radio_lost`        | samples the radio has lost since it was started                              |
-| `bits_per_sample`   | bits a complex sample is costing, lately                                     |
-| `stream_bps`, `sent_bps` | bits a second produced, and sent to this client                         |
-| `cpu_temp_c`, `throttled`, `wifi_dbm` | the machine's health, where it can say (a Raspberry Pi's throttled flags, the wireless link's level) |
-| `clock_synced`, `clock_error_us` | whether the server's clock is synchronised, and its estimated error: how far `time_ns` and the blocks' times can be trusted |
+| Key                                   | Value                                                         |
+|---------------------------------------|---------------------------------------------------------------|
+| `time_ns`                             | Server clock, nanoseconds since 1970 UTC                      |
+| `radio`                               | `1` while the radio is delivering samples                     |
+| `clients`                             | Number of connected clients                                   |
+| `queue_ms`, `queue_bytes`             | How much is queued on the server for this client              |
+| `queue_dropped`, `queue_drop_events`  | Samples skipped for this client so far, and how many times    |
+| `radio_lost`                          | Samples the radio has lost since it was started               |
+| `bits_per_sample`                     | Recent average cost of one complex sample, in bits            |
+| `stream_bps`, `sent_bps`              | Bits per second produced, and bits per second sent to this client |
+| `cpu_temp_c`, `throttled`, `wifi_dbm` | Machine health where available: CPU temperature, the Raspberry Pi throttling flags, Wi-Fi signal level |
+| `clock_synced`, `clock_error_us`      | Whether the server's clock is synchronised, and its estimated error. This tells you how far to trust `time_ns` and the block timestamps |
 
 ## Notice (server to client)
 
-| Key     | Value                           |
-|---------|---------------------------------|
-| `level` | `info`, `warning` or `error`    |
-| `text`  | a sentence for the user to read |
+| Key     | Value                            |
+|---------|----------------------------------|
+| `level` | `info`, `warning` or `error`     |
+| `text`  | One sentence to show to the user |

@@ -1,6 +1,6 @@
 #pragma once
-// The sample coder: IQ samples are rounded to whole multiples of a step, and the whole numbers are packed with an
-// adaptive Golomb-Rice code. docs/PROTOCOL.md describes the bits exactly.
+// The sample codec: IQ samples are rounded to multiples of a step size, and the resulting integers are packed with
+// an adaptive Golomb-Rice code. docs/PROTOCOL.md has the exact bit layout.
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -10,27 +10,27 @@ namespace oss {
 
 using cfloat = std::complex<float>;
 
-/// The largest magnitude a rounded sample may have; larger ones are clamped to it.
+/// Largest magnitude a quantised value can have. Anything larger is clamped.
 constexpr int32_t MaxQuantised = (1 << 30) - 1;
 
-/// Rounds each I and Q to the nearest whole multiple of step: out[2i] = I, out[2i+1] = Q (2n numbers).
-/// A sample that is not a number becomes 0.
+/// Rounds each I and Q to the nearest multiple of step. Writes 2n integers: out[2i] = I, out[2i+1] = Q.
+/// NaN samples become 0.
 void quantise(const cfloat* x, size_t n, float step, int32_t* out);
 
-/// The samples back: (q[2i] + j q[2i+1]) * step.
+/// The inverse: sample i = (q[2i] + j q[2i+1]) * step.
 void dequantise(const int32_t* q, size_t n, float step, cfloat* out);
-/// The same two for numbers held more finely (the transform's).
+/// Double-precision versions of the same two, used for transform coefficients.
 void quantise(const std::complex<double>* x, size_t n, float step, int32_t* out);
 void dequantise(const int32_t* q, size_t n, float step, std::complex<double>* out);
 
-/// Appends the Rice code of v[0..n) to out.
+/// Rice-codes v[0..n) and appends the bytes to out.
 void riceEncode(const int32_t* v, size_t n, std::vector<uint8_t>& out);
 
-/// Reads n numbers from a Rice code. false when the data ends early or is not a valid code. Never reads outside
-/// data[0..bytes), whatever the data holds.
+/// Decodes n integers. Returns false if the data is truncated or invalid. Never reads outside data[0..bytes),
+/// whatever the input contains.
 bool riceDecode(const uint8_t* data, size_t bytes, int32_t* out, size_t n);
 
-/// A fast Fourier transform of one size (a power of two), without scaling: forward is sum x[n] e^(-2 pi j k n / N).
+/// An unscaled FFT of a fixed power-of-two size. Forward computes sum x[n] e^(-2 pi j k n / N).
 class Fft {
 public:
     explicit Fft(size_t n);
