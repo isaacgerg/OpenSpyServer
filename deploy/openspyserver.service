@@ -1,0 +1,20 @@
+[Unit]
+Description=OpenSpyServer (IQ streaming server for Airspy HF+)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Any user that may open the radio's USB device (on Raspberry Pi OS: a member of plugdev).
+User=pi
+ExecStart=/opt/openspyserver/openspyserver --port 5556
+Restart=always
+RestartSec=5
+# The server needs nothing beyond the radio and the network.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target
