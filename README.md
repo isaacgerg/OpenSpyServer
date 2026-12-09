@@ -1,130 +1,178 @@
 # OpenSpyServer
 
-A small server that streams the whole band of an Airspy HF+ to programs on the network as IQ samples, in far fewer
-bits than the samples take raw, and that says of every block of samples exactly what it is.
+OpenSpyServer streams the full IQ band of an Airspy HF+ over the network, the way SpyServer does, but in a fraction
+of the bits. It was built for a radio that sits on a Raspberry Pi at the far end of a Wi-Fi link.
 
-It was written for a radio on a Raspberry Pi that is reachable only over Wi-Fi, where the stream has to fit a link
-that is lossy rather than fast, and where the program at the other end needs the raw band (not a demodulated or
-narrowed one) with no samples missing.
+It is an independent project and is not affiliated with Airspy. It uses its own protocol, so SDR# and SDR++ can't
+connect to it: you need a client that speaks it. There is a small C++ client library in this repo, and
+[the protocol is documented](docs/PROTOCOL.md).
 
-OpenSpyServer is an independent project. It is not affiliated with, or endorsed by, Airspy, and it shares no code
-and no protocol with Airspy's SpyServer: a SpyServer client cannot connect to it. It can run beside SpyServer on the
-same machine (on another port); whichever of the two has a listener holds the radio.
+## Why I wrote it
 
-## What it does differently
+My HF+ Discovery is on a Raspberry Pi 3, and the only way to reach the Pi is 2.4 GHz Wi-Fi. My receiver software
+runs on a PC and needs the whole band as raw IQ: it keeps a rolling buffer of everything the radio hears, so it can
+go back and pull a signal out after it has noticed it. A server that tunes and filters on the Pi and sends one
+narrow channel is no use for that.
 
-* **The samples are rounded to the band's own noise floor, then compressed.** The server measures the band's noise
-  floor continuously and rounds the samples to a step tied to it (by default half the noise's standard deviation,
-  which adds 0.09 dB to the floor), then entropy-codes them. Bits are not spent on describing noise more finely than
-  matters, and a quiet band costs no more than a noisy one. Where carriers and narrow signals stand over the noise,
-  blocks are coded as their Fourier transform, so a strong signal costs its bits in a few numbers and not in every
-  sample.
-* **Nothing is lost without being said.** Every block carries the index of its first sample. When a client cannot
-  take the stream as fast as it is produced, the server keeps up to five seconds of it waiting, and beyond that
-  leaves out a stretch in one piece and says exactly which samples. Samples the radio itself lost are counted too.
-* **Every block is labelled.** Its centre frequency and rate (exactly: a retune is announced in the stream before
-  the first block it applies to), the time its first sample was received, the rounding step, the noise floor, and how
-  many of its samples were at full scale.
-* **The server reports its own health** once a second: what is waiting for the client, bits per sample, the
-  processor's temperature, a Raspberry Pi's under-voltage and throttling flags, the Wi-Fi level, and whether its
-  clock is synchronised.
+SpyServer can send the whole band, but over this link it gave me three choices and I didn't like any of them:
 
-## Measured
+* **8-bit samples** fit comfortably (5.9 Mbit/s for 369 kS/s), but 8 bits is 48 dB of range. On a quiet band the
+  noise floor ends up a small fraction of one count and weak signals are rounded away, unless the client keeps
+  adjusting SpyServer's digital gain to suit the band.
+* **16-bit samples** double the traffic to 11.8 Mbit/s. On a good evening that arrives whole. On a bad afternoon
+  the same stream lost 1 to 6 % of its samples, on and off.
+* **The radio's full bandwidth** was out of reach. 1.475 MS/s needs 23.6 Mbit/s even in 8-bit, and a third of the
+  samples never arrived.
 
-One Raspberry Pi 3 B with an Airspy HF+ Discovery, on 2.4 GHz Wi-Fi (72 Mbit/s link rate, about 1 % of packets lost
-in bursts), 40 m band in the evening (the radio's AGC on), 9 December 2026:
+The link isn't slow so much as uneven. It loses about 1 % of its packets, in bursts, and each burst stalls TCP for a
+moment. The SpyServer build I measured keeps very little waiting for a client (a 512 kB send buffer, about a third
+of a second of 16-bit samples at 369 kS/s), so a stall longer than that means samples are thrown away.
 
-| Stream                                    | Mbit/s | Bits per IQ sample | Samples lost         |
-|-------------------------------------------|-------:|-------------------:|----------------------|
-| OpenSpyServer 768 kS/s, `floor:6`         | 5.4    | 7.1                | none in 5 minutes    |
-| OpenSpyServer 1.024 MS/s, `floor:6`       | 6.6    | 6.4                | none in 2 minutes    |
-| OpenSpyServer 1.475 MS/s, `floor:6`       | 9.7    | 6.6                | none in 4 minutes    |
-| OpenSpyServer 1.475 MS/s, `floor:0`       | 7.4    | 5.0                | none in 3 minutes    |
-| OpenSpyServer 768 kS/s, `bits:12`         | 14.6   | 19.0               | none in 2 minutes    |
-| OpenSpyServer 768 kS/s, `bits:16`         | 20.5   | 26.7               | none in 2 minutes    |
-| SpyServer 368.75 kS/s, 8-bit              | 5.9    | 16                 | none                 |
-| SpyServer 368.75 kS/s, 16-bit             | 11.8   | 32                 | 1 to 6 %, on and off |
-| SpyServer 368.75 kS/s, float              | 23.6   | 64                 | about 36 %           |
+Most of those bits were never worth sending. On HF the band's noise floor sits far above the last bit of a 16-bit
+sample, so the bottom bits of every sample are a very precise description of noise. OpenSpyServer measures the noise
+floor, rounds the samples to a step just under it, and compresses what is left.
 
-(The SpyServer rows were measured the same day, in the afternoon, on the same link. Its 8-bit samples are the top 8
-bits of the 16, with no gain before them unless the client sets one, so a quiet band's noise is a fraction of one
-count.)
+## What you get compared with SpyServer
 
-The server used about two thirds of one of the Pi's four cores at 768 kS/s and a little over one core at 1.475 MS/s.
+|                                | SpyServer                                         | OpenSpyServer                                           |
+|--------------------------------|---------------------------------------------------|---------------------------------------------------------|
+| Bits per IQ sample on the wire | 16 (8-bit), 32 (16-bit) or 64 (float)             | 5 to 7 on a typical HF band                             |
+| Dynamic range                  | 48 dB in 8-bit, full in 16-bit                    | Full: the rounding step follows the band's noise floor  |
+| A stall on the network         | Samples are discarded once 512 kB is waiting      | Up to 5 s of samples is held for you (configurable)     |
+| When samples do go missing     | A gap in the message sequence numbers             | A message saying exactly which samples, by index        |
+| Retuning                       | IQ messages don't carry a frequency, so the client has to guess when the change took effect | Every block is tied to the settings it was received with |
+| Timestamps                     | None                                              | UTC time of the first sample of every block             |
+| Server health                  | Not reported                                      | CPU temperature, Pi under-voltage and throttling, Wi-Fi signal, clock sync and queue depth, once a second |
+| Clients                        | SDR#, SDR++ and others                            | Your own, using the library here                        |
+| Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+ only                                         |
+| Narrow-band and FFT-only modes | Yes                                               | No. It only sends the whole band                        |
+| Runs on                        | Windows and Linux                                 | Linux                                                   |
 
-`bits:12` and `bits:16` round to a fixed step whatever the band holds. They cost far more than the `floor` settings
-for no gain in what can be received: bits below the noise floor describe noise.
+If you want to listen to a remote radio in SDR#, use SpyServer. If you are writing software that needs every sample
+of a wide band from a radio on a weak link, this is for that.
 
-## Building
+## Does it make a difference?
 
-Linux, a C++20 compiler, CMake 3.16 or later, and [libairspyhf](https://github.com/airspy/airspyhf) for the radio
-(without it the server is built with its simulated radio only).
+### Bandwidth
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/rate-dark.png">
+  <img src="docs/img/rate-light.png" alt="Network rate needed against bandwidth streamed, for SpyServer in 8-bit and 16-bit and for OpenSpyServer" width="800">
+</picture>
+
+Each point is one minute of the 40 m band at night, one stream after another over the same link. SpyServer got
+369 kS/s through in 16-bit and 738 kS/s in 8-bit. Asked for more than that it needed 23.6 Mbit/s, got about
+15.5 Mbit/s through, and lost 34 % of the samples. OpenSpyServer sent the radio's full 1.475 MS/s in 9.8 Mbit/s and
+every sample arrived. In longer runs the same evening it went four to five minutes at 768 kS/s and at 1.475 MS/s
+without losing one.
+
+### Bits per sample
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/bits-dark.png">
+  <img src="docs/img/bits-light.png" alt="Bits per IQ sample for OpenSpyServer's two quality settings on three bands, against SpyServer's 16 and 32" width="800">
+</picture>
+
+These are recordings of three bands run through the encoder. A busy band costs a little more than a quiet one, but
+not much: most of the cost is the noise floor itself, and the step is set relative to that.
+
+### What it costs in signal
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/spectrum-dark.png">
+  <img src="docs/img/spectrum-light.png" alt="Spectrum of the 40 m band before and after coding, and the difference between the two" width="800">
+</picture>
+
+The grey trace is ten seconds of 40 m as the radio delivered it, and the blue trace on top of it is the same
+recording after the default coding. The bottom panel is the difference. Where the band is quietest the noise floor
+comes up by 0.09 dB at the default setting and 0.35 dB at Compact, and by less wherever there is a signal. The rise
+at the two edges is outside the radio's own filter, where there is nothing else to see.
+
+All of this was measured with one HF+ Discovery on one Raspberry Pi 3 B, on one evening in December 2026. Your link
+and your bands will differ.
+
+## How it works
+
+1. **Measure the noise floor.** The server keeps a running spectrum of the band and takes a low percentile of it as
+   the floor, so strong signals don't move it.
+2. **Round to a step tied to the floor.** By default the step is half the noise's standard deviation, which raises
+   the floor by 0.09 dB. A quiet band gets a small step and a noisy band a large one, so both cost about the same
+   number of bits.
+3. **Compress.** The rounded numbers are small, and a Rice code stores them in a few bits each. Each block is coded
+   either as samples or as its Fourier transform, whichever comes out smaller. The transform wins whenever carriers
+   and narrow signals stand well above the noise, because a strong signal then costs its bits in a few frequency
+   bins rather than in every sample.
+
+The client undoes the last two steps and gets ordinary complex float samples.
+
+## Getting started
+
+You need Linux, a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](https://github.com/airspy/airspyhf).
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j
-    ctest --test-dir build
+    ctest --test-dir build        # runs the server against a simulated radio; never touches a real one
 
-The tests run the server itself with the simulated radio on 127.0.0.1. They never open a real radio.
-
-## Running
+Start the server on the machine with the radio:
 
     build/openspyserver
 
-listens on port 5556 and opens the first Airspy HF+ it finds when a client asks for samples.
+It listens on port 5556 and opens the radio when the first client asks for samples. From another machine, check the
+stream:
 
-    --port N             TCP port to listen on (default 5556)
-    --bind ADDRESS       IPv4 address to listen on (default 0.0.0.0, every interface)
-    --device NAME        airspyhf (default) or sim (a simulated radio)
-    --serial HEX         which Airspy HF+ when there are several
-    --rate N             samples a second until a client chooses (default 768000)
-    --centre HZ          centre frequency until a client chooses (default 7200000)
-    --quality Q          floor:N or bits:N (default floor:6)
-    --buffer-seconds S   how much of the stream may wait for a slow client (default 5)
-    --max-clients N      (default 4; the first connected controls the radio)
-    --settle-ms N        samples set aside after a retune while the radio settles (default 100)
-    --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    told to clients
+    build/oss-cli HOST --rate 768000 --centre 7200000 --seconds 30
 
-To install it as a systemd service (edit `deploy/openspyserver.service` first if the user that may open the radio is
-not `pi`):
+`oss-cli` prints what the server and radio are, then a summary: Mbit/s, bits per sample, gaps, samples lost by the
+radio, samples dropped on the way, and the longest pause in the stream. Add `--out band.cf32` to save the samples.
+
+To run it as a service on a Raspberry Pi (edit `deploy/openspyserver.service` first if your user isn't `pi`):
 
     cd build && sh ../deploy/install.sh
 
-There is no password and no encryption: anyone who can reach the port can listen, and the first to connect tunes the
-radio. Run it on a network you trust, or bind it to an address that only you can reach.
+It can run next to SpyServer on the same machine. They use different ports, and whichever has a listener holds the
+radio.
 
-## Trying it
+### Server options
 
-`oss-cli` connects, prints what the server and its radio are, and measures the stream:
+    --port N             TCP port (default 5556)
+    --bind ADDRESS       address to listen on (default 0.0.0.0)
+    --serial HEX         which Airspy HF+, if there are several
+    --rate N             sample rate until a client picks one (default 768000)
+    --centre HZ          centre frequency until a client picks one (default 7200000)
+    --quality Q          floor:N or bits:N (default floor:6)
+    --buffer-seconds S   how much to hold for a slow client before dropping (default 5)
+    --max-clients N      default 4; the first to connect controls the radio, the rest listen
+    --settle-ms N        samples discarded after a retune while the radio settles (default 100)
+    --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients
+    --device sim         a simulated radio, for testing without hardware
 
-    build/oss-cli HOST --rate 768000 --centre 7200000 --seconds 30
-    build/oss-cli HOST --quality floor:0 --seconds 10 --out band.cf32     # the samples, as 32-bit float I, Q
+### Quality settings
 
-Its last line counts the gaps, the samples the radio lost, the samples left out on the way, and the longest the
-stream paused.
+| Setting              | Rounding step                              | Noise floor rises by | Typical cost             |
+|----------------------|--------------------------------------------|---------------------:|--------------------------|
+| `floor:0`            | the noise's standard deviation             | 0.35 dB              | 5 bits per sample        |
+| `floor:6` (default)  | half of that                               | 0.09 dB              | 7 bits per sample        |
+| `floor:12`           | a quarter                                  | 0.02 dB              | 9 bits per sample        |
+| `bits:12`, `bits:16` | fixed, like ordinary 12- or 16-bit samples | depends on the band  | 19 to 27 bits per sample |
 
-## Quality
-
-| Setting           | Step                                              | Noise added to the band's floor |
-|-------------------|---------------------------------------------------|--------------------------------:|
-| `floor:0`         | the noise's standard deviation in I (or Q)        | 0.35 dB                         |
-| `floor:6` (default) | half of that                                    | 0.09 dB                         |
-| `floor:12`        | a quarter                                         | 0.02 dB                         |
-| `bits:N`          | 2^(1−N) of full scale, fixed                      | depends on the band             |
+The fixed settings are there for comparison, and for when you don't want to rely on the floor estimate. They cost
+about three to four times as much, and the extra bits describe noise.
 
 ## Writing a client
 
-[docs/PROTOCOL.md](docs/PROTOCOL.md) describes the protocol. `include/oss/codec.h` and `include/oss/protocol.h`
-with `src/codec.cpp` and `src/protocol.cpp` are everything a client needs to read it: they depend on nothing but the
-C++ standard library and build on any platform. `tools/oss-cli.cpp` is a complete client in one file.
+Four files are all a client needs: `include/oss/codec.h`, `include/oss/protocol.h`, `src/codec.cpp` and
+`src/protocol.cpp`. They depend only on the C++ standard library and build anywhere. `tools/oss-cli.cpp` is a
+complete client in one file, and [docs/PROTOCOL.md](docs/PROTOCOL.md) has the byte-level description if you want to
+write one in another language.
 
-## Limits
+## Things to know
 
-* One radio, of one kind: an Airspy HF+ through libairspyhf (tested with an HF+ Discovery). Another kind of radio
-  needs one class written for it (`src/device.h`; `src/device_airspyhf.cpp` is the example).
-* The server runs on Linux only.
-* The server-side processing that SpyServer offers (narrow channels, FFT for a display, reduced-rate IQ) is left out
-  on purpose: the whole band is sent, and the client does what it likes with it.
+* There is no password and no encryption. Anyone who can reach the port can listen, and the first client to connect
+  tunes the radio. Keep it on a network you trust.
+* On the Pi 3 B the server used about two thirds of one core at 768 kS/s and a little over one core at
+  1.475 MS/s.
+* Supporting another radio means writing one class (`src/device.h`; `src/device_airspyhf.cpp` is the example).
 
-## Licence
+## License
 
-MIT: see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
