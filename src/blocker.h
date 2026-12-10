@@ -46,6 +46,7 @@ private:
     uint8_t nextFlags_ = IqGap;       // the first block follows nothing
     uint32_t nextLost_ = 0;
     bool haveBase_ = false;
+    bool newClock_ = false;           // an epoch began: the time of sample 0 is to be judged afresh
     int64_t baseNs_ = 0;              // the time of sample 0, by the earliest arrivals
     int64_t lastNowNs_ = 0;
     std::atomic<uint64_t> pending_{0};   // (epoch << 32) | change counter; with pendingDiscard_
