@@ -88,8 +88,31 @@ recording after the default coding. The bottom panel is the difference. Where th
 comes up by 0.09 dB at the default setting and 0.35 dB at Compact, and by less wherever there is a signal. The rise
 at the two edges is outside the radio's own filter, where there is nothing else to see.
 
-All of this was measured with one HF+ Discovery on one Raspberry Pi 3 B, on one evening in December 2026. Your link
-and your bands will differ.
+### Signals under the noise
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/wspr-dark.png">
+  <img src="docs/img/wspr-light.png" alt="Every WSPR decode on 20 m through SpyServer 16-bit, SpyServer 8-bit and OpenSpyServer, against the signal-to-noise ratio the decoder reported" width="800">
+</picture>
+
+Rounding the samples near the noise floor sounds like it should wipe out anything weaker than the noise, such as
+WSPR. It doesn't, because the noise is a couple of rounding steps tall. A weak signal riding on it still tips which
+way each sample rounds, and over a two-minute transmission those tips add back up to the signal.
+
+To check, the radio listened to the 20 m WSPR frequency for half an hour, one two-minute slot through each server
+in turn: SpyServer in 16-bit and in 8-bit at 369 kS/s, and OpenSpyServer sending the full 1.475 MS/s at its default
+setting. WSJT-X's `wsprd` found 44, 45 and 45 signals, the weakest at -27, -28 and -29 dB.
+
+One radio can only feed one server at a time, so no two streams heard the same two minutes, and a WSPR signal moves
+a few dB from one slot to the next. For stations heard through more than one server, OpenSpyServer averaged 1.5 dB
+under SpyServer's 16-bit stream (18 stations) and 0.5 dB over its 8-bit stream (15 stations). SpyServer's own two
+formats came out 2.2 dB apart (18 stations), so differences of that size are the fading, not the servers. Worked out
+from the samples themselves, the rounding costs 0.06 dB at the WSPR frequency for OpenSpyServer, the same as for
+SpyServer's 8-bit stream on this band. SpyServer's 16-bit stream had gaps in four of its five slots (up to 0.9 % of
+the samples missing); the other two had none.
+
+All of this was measured with one HF+ Discovery on one Raspberry Pi 3 B, on one evening and one afternoon in December
+2026. Your link and your bands will differ.
 
 ## How it works
 
