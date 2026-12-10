@@ -222,6 +222,45 @@ TEST(blockerStartsANewEpochAfterDiscardingTheSettlingSamples)
     CHECK(g.blocks[1].samples[0].real() == 1200);                                    // 500 after the 700 were thrown away
 }
 
+// A retune can cost the radio samples it does not count (an Airspy HF+ changing band loses a few milliseconds). The
+// samples after it then arrive later than the count says, so the new epoch's blocks are timed from its own arrivals.
+TEST(blockerTimesANewEpochFromItsOwnArrivals)
+{
+    Got g;
+    oss::Blocker b(100000, 1000, 1, g.sink());
+    const int64_t t0 = 5'000'000'000, lost = 3'000'000;          // 3 ms of samples went missing, uncounted
+    size_t fed = 0;
+    auto feed = [&](int64_t late) { auto x = ramp(1000, fed); fed += 1000; b.add(x.data(), 1000, 0, t0 + int64_t(fed) * 10'000 + late); };
+    for (int i = 0; i < 5; i++) feed(0);
+    b.newEpoch(2, 1500);
+    feed(0);                                                     // still from before the retune: thrown away, and no clock
+    for (int i = 0; i < 6; i++) feed(lost);
+    CHECK(g.blocks.size() == 10);
+    if (g.blocks.size() != 10) return;
+    for (size_t i = 5; i < 10; i++) {
+        const auto& k = g.blocks[i];
+        const long long off = (long long)(k.timeNs - (t0 + int64_t(k.index) * 10'000 + lost));
+        CHECK_MSG(k.epoch == 2 && std::llabs(off) < 20'000, "block %zu (epoch %u) is %lld ns from its own arrivals' time", i, k.epoch, off);
+    }
+    CHECK(g.blocks[5].index == 6500);
+}
+
+// With no samples to throw away the new epoch's clock starts with its first batch.
+TEST(blockerTimesANewEpochFromItsFirstBatchWhenNothingIsDiscarded)
+{
+    Got g;
+    oss::Blocker b(100000, 1000, 1, g.sink());
+    const int64_t t0 = 5'000'000'000;
+    size_t fed = 0;
+    auto feed = [&](int64_t late) { auto x = ramp(1000, fed); fed += 1000; b.add(x.data(), 1000, 0, t0 + int64_t(fed) * 10'000 + late); };
+    for (int i = 0; i < 3; i++) feed(0);
+    b.newEpoch(2, 0);
+    for (int i = 0; i < 3; i++) feed(2'000'000);
+    CHECK(g.blocks.size() == 6);
+    if (g.blocks.size() != 6) return;
+    CHECK_MSG(std::llabs(g.blocks[5].timeNs - (t0 + 5000 * 10'000 + 2'000'000)) < 20'000, "off by %lld ns", (long long)(g.blocks[5].timeNs - (t0 + 5000 * 10'000 + 2'000'000)));
+}
+
 // ---------------------------------------------------------------- client queue
 static oss::Item iq(uint64_t index, uint32_t count, size_t bytes = 100)
 {

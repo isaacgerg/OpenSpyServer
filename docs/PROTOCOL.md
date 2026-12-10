@@ -110,6 +110,9 @@ still belong to the old settings.
 
 After a retune the server discards the samples the radio produces while it settles (100 ms by default, set with
 `--settle-ms`). Those samples still count in the sample index, and the first block after them has the gap flag set.
+The block times of a new epoch are judged from that epoch's own arrivals. A retune can cost the radio samples that it
+does not count (an Airspy HF+ changing band loses a few milliseconds), so the time minus index / rate can step up
+between two epochs; the size of the step is how much was lost.
 A rate change restarts the sample index from 0.
 
 ## Iq (server to client)

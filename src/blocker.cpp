@@ -44,6 +44,7 @@ void Blocker::add(const cfloat* x, size_t n, uint64_t dropped, int64_t nowNs)
         epoch_ = uint32_t(pending >> 32);
         discard_ = pendingDiscard_.load(std::memory_order_relaxed);
         nextFlags_ |= IqGap;
+        newClock_ = true;
     }
     if (dropped) {
         flush();
@@ -51,6 +52,9 @@ void Blocker::add(const cfloat* x, size_t n, uint64_t dropped, int64_t nowNs)
         nextFlags_ |= IqGap | IqDeviceOverrun;
         nextLost_ = uint32_t(std::min<uint64_t>(uint64_t(nextLost_) + dropped, std::numeric_limits<uint32_t>::max()));
     }
+    // A new epoch is timed from its own arrivals, starting with the first batch that has samples to keep: a retune
+    // can cost the radio samples it does not count, and what follows then arrives later than the count says.
+    if (newClock_ && discard_ < n) { haveBase_ = false; newClock_ = false; }
     // When sample 0 was received, judged by this batch: its last sample cannot have arrived later than now. The
     // earliest such judgement is the best one; it is let drift upward by 100 parts in a million for the radio's clock.
     const uint64_t end = index_ + n;

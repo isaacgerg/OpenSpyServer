@@ -22,6 +22,7 @@ static void usage()
         "  --att DB          attenuator        --agc 0|1    radio AGC        --lna 0|1    preamp\n"
         "  --seconds S       how long to stream (default 10; 0 just prints the server's Info and State)\n"
         "  --out FILE        save the samples as 32-bit float I/Q pairs (.cf32)\n"
+        "  --times FILE      save one line per block: sample index, server time (ns since 1970), samples, epoch, flags\n"
         "  --quiet           print only the summary line\n");
 }
 
@@ -35,7 +36,7 @@ int main(int argc, char** argv)
     if (const size_t colon = host.rfind(':'); colon != std::string::npos) { port = uint16_t(std::atoi(host.c_str() + colon + 1)); host.resize(colon); }
     oss::Fields settings = {{"name", "oss-cli"}};
     double seconds = 10;
-    std::string outPath;
+    std::string outPath, timesPath;
     bool quiet = false;
     for (int i = 2; i < argc; i++) {
         const std::string a = argv[i];
@@ -48,6 +49,7 @@ int main(int argc, char** argv)
         else if (a == "--lna") settings.emplace_back("lna", value());
         else if (a == "--seconds") seconds = std::atof(value().c_str());
         else if (a == "--out") outPath = value();
+        else if (a == "--times") timesPath = value();
         else if (a == "--quiet") quiet = true;
         else { std::fprintf(stderr, "unknown option %s (see --help)\n", a.c_str()); return 2; }
     }
@@ -56,6 +58,8 @@ int main(int argc, char** argv)
     if (!client.connect(host, port)) { std::fprintf(stderr, "%s\n", client.error().c_str()); return 1; }
     std::FILE* out = outPath.empty() ? nullptr : std::fopen(outPath.c_str(), "wb");
     if (!outPath.empty() && !out) { std::fprintf(stderr, "cannot write %s\n", outPath.c_str()); return 1; }
+    std::FILE* times = timesPath.empty() ? nullptr : std::fopen(timesPath.c_str(), "w");
+    if (!timesPath.empty() && !times) { std::fprintf(stderr, "cannot write %s\n", timesPath.c_str()); return 1; }
 
     oss::Fields info, state, status;
     bool sent = false;
@@ -130,6 +134,7 @@ int main(int argc, char** argv)
             const double nowNs = double(duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count());
             if (rate > 0) ageMs = (nowNs - double(h.timeNs)) / 1e6 - 1000.0 * h.count / rate;
             if (out) std::fwrite(x.data(), sizeof(oss::cfloat), x.size(), out);
+            if (times) std::fprintf(times, "%llu %lld %u %u %u\n", (unsigned long long)h.sampleIndex, (long long)h.timeNs, h.count, h.epoch, unsigned(h.flags));
             if (duration<double>(arrived - lastReport).count() >= 1.0) {
                 const double dt = duration<double>(arrived - lastReport).count();
                 if (!quiet)
@@ -145,6 +150,7 @@ int main(int argc, char** argv)
         }
     }
     if (out) std::fclose(out);
+    if (times) std::fclose(times);
     if (blocks) {
         const double took = std::max(1e-9, duration<double>(lastBlock - firstBlock).count());
         std::printf("summary: seconds=%.1f rate=%.0f samples=%llu samples_per_second=%.0f mbit=%.3f wire_mbit=%.3f bits_per_sample=%.2f blocks=%llu gaps=%llu "
