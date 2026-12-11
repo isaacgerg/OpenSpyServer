@@ -1,11 +1,15 @@
 # OpenSpyServer
 
-OpenSpyServer streams the full IQ band of an Airspy HF+ over the network, the way SpyServer does, but in a fraction
-of the bits. It was built for a radio that sits on a Raspberry Pi at the far end of a Wi-Fi link.
+OpenSpyServer streams the full IQ band of an Airspy HF+ over the network, the way SpyServer does, in 5 to 7 bits per
+IQ sample where SpyServer uses 16 or 32. I built it for a radio that sits on a Raspberry Pi at the far end of a
+Wi-Fi link.
 
-It is an independent project and is not affiliated with Airspy. It uses its own protocol, so SDR# and SDR++ can't
-connect to it: you need a client that speaks it. There is a small C++ client library in this repo, and
+It's for software that needs every sample of a wide band from a radio on a weak link. If you just want to listen to
+a remote radio, use SpyServer: OpenSpyServer has its own protocol, so SDR# and SDR++ can't connect to it. You need a
+client that speaks it. There's a small C++ client library in this repo, and
 [the protocol is documented](docs/PROTOCOL.md).
+
+It's an independent project, not affiliated with Airspy.
 
 ## Why I wrote it
 
@@ -48,8 +52,8 @@ floor, rounds the samples to a step just under it, and compresses what is left.
 | Narrow-band and FFT-only modes | Yes                                               | No. It only sends the whole band                        |
 | Runs on                        | Windows and Linux                                 | Linux                                                   |
 
-If you want to listen to a remote radio in SDR#, use SpyServer. If you are writing software that needs every sample
-of a wide band from a radio on a weak link, this is for that.
+The last four rows are what you give up. If all you want is to listen to a remote radio in SDR#, SpyServer is the
+right tool.
 
 ## Does it make a difference?
 
@@ -61,10 +65,10 @@ of a wide band from a radio on a weak link, this is for that.
 </picture>
 
 Each point is one minute of the 40 m band at night, one stream after another over the same link. SpyServer got
-369 kS/s through in 16-bit and 738 kS/s in 8-bit. Asked for more than that it needed 23.6 Mbit/s, got about
-15.5 Mbit/s through, and lost 34 % of the samples. OpenSpyServer sent the radio's full 1.475 MS/s in 9.8 Mbit/s and
-every sample arrived. In longer runs the same evening it went four to five minutes at 768 kS/s and at 1.475 MS/s
-without losing one.
+369 kS/s through in 16-bit and 738 kS/s in 8-bit. For the radio's full 1.475 MS/s in 8-bit it needed 23.6 Mbit/s,
+got about 15.5 Mbit/s through, and lost 34 % of the samples. OpenSpyServer sent the same 1.475 MS/s in 9.8 Mbit/s
+and every sample arrived. In longer runs the same evening it went four to five minutes at 768 kS/s and at
+1.475 MS/s without losing one.
 
 ### Bits per sample
 
@@ -96,20 +100,23 @@ at the two edges is outside the radio's own filter, where there is nothing else 
 </picture>
 
 Rounding the samples near the noise floor sounds like it should wipe out anything weaker than the noise, such as
-WSPR. It doesn't, because the noise is a couple of rounding steps tall. A weak signal riding on it still tips which
-way each sample rounds, and over a two-minute transmission those tips add back up to the signal.
+WSPR. It doesn't. The noise is a couple of rounding steps tall, so a weak signal riding on it still tips which way
+each sample rounds, and over a two-minute transmission those tips add back up to the signal.
 
-To check, the radio listened to the 20 m WSPR frequency for half an hour, one two-minute slot through each server
-in turn: SpyServer in 16-bit and in 8-bit at 369 kS/s, and OpenSpyServer sending the full 1.475 MS/s at its default
-setting. WSJT-X's `wsprd` found 44, 45 and 45 signals, the weakest at -27, -28 and -29 dB.
+To check, I had the radio listen to the 20 m WSPR frequency for half an hour, one two-minute slot through each
+server in turn: SpyServer in 16-bit and in 8-bit at 369 kS/s, and OpenSpyServer sending the full 1.475 MS/s at its
+default setting. WSJT-X's `wsprd` found 44, 45 and 45 signals, the weakest at -27, -28 and -29 dB.
 
-One radio can only feed one server at a time, so no two streams heard the same two minutes, and a WSPR signal moves
-a few dB from one slot to the next. For stations heard through more than one server, OpenSpyServer averaged 1.5 dB
-under SpyServer's 16-bit stream (18 stations) and 0.5 dB over its 8-bit stream (15 stations). SpyServer's own two
-formats came out 2.2 dB apart (18 stations), so differences of that size are the fading, not the servers. Worked out
-from the samples themselves, the rounding costs 0.06 dB at the WSPR frequency for OpenSpyServer, the same as for
-SpyServer's 8-bit stream on this band. SpyServer's 16-bit stream had gaps in four of its five slots (up to 0.9 % of
-the samples missing); the other two had none.
+That isn't a like-for-like test, and it can't be. One radio feeds one server at a time, so no two streams heard the
+same two minutes, and a WSPR signal moves a few dB from one slot to the next.
+
+For stations heard through more than one server, OpenSpyServer averaged 1.5 dB under SpyServer's 16-bit stream
+(18 stations) and 0.5 dB over its 8-bit stream (15 stations). That's the fading, not the servers: SpyServer's own
+two formats came out 2.2 dB apart (18 stations).
+
+Worked out from the samples themselves, the rounding costs 0.06 dB at the WSPR frequency for OpenSpyServer, the same
+as for SpyServer's 8-bit stream on this band. What did differ was gaps. SpyServer's 16-bit stream had them in four
+of its five slots (up to 0.9 % of the samples missing); the other two streams had none.
 
 All of this was measured with one HF+ Discovery on one Raspberry Pi 3 B, on one evening and one afternoon in December
 2026. Your link and your bands will differ.
@@ -190,7 +197,7 @@ write one in another language.
 
 ## Things to know
 
-* There is no password and no encryption. Anyone who can reach the port can listen, and the first client to connect
+* There's no password and no encryption. Anyone who can reach the port can listen, and the first client to connect
   tunes the radio. Keep it on a network you trust.
 * On the Pi 3 B the server used about two thirds of one core at 768 kS/s and a little over one core at
   1.475 MS/s.
