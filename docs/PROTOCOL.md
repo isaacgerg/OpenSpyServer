@@ -1,9 +1,10 @@
 # OpenSpyServer protocol, version 1
 
-Everything goes over a single TCP connection. The default port is 5556. All integers and floats are little-endian.
+An OpenSpyServer server and its clients exchange all messages over a single TCP connection. The default port is
+5556. All integers and floats are little-endian.
 
 `include/oss/protocol.h` and `include/oss/codec.h` are the reference implementation. They only need the C++ standard
-library, so you can drop them into a client as they are.
+library, so they can be dropped into a client as they are.
 
 ## Message format
 
@@ -14,11 +15,11 @@ Every message in either direction is an 8-byte header followed by a payload.
 | 0      | 1    | `'O'` (0x4F)                                  |
 | 1      | 1    | `'S'` (0x53)                                  |
 | 2      | 1    | Message type                                  |
-| 3      | 1    | Reserved. Send 0, ignore on receive           |
+| 3      | 1    | Reserved. Sent as 0, ignored on receive       |
 | 4      | 4    | Payload length in bytes (max 4 MiB = 4194304) |
 
-If a header doesn't start with `OS`, or its length is over the maximum, the other end isn't speaking this protocol:
-close the connection.
+If a header does not start with `OS`, or its length is over the maximum, the other end is not speaking this protocol
+and the connection must be closed.
 
 | Type | Name    | Sent by | Payload                                             |
 |-----:|---------|---------|-----------------------------------------------------|
@@ -30,8 +31,8 @@ close the connection.
 | 6    | Dropped | server  | Binary. Which samples were skipped for this client  |
 | 16   | Set     | client  | Text. Settings to change                            |
 
-Ignore message types you don't recognise, and ignore keys you don't recognise in text messages. That is how the
-protocol will grow.
+A receiver must ignore message types it does not recognize and keys it does not recognize in text messages, because
+that is how the protocol will grow.
 
 Text payloads are UTF-8, one `key=value` per line, each line ending in `\n`. Keys are lower-case letters, digits and
 underscores. The value is everything after the first `=` up to the end of the line.
@@ -44,8 +45,8 @@ underscores. The value is everything after the first `=` up to the end of the li
    a **Status** every second, and **Dropped** or **Notice** when there is something to report.
 
 The first client to connect controls the radio (its State has `control=1`). Other clients receive the same blocks
-but can't change the radio; if they try, they get a warning Notice. When the controlling client disconnects, control
-passes to the client that has been connected longest, and it gets a new State saying so.
+but cannot change the radio; if they try, they get a warning Notice. When the controlling client disconnects,
+control passes to the client that has been connected longest, and that client gets a new State saying so.
 
 The server only opens the radio while at least one client is streaming.
 
@@ -55,7 +56,7 @@ The server only opens the radio while at least one client is streaming.
 |-------------|----------------------------------------------------------------------|
 | `name`      | A name for this client, used in the server's log (up to 64 chars)    |
 | `streaming` | `1` to start receiving samples, `0` to stop                          |
-| `centre_hz` | Centre frequency in Hz, between `min_hz` and `max_hz` from Info      |
+| `centre_hz` | Center frequency in Hz, between `min_hz` and `max_hz` from Info      |
 | `rate`      | Sample rate in samples per second. Must be one of `rates` from Info  |
 | `att_db`    | Attenuator setting in dB. Must be one of `att_db` from Info          |
 | `agc`       | `1` or `0`: the radio's own AGC                                      |
@@ -87,7 +88,7 @@ and Q.
 | `device`                        | Radio model                                                   |
 | `serial`, `firmware`, `library` | The radio's serial number and firmware, and the driver library version |
 | `rates`                         | Supported sample rates, comma-separated                       |
-| `min_hz`, `max_hz`              | Tuning range for the centre frequency                         |
+| `min_hz`, `max_hz`              | Tuning range for the center frequency                         |
 | `att_db`                        | Supported attenuator settings in dB, comma-separated          |
 | `agc`, `lna`                    | `1` if the radio has that feature                             |
 | `buffer_seconds`                | How many seconds of stream the server will hold for a slow client |
@@ -104,9 +105,9 @@ and Q.
 | `block_samples` | Number of samples per block at this rate                               |
 
 Every change to the radio's settings starts a new epoch. A streaming client always receives the State for an epoch
-before the first block of that epoch, so the centre frequency and rate of any block are known exactly: look up the
-State with the block's epoch number. Blocks from the previous epoch that were already in flight arrive first and
-still belong to the old settings.
+before the first block of that epoch, so the center frequency and rate of any block are known exactly from the State
+with the block's epoch number. Blocks from the previous epoch that were already in flight arrive first and still
+belong to the old settings.
 
 After a retune the server discards the samples the radio produces while it settles (100 ms by default, set with
 `--settle-ms`). Those samples still count in the sample index, and the first block after them has the gap flag set.
@@ -138,8 +139,8 @@ The block size is the smallest power of two that covers at least 10 ms of sample
 
 ### Codec 1: samples
 
-For each sample in order, the two integers `round(I / step)` and `round(Q / step)`, giving 2 × count integers,
-Rice coded as described below. To decode, multiply by the step.
+The payload holds, for each sample in order, the two integers `round(I / step)` and `round(Q / step)`. This gives
+2 × count integers, which are Rice coded as described below. A decoder multiplies each integer by the step.
 
 ### Codec 2: transform
 
@@ -149,7 +150,8 @@ count is always a whole number of pieces. Each piece is transformed with a scale
     X[k] = (1/√N) · Σ x[n] · e^(−2πj·k·n/N),   k = 0 .. N−1
 
 Then `round(Re X[k] / step)` and `round(Im X[k] / step)` are coded for k = 0 to N−1, one piece after another, as a
-single run of 2 × count integers with the same Rice code. To decode, multiply by the step and apply the inverse:
+single run of 2 × count integers with the same Rice code. A decoder multiplies each integer by the step and applies
+the inverse transform:
 
     x[n] = (1/√N) · Σ X[k] · e^(+2πj·k·n/N)
 
@@ -167,20 +169,21 @@ and the final byte of the payload is padded with zero bits.
 For each chunk:
 
 * 5 bits: the Rice parameter k for the chunk, 0 to 30.
-* Then for each integer v, first map it to unsigned: u = 2v if v ≥ 0, otherwise u = −2v − 1. Then:
-  * if (u >> k) < 24: write that many 1 bits, a 0 bit, and the low k bits of u;
-  * otherwise (escape): write 24 one-bits followed by u as a 32-bit number.
+* Then each integer v is first mapped to unsigned: u = 2v if v ≥ 0, otherwise u = −2v − 1. It is then written in
+  one of two ways:
+  * if (u >> k) < 24, that many 1 bits are written, then a 0 bit, then the low k bits of u;
+  * otherwise (escape), 24 one-bits are written, followed by u as a 32-bit number.
 
-Integer magnitudes are at most 2^30 − 1. An encoder can choose k however it likes. The reference encoder tries
-values near the bit length of the chunk's median and keeps the best.
+Integer magnitudes are at most 2^30 − 1. An encoder may choose k in any way. The reference encoder tries values near
+the bit length of the chunk's median and keeps the best.
 
 A decoder must check it never reads past the end of the payload, and must reject a block with an impossible sample
 count, step (not finite, or not positive), codec or transform size.
 
 ## Dropped (server to client)
 
-If a client can't keep up (slow link or busy client), the server queues up to `buffer_seconds` of stream for it.
-Once the queue is over that, the server throws away every queued block that it hasn't started sending and puts a
+If a client cannot keep up (slow link or busy client), the server queues up to `buffer_seconds` of stream for it.
+Once the queue is over that, the server throws away every queued block that it has not started sending and puts a
 Dropped message in their place:
 
 | Offset | Size | Type | Field                                 |
@@ -207,7 +210,7 @@ sample index is the first sample after the skipped ones.
 | `bits_per_sample`                     | Recent average cost of one complex sample, in bits            |
 | `stream_bps`, `sent_bps`              | Bits per second produced, and bits per second sent to this client |
 | `cpu_temp_c`, `throttled`, `wifi_dbm` | Machine health where available: CPU temperature, the Raspberry Pi throttling flags, Wi-Fi signal level |
-| `clock_synced`, `clock_error_us`      | Whether the server's clock is synchronised, and its estimated error. This tells you how far to trust `time_ns` and the block timestamps |
+| `clock_synced`, `clock_error_us`      | Whether the server's clock is synchronized, and its estimated error. This indicates how far `time_ns` and the block timestamps can be trusted |
 
 ## Notice (server to client)
 
