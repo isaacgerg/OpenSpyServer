@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360">
+  <defs>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b98a8"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="960" height="360" rx="12" fill="#0f1419"/>
+
+  <!-- Title -->
+  <text x="28" y="34" fill="#e6edf3" font-family="system-ui,-apple-system,sans-serif" font-size="16" font-weight="600">Using oss-bridge to run SDR# Full IQ over a Wi-Fi link</text>
+  <text x="28" y="54" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="12">Compressed OpenSpyServer IQ crosses the network; uncompressed SpyServer Float32 IQ stays on localhost loopback.</text>
+
+  <!-- Left Host Box: Raspberry Pi -->
+  <rect x="28" y="76" width="275" height="256" rx="10" fill="#182028" stroke="#2a3542" stroke-width="1.5"/>
+  <text x="44" y="100" fill="#e6edf3" font-family="system-ui,-apple-system,sans-serif" font-size="13" font-weight="600">Radio Host (Raspberry Pi)</text>
+  <text x="44" y="118" fill="#3b82f6" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">192.168.1.50</text>
+
+  <!-- Airspy HF+ -->
+  <rect x="44" y="136" width="243" height="48" rx="7" fill="#0f1419" stroke="#2a3542"/>
+  <text x="58" y="157" fill="#e6edf3" font-family="system-ui,-apple-system,sans-serif" font-size="13" font-weight="600">Airspy HF+ (USB)</text>
+  <text x="58" y="174" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">768 kS/s or 1.475 MS/s raw IQ</text>
+
+  <!-- USB arrow -->
+  <line x1="165" y1="184" x2="165" y2="210" stroke="#8b98a8" stroke-width="1.8" marker-end="url(#arr-muted)"/>
+  <text x="174" y="201" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">USB</text>
+
+  <!-- openspyserver -->
+  <rect x="44" y="214" width="243" height="102" rx="7" fill="#131c26" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="58" y="236" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="600">openspyserver</text>
+  <text x="58" y="255" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">:5555  OSS + SpyServer (IQ)</text>
+  <text x="58" y="273" fill="#8b98a8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">:80    Web status &amp; control</text>
+  <text x="58" y="297" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Noise-floor quantization + Rice coding</text>
+
+  <!-- Wi-Fi Link Arrow -->
+  <line x1="303" y1="255" x2="474" y2="255" stroke="#3b82f6" stroke-width="2.5" stroke-dasharray="6,4" marker-end="url(#arr-blue)"/>
+  <rect x="318" y="182" width="142" height="62" rx="6" fill="#131c26" stroke="#2a3542"/>
+  <text x="389" y="201" text-anchor="middle" fill="#93c5fd" font-family="system-ui,-apple-system,sans-serif" font-size="12" font-weight="600">Wi-Fi / LAN</text>
+  <text x="389" y="218" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">OSS v2 (5–7 b/s)</text>
+  <text x="389" y="234" text-anchor="middle" fill="#22c55e" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">~5.5 Mbps @ 768 kS/s</text>
+
+  <!-- Right Host Box: Listening PC -->
+  <rect x="480" y="76" width="452" height="256" rx="10" fill="#182028" stroke="#2a3542" stroke-width="1.5"/>
+  <text x="496" y="100" fill="#e6edf3" font-family="system-ui,-apple-system,sans-serif" font-size="13" font-weight="600">Listening PC (Windows / Linux)</text>
+  <text x="496" y="118" fill="#3b82f6" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">192.168.1.100 (localhost: 127.0.0.1)</text>
+
+  <!-- oss-bridge -->
+  <rect x="496" y="198" width="182" height="118" rx="7" fill="#13221a" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="510" y="220" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="600">oss-bridge</text>
+  <text x="510" y="239" fill="#86efac" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">127.0.0.1:5555</text>
+  <text x="510" y="259" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Decodes OSS IQ</text>
+  <text x="510" y="275" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Translates to SpyServer</text>
+  <text x="510" y="291" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Float32 / Int16 / Uint8 + FFT</text>
+  <text x="510" y="307" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Serves local bridge GUI</text>
+
+  <!-- Loopback Arrow to SDR# -->
+  <line x1="678" y1="260" x2="748" y2="260" stroke="#22c55e" stroke-width="2.5" marker-end="url(#arr-green)"/>
+  <text x="713" y="250" text-anchor="middle" fill="#86efac" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">loopback</text>
+  <text x="713" y="276" text-anchor="middle" fill="#8b98a8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">~49 Mbps</text>
+
+  <!-- SDR# -->
+  <rect x="754" y="218" width="162" height="98" rx="7" fill="#0f1419" stroke="#2a3542"/>
+  <text x="768" y="241" fill="#e6edf3" font-family="system-ui,-apple-system,sans-serif" font-size="13" font-weight="600">SDR#</text>
+  <text x="768" y="260" fill="#86efac" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">sdr://localhost:5555</text>
+  <text x="768" y="281" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Full IQ Float32 (32-bit)</text>
+  <text x="768" y="298" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Zero Wi-Fi drops</text>
+
+  <!-- Browser -->
+  <rect x="754" y="136" width="162" height="64" rx="7" fill="#0f1419" stroke="#2a3542"/>
+  <text x="768" y="158" fill="#e6edf3" font-family="system-ui,-apple-system,sans-serif" font-size="13" font-weight="600">Browser GUI</text>
+  <text x="768" y="176" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">http://localhost:5555/</text>
+  <text x="768" y="191" fill="#8b98a8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">http://192.168.1.50/</text>
+
+  <!-- Arrow from oss-bridge to Browser -->
+  <path d="M 587 198 L 587 168 L 748 168" fill="none" stroke="#8b98a8" stroke-width="1.5" marker-end="url(#arr-muted)"/>
+</svg>

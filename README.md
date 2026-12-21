@@ -172,16 +172,25 @@ OpenSpyServer clients, SpyServer clients (such as SDR#), and HTTP requests for t
 radio, samples dropped on the way, and the longest pause in the stream. The option `--out band.cf32` saves the
 samples.
 
-To use SDR# with Full IQ over a weak Wi-Fi link without paying the raw SpyServer bitrate over the air, run
+### Using the local shim (`oss-bridge`)
+
+To run SDR# in Full IQ mode over Wi-Fi without sending 24 to 49 Mbit/s of raw SpyServer samples over the air, run
 `oss-bridge` on the listening PC:
 
-    build/oss-bridge --remote HOST:5555
+    build/oss-bridge --remote 192.168.1.50:5555
 
-`oss-bridge` pulls the compressed OpenSpyServer stream over the network and exposes a local SpyServer endpoint and
-status page on `127.0.0.1:5555`, so SDR# can connect to `sdr://127.0.0.1:5555` over loopback.
+<img src="docs/img/shim-diagram.svg" alt="Architecture diagram showing openspyserver on a Raspberry Pi at 192.168.1.50 sending compressed OSS IQ over Wi-Fi to oss-bridge on a PC at 192.168.1.100, which feeds SDR# over localhost loopback at sdr://localhost:5555" width="820">
+
+`oss-bridge` connects to `openspyserver` using the compressed OSS v2 protocol over the network, decodes the IQ
+stream locally, and serves a SpyServer endpoint alongside its own status page on `127.0.0.1:5555`. SDR# connects
+to `sdr://localhost:5555` and receives uncompressed Float32, Int24, Int16, or Uint8 IQ over loopback while only the
+compressed stream crosses Wi-Fi.
+
+<img src="docs/img/bridge.png" alt="OpenSpyServer Bridge web GUI showing 7.80 Mbps Wi-Fi input translated to 49.22 Mbps Float32 Full IQ for SDR# on localhost with zero drops" width="800">
 
 To run the server as a service on a Raspberry Pi, the install script is run from the build folder. If the user is not
-`pi`, `deploy/openspyserver.service` has to be edited first.
+`pi`, `deploy/openspyserver.service` has to be edited first. The provided unit file puts the SDR listener on port
+5555 and the web status page on port 80 (`--web-port 80`), so port 5555 accepts SDR protocols only.
 
     cd build && sh ../deploy/install.sh
 
@@ -192,6 +201,8 @@ on a different `--port`.
 
     --port N             TCP port (default 5555)
     --bind ADDRESS       address to listen on (default 0.0.0.0)
+    --web-port N         separate TCP port for the web page (0 disables HTTP; omit to share --port)
+    --web-bind ADDRESS   address for --web-port (default 0.0.0.0)
     --serial HEX         which Airspy HF+, if there are several
     --rate N             sample rate until a client picks one (default 768000)
     --centre HZ          centre frequency until a client picks one (default 7200000)

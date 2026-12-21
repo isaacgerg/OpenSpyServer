@@ -612,6 +612,15 @@ TEST(webDashboardSseAndLiveSettingsControlWorkOnSamePort)
         "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
     CHECK(roResp.find("403 Forbidden") != std::string::npos);
 
+    // Separate --web-port keeps HTTP off the SDR port
+    {
+        ServerProcess split({"--web-port", "18089", "--web-bind", "127.0.0.1"});
+        const std::string onSdr = httpExchange(split.port(), "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(onSdr.empty()); // rejected cleanly on SDR port
+        const std::string onWeb = httpExchange(18089, "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(onWeb.find("200 OK") != std::string::npos && onWeb.find("\"centre_hz\"") != std::string::npos);
+    }
+
     // --config persists Web UI settings across server restarts
     const std::string cfgPath = "/tmp/oss_test_settings_" + std::to_string(getpid()) + ".conf";
     std::remove(cfgPath.c_str());

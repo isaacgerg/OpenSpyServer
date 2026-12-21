@@ -177,8 +177,8 @@ std::string_view bridgeDashboardHtml()
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,sans-serif;padding:20px;max-width:1100px;margin:0 auto}
 header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:18px}
 h1{font-size:18px;margin:0}
-.badge{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--panel);border:1px solid var(--line)}
-.badge.on{border-color:var(--ok);color:var(--ok)}
+.badge{font-size:12px;font-weight:600;padding:5px 12px;border-radius:999px;background:#7f1d1d;border:1px solid #ef4444;color:#fecaca}
+.badge.on{background:#15803d;border-color:#22c55e;color:#fff}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;margin-bottom:18px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
 .card .k{font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.04em}
@@ -205,7 +205,7 @@ button{background:var(--accent);border-color:var(--accent);color:#fff;font-weigh
 <header>
   <div>
     <h1>OpenSpyServer Bridge</h1>
-    <div id="sub" style="color:var(--muted);font-size:12px">Point SDR# at sdr://127.0.0.1:5555</div>
+    <div id="sub" style="color:var(--muted);font-size:12px">Connect SDR# to <code id="sdrurl" style="color:var(--fg);background:var(--panel);border:1px solid var(--line);padding:2px 6px;border-radius:4px">sdr://localhost:5555</code> <button type="button" id="copyurl" style="padding:2px 7px;font-size:11px;margin-left:4px">Copy</button></div>
   </div>
   <span id="status" class="badge">Disconnected</span>
 </header>
@@ -253,9 +253,16 @@ let dirty=false, ratesInit=false;
 form.addEventListener('input',()=>dirty=true);
 function render(s){
   const st=$('status');
-  st.textContent=s.upstream_connected?(s.radio_running?'Streaming ('+s.device+')':'Connected ('+s.device+')'):'Upstream Disconnected';
-  st.className='badge'+(s.upstream_connected?' on':'');
-  $('sub').textContent='Point SDR# at sdr://'+s.listen_bind+':'+s.listen_port+'  ·  Upstream: '+(s.remote_host?(s.remote_host+':'+s.remote_port):'not set');
+  if(s.upstream_connected){
+    const host=s.remote_host?(s.remote_host+':'+s.remote_port):'';
+    st.textContent=(s.radio_running?'● Streaming · ':'● Connected · ')+(s.device||'OpenSpyServer')+(host?(' ('+host+')'):'');
+    st.className='badge on';
+  }else{
+    st.textContent='● Disconnected';
+    st.className='badge';
+  }
+  const bindHost=(s.listen_bind==='0.0.0.0'||s.listen_bind==='127.0.0.1')?'localhost':s.listen_bind;
+  $('sdrurl').textContent='sdr://'+bindHost+':'+s.listen_port;
   $('rx').textContent=fmtRate(s.rx_mbps);
   $('tx').textContent=fmtRate(s.tx_mbps);
   $('ratio').textContent=(s.rx_mbps>0.01&&s.tx_mbps>0.01)?((s.tx_mbps/s.rx_mbps).toFixed(1)+'x'):'-';
@@ -307,6 +314,11 @@ form.addEventListener('submit',async e=>{
 $('disc').addEventListener('click',async()=>{
   await fetch('/api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   $('msg').textContent='Upstream disconnected.';
+});
+$('copyurl').addEventListener('click',()=>{
+  navigator.clipboard?.writeText($('sdrurl').textContent);
+  $('copyurl').textContent='Copied';
+  setTimeout(()=>$('copyurl').textContent='Copy',1200);
 });
 const es=new EventSource('/events');
 es.onmessage=e=>{try{render(JSON.parse(e.data));}catch(_){}};

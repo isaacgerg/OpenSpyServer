@@ -113,6 +113,8 @@ struct Options {
     std::string station, antenna, latitude, longitude;
     std::string webToken;
     bool webReadOnly = false;
+    std::string webBind = "0.0.0.0";
+    int webPort = -1; // -1 = multiplex HTTP on main port; 0 = disable HTTP; >0 = separate HTTP-only port
     std::string configPath;
 };
 
@@ -245,6 +247,7 @@ struct Conn {
 
     // HTTP / SSE state
     bool isSse = false;
+    bool httpOnlyPort = false;
 
     // Telemetry
     uint64_t sentBytes = 0, sentBytesAtStatus = 0;
@@ -264,7 +267,7 @@ public:
 
 private:
     bool listenOn();
-    void acceptClient();
+    void acceptClient(int sockFd, bool httpOnly);
     void readFrom(Conn& c);
     void readOss(Conn& c);
     void readSpyServer(Conn& c);
@@ -304,7 +307,7 @@ private:
     uint32_t spyGainIndex() const;
 
     Options opt_;
-    int listenFd_ = -1, eventFd_ = -1;
+    int listenFd_ = -1, webListenFd_ = -1, eventFd_ = -1;
     std::unique_ptr<Device> dev_;
     std::unique_ptr<Pipeline> pipeline_;
     std::unique_ptr<Blocker> blocker_;
@@ -403,15 +406,39 @@ bool Server::listenOn()
     opt_.port = ntohs(a.sin_port);
     std::printf("listening on %d\n", opt_.port);
     std::fflush(stdout);
-    logLine("info", "OpenSpyServer %s listening on %s:%d (multiplexed: OSS / SpyServer / HTTP)", Version, opt_.bind.c_str(), opt_.port);
+    if (opt_.webPort > 0) {
+        webListenFd_ = socket(AF_INET, SOCK_STREAM, 0);
+        if (webListenFd_ < 0) { logLine("error", "cannot make web socket: %s", std::strerror(errno)); return false; }
+        setsockopt(webListenFd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in wa{};
+        wa.sin_family = AF_INET;
+        wa.sin_port = htons(uint16_t(opt_.webPort));
+        if (inet_pton(AF_INET, opt_.webBind.c_str(), &wa.sin_addr) != 1) {
+            logLine("error", "'%s' is not an IPv4 address for --web-bind", opt_.webBind.c_str());
+            return false;
+        }
+        if (bind(webListenFd_, reinterpret_cast<sockaddr*>(&wa), sizeof wa) != 0 || listen(webListenFd_, 16) != 0) {
+            logLine("error", "cannot listen for web UI on %s:%d: %s", opt_.webBind.c_str(), opt_.webPort, std::strerror(errno));
+            return false;
+        }
+        fcntl(webListenFd_, F_SETFL, fcntl(webListenFd_, F_GETFL, 0) | O_NONBLOCK);
+        logLine("info", "OpenSpyServer %s listening on %s:%d (SDR: OSS / SpyServer) and %s:%d (Web UI)",
+                Version, opt_.bind.c_str(), opt_.port, opt_.webBind.c_str(), opt_.webPort);
+    } else if (opt_.webPort == 0) {
+        logLine("info", "OpenSpyServer %s listening on %s:%d (SDR only: OSS / SpyServer; Web UI disabled)",
+                Version, opt_.bind.c_str(), opt_.port);
+    } else {
+        logLine("info", "OpenSpyServer %s listening on %s:%d (multiplexed: OSS / SpyServer / HTTP)",
+                Version, opt_.bind.c_str(), opt_.port);
+    }
     return true;
 }
 
-void Server::acceptClient()
+void Server::acceptClient(int sockFd, bool httpOnly)
 {
     sockaddr_in a{};
     socklen_t len = sizeof a;
-    const int fd = accept(listenFd_, reinterpret_cast<sockaddr*>(&a), &len);
+    const int fd = accept(sockFd, reinterpret_cast<sockaddr*>(&a), &len);
     if (fd < 0) return;
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     const int one = 1;
@@ -425,6 +452,7 @@ void Server::acceptClient()
     c->id = nextId_++;
     c->peer = std::string(ip) + ":" + std::to_string(ntohs(a.sin_port));
     c->acceptedAt = monotonicSeconds();
+    c->httpOnlyPort = httpOnly;
     c->queue.setMaxSamples(maxQueueSamples());
     // Client-speaks-first: wait for the initial 4..12 bytes before classifying protocol.
     conns_.push_back(std::move(c));
@@ -603,6 +631,16 @@ void Server::readFrom(Conn& c)
         if (detected == WireProtocol::Pending) return;
         if (detected == WireProtocol::Invalid) {
             logLine("warning", "client %s sent unrecognized protocol prefix: closing", c.peer.c_str());
+            c.dead = true;
+            return;
+        }
+        if (c.httpOnlyPort && detected != WireProtocol::Http) {
+            logLine("warning", "client %s sent non-HTTP traffic to web port: closing", c.peer.c_str());
+            c.dead = true;
+            return;
+        }
+        if (!c.httpOnlyPort && detected == WireProtocol::Http && opt_.webPort >= 0) {
+            logLine("warning", "client %s sent HTTP to SDR-only port: closing", c.peer.c_str());
             c.dead = true;
             return;
         }
@@ -1503,13 +1541,16 @@ int Server::run()
         fds.clear();
         fds.push_back({listenFd_, POLLIN, 0});
         fds.push_back({eventFd_, POLLIN, 0});
+        const bool haveWeb = webListenFd_ >= 0;
+        if (haveWeb) fds.push_back({webListenFd_, POLLIN, 0});
+        const size_t connBase = fds.size();
         for (auto& c : conns_) fds.push_back({c->fd, short(POLLIN | (c->queue.empty() ? 0 : POLLOUT)), 0});
         const int ready = poll(fds.data(), nfds_t(fds.size()), 100);
         if (ready < 0 && errno != EINTR) { logLine("error", "poll: %s", std::strerror(errno)); break; }
         if (ready > 0) {
             const size_t had = conns_.size();
             for (size_t i = 0; i < had; i++) {
-                const short got = fds[i + 2].revents;
+                const short got = fds[connBase + i].revents;
                 if (got & (POLLERR | POLLHUP | POLLNVAL)) { if (!(got & POLLIN)) conns_[i]->dead = true; }
                 if (got & POLLIN) readFrom(*conns_[i]);
                 if (got & POLLOUT) flush(*conns_[i]);
@@ -1519,7 +1560,8 @@ int Server::run()
                 if (read(eventFd_, &count, sizeof count) < 0) {}
                 for (const Encoded& e : pipeline_->take()) distribute(e);
             }
-            if (fds[0].revents & POLLIN) acceptClient();
+            if (fds[0].revents & POLLIN) acceptClient(listenFd_, false);
+            if (haveWeb && (fds[2].revents & POLLIN)) acceptClient(webListenFd_, true);
         }
         const double now = monotonicSeconds();
         // Close unclassified connections that exceed the bounded handshake timeout
@@ -1567,6 +1609,7 @@ int Server::run()
     conns_.clear();
     pipeline_.reset();
     close(listenFd_);
+    if (webListenFd_ >= 0) close(webListenFd_);
     close(eventFd_);
     return 0;
 }
@@ -1586,6 +1629,8 @@ void usage()
         "  --buffer-seconds S   how much to queue for a slow client before dropping samples (default 5)\n"
         "  --max-clients N      default 4; the first SDR client to connect controls the radio\n"
         "  --settle-ms N        samples to discard after a retune while the radio settles (default 100)\n"
+        "  --web-port N         separate TCP port for Web UI (0 disables HTTP; omit to share --port)\n"
+        "  --web-bind ADDRESS   IPv4 address for --web-port (default 0.0.0.0)\n"
         "  --web-token TOKEN    require Bearer / X-Auth-Token for POST /api/settings\n"
         "  --web-readonly       disable live settings mutations via the web UI\n"
         "  --config PATH        load/save Web UI settings across restarts\n"
@@ -1616,6 +1661,8 @@ int main(int argc, char** argv)
         else if (a == "--buffer-seconds") o.bufferSeconds = std::atof(value().c_str());
         else if (a == "--max-clients") o.maxClients = std::atoi(value().c_str());
         else if (a == "--settle-ms") o.settleMs = std::atoi(value().c_str());
+        else if (a == "--web-port") o.webPort = std::atoi(value().c_str());
+        else if (a == "--web-bind") o.webBind = value();
         else if (a == "--web-token") o.webToken = value();
         else if (a == "--web-readonly") o.webReadOnly = true;
         else if (a == "--config") o.configPath = value();
