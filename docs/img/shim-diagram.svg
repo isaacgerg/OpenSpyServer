@@ -16,7 +16,7 @@
 
   <!-- Title -->
   <text x="28" y="34" fill="#e6edf3" font-family="system-ui,-apple-system,sans-serif" font-size="16" font-weight="600">Using oss-bridge to run SDR# Full IQ over a Wi-Fi link</text>
-  <text x="28" y="54" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="12">Compressed OpenSpyServer IQ crosses the network; uncompressed SpyServer Float32 IQ stays on localhost loopback.</text>
+  <text x="28" y="54" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="12">Compressed OpenShannon IQ crosses the network; uncompressed SpyServer Float32 IQ stays on localhost loopback.</text>
 
   <!-- Left Host Box: Raspberry Pi -->
   <rect x="28" y="76" width="275" height="256" rx="10" fill="#182028" stroke="#2a3542" stroke-width="1.5"/>
@@ -35,7 +35,7 @@
   <!-- openspyserver -->
   <rect x="44" y="214" width="243" height="102" rx="7" fill="#131c26" stroke="#3b82f6" stroke-width="1.5"/>
   <text x="58" y="236" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="600">openspyserver</text>
-  <text x="58" y="255" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">:5555  OSS + SpyServer (IQ)</text>
+  <text x="58" y="255" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">:5555  OpenShannon + SpyServer</text>
   <text x="58" y="273" fill="#8b98a8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">:80    Web status &amp; control</text>
   <text x="58" y="297" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Noise-floor quantization + Rice coding</text>
 
@@ -43,7 +43,7 @@
   <line x1="303" y1="255" x2="474" y2="255" stroke="#3b82f6" stroke-width="2.5" stroke-dasharray="6,4" marker-end="url(#arr-blue)"/>
   <rect x="318" y="182" width="142" height="62" rx="6" fill="#131c26" stroke="#2a3542"/>
   <text x="389" y="201" text-anchor="middle" fill="#93c5fd" font-family="system-ui,-apple-system,sans-serif" font-size="12" font-weight="600">Wi-Fi / LAN</text>
-  <text x="389" y="218" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">OSS v2 (5–7 b/s)</text>
+  <text x="389" y="218" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">OpenShannon v2</text>
   <text x="389" y="234" text-anchor="middle" fill="#22c55e" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">~5.5 Mbps @ 768 kS/s</text>
 
   <!-- Right Host Box: Listening PC -->
@@ -55,7 +55,7 @@
   <rect x="496" y="198" width="182" height="118" rx="7" fill="#13221a" stroke="#22c55e" stroke-width="1.5"/>
   <text x="510" y="220" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="600">oss-bridge</text>
   <text x="510" y="239" fill="#86efac" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">127.0.0.1:5555</text>
-  <text x="510" y="259" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Decodes OSS IQ</text>
+  <text x="510" y="259" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Decodes OpenShannon IQ</text>
   <text x="510" y="275" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Translates to SpyServer</text>
   <text x="510" y="291" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Float32 / Int16 / Uint8 + FFT</text>
   <text x="510" y="307" fill="#8b98a8" font-family="system-ui,-apple-system,sans-serif" font-size="11">Serves local bridge GUI</text>

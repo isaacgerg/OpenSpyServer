@@ -5,26 +5,28 @@ sample where SpyServer uses 16 or 32. I built it for a radio that sits on a Rasp
 link.
 
 OpenSpyServer is intended for software that needs every sample of a wide band from a radio on a weak link. It speaks
-its own compressed protocol alongside a clean-room SpyServer compatibility interface and a status web page on the same
-port (default 5555). A small C++ client library is in this repository, and [the protocol is documented](docs/PROTOCOL.md).
+its own compressed protocol (**OpenShannon**) alongside a clean-room SpyServer compatibility interface and a status
+web page on the same port (default 5555), or with the web page split onto its own port such as 80. A small C++ client
+library is in this repository, and [the protocol is documented](docs/PROTOCOL.md).
 
 OpenSpyServer is an independent project and is not affiliated with Airspy. The SpyServer compatibility interface is a
 clean-room implementation of the protocol; no source code from any other project was used to construct it, and there
 may be errors in it.
 
-<img src="docs/img/webui.png" alt="OpenSpyServer web status and control page showing an OSS v2 client and a SpyServer client streaming from the same port" width="800">
+<img src="docs/img/webui.png" alt="OpenSpyServer web status and control page showing an OpenShannon v2 client and a SpyServer client streaming from the same port with a 10-minute traffic graph" width="800">
 
-The status page is served on the same port as the IQ streams (`http://HOST:5555/`). It lists connected OpenSpyServer
-and SpyServer clients with their format, sample rate, live bitrate, and queue depth, exposes live radio and FFT
-controls, and keeps a rolling UTC activity log.
+The status page is served on the same port as the IQ streams (`http://HOST:5555/`) or on a dedicated `--web-port`
+such as port 80. It lists connected OpenShannon and SpyServer clients with their format, sample rate, live bitrate,
+and queue depth, plots a 10-minute per-client traffic graph, exposes live radio and FFT controls, and keeps a rolling
+UTC activity log.
 
-## The OpenSpyServer protocol
+## The OpenShannon protocol
 
 Streaming raw complex baseband over Wi-Fi spends most of the link on quantization noise below the RF noise floor of
-the band. OpenSpyServer replaces fixed 8-, 16-, or 32-bit sample formats with a protocol built around
+the band. OpenShannon replaces fixed 8-, 16-, or 32-bit sample formats with a protocol built around
 noise-floor-tracking compression, exact sample accounting, and versioned capability negotiation.
 
-The protocol provides four main benefits over uncompressed IQ streaming:
+The OpenShannon protocol provides four main benefits over uncompressed IQ streaming:
 
 1. **Lower wire rate while keeping full dynamic range.** The server tracks the band's noise floor continuously, sets
    the quantization step relative to that floor (half of the noise standard deviation by default, which raises the
@@ -36,15 +38,15 @@ The protocol provides four main benefits over uncompressed IQ streaming:
    block, so downstream DSP knows the exact sample boundary where center frequency, sample rate, or attenuation
    changed. When a link stall fills a client's buffer (5 s by default), the server sends a `Dropped` message with the
    first skipped sample index and count.
-3. **Version and capability negotiation (OSS v2).** Clients open with a `Hello` message advertising a supported
-   version range (`proto_min`, `proto_max`) and a 64-bit capability bitmask (`caps`), while v1 clients opening with
-   `Set` continue to work unchanged. The server replies in `Info` with the negotiated version and capability
-   intersection. Negotiated v2 sessions add `Ping`/`Pong` probes and optional TLV extension headers in message byte
-   3, so future codecs or per-client channels can be introduced without breaking older parsers.
+3. **Version and capability negotiation (OpenShannon v2).** Clients open with a `Hello` message advertising a
+   supported version range (`proto_min`, `proto_max`) and a 64-bit capability bitmask (`caps`), while v1 clients
+   opening with `Set` continue to work unchanged. The server replies in `Info` with the negotiated version and
+   capability intersection. Negotiated v2 sessions add `Ping`/`Pong` probes and optional TLV extension headers in
+   message byte 3, so future codecs or per-client channels can be introduced without breaking older parsers.
 4. **Single-port multiplexing and local bridging.** One TCP port (default 5555) classifies each incoming connection
-   from its opening bytes as OpenSpyServer, SpyServer, or HTTP. Existing SpyServer clients such as SDR# can connect
-   directly, or connect over loopback through `oss-bridge` so the compressed OSS stream crosses the Wi-Fi link while
-   SDR# receives full-rate Float32 or Int16 IQ locally.
+   from its opening bytes as OpenShannon, SpyServer, or HTTP. Existing SpyServer clients such as SDR# can connect
+   directly, or connect over loopback through `oss-bridge` so the compressed OpenShannon stream crosses the Wi-Fi
+   link while SDR# receives full-rate Float32 or Int16 IQ locally.
 
 ## Comparison with SpyServer
 
@@ -57,13 +59,14 @@ The protocol provides four main benefits over uncompressed IQ streaming:
 | Retuning                       | IQ messages do not carry a frequency, so the client has to guess when the change took effect | Every block is tied to the settings it was received with |
 | Timestamps                     | None                                              | UTC time of the first sample of every block             |
 | Server health                  | Not reported                                      | CPU temperature, Pi under-voltage and throttling, Wi-Fi signal, clock sync and queue depth, once a second |
-| Clients                        | SDR#, SDR++ and others                            | OpenSpyServer clients, SpyServer clients, and a status web page |
+| Clients                        | SDR#, SDR++ and others                            | OpenShannon clients, SpyServer clients, and a status web page |
 | Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+ only                                         |
-| Narrow-band and FFT-only modes | Yes                                               | Yes on the SpyServer interface; the OSS protocol sends the whole band |
+| Narrow-band and FFT-only modes | Yes                                               | Yes on the SpyServer interface; OpenShannon sends the whole band |
 | Runs on                        | Windows and Linux                                 | Server on Linux; client library and `oss-bridge` on Windows and Linux |
 
-OpenSpyServer still supports only the Airspy HF+ family. On the same TCP port it serves its own compressed protocol,
-a clean-room SpyServer compatibility interface for clients such as SDR#, and a browser status page.
+OpenSpyServer still supports only the Airspy HF+ family. On the same TCP port it serves the compressed OpenShannon
+protocol, a clean-room SpyServer compatibility interface for clients such as SDR#, and an optional browser status
+page.
 
 ## Measurements
 
@@ -181,8 +184,8 @@ To run SDR# in Full IQ mode over Wi-Fi without sending 24 to 49 Mbit/s of raw Sp
 
 <img src="docs/img/shim-diagram.svg" alt="Architecture diagram showing openspyserver on a Raspberry Pi at 192.168.1.50 sending compressed OSS IQ over Wi-Fi to oss-bridge on a PC at 192.168.1.100, which feeds SDR# over localhost loopback at sdr://localhost:5555" width="820">
 
-`oss-bridge` connects to `openspyserver` using the compressed OSS v2 protocol over the network, decodes the IQ
-stream locally, and serves a SpyServer endpoint alongside its own status page on `127.0.0.1:5555`. SDR# connects
+`oss-bridge` connects to `openspyserver` using the compressed OpenShannon v2 protocol over the network, decodes the
+IQ stream locally, and serves a SpyServer endpoint alongside its own status page on `127.0.0.1:5555`. SDR# connects
 to `sdr://localhost:5555` and receives uncompressed Float32, Int24, Int16, or Uint8 IQ over loopback while only the
 compressed stream crosses Wi-Fi.
 

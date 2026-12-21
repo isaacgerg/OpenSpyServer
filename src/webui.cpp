@@ -285,8 +285,14 @@ std::string serializeStateJson(const StateSnapshot& st)
         j += "\"tx_kbps\":" + fmtDouble(c.txMbps * 1000.0, 1) + ",";
         j += "\"tx_mbps\":" + fmtDouble(c.txMbps, 3) + ",";
         j += "\"dropped_samples\":" + std::to_string(c.droppedSamples) + ",";
-        j += "\"queue_fill_pct\":" + fmtDouble(c.queueFillPct, 1);
-        j += "}";
+        j += "\"queue_fill_pct\":" + fmtDouble(c.queueFillPct, 1) + ",";
+        j += "\"history_step_sec\":" + std::to_string(c.historyStepSec) + ",";
+        j += "\"tx_history\":[";
+        for (size_t k = 0; k < c.txHistoryMbps.size(); k++) {
+            if (k) j += ',';
+            j += fmtDouble(c.txHistoryMbps[k], 3);
+        }
+        j += "]}";
     }
     j += "],\"events\":[";
     for (size_t i = 0; i < st.events.size(); i++) {
@@ -336,6 +342,10 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .logip{color:var(--accent)}
 .btn-sm{padding:3px 8px;font-size:12px;background:#dc2626;border-color:#dc2626}
 .btn-sm:hover:not(:disabled){background:#b91c1c}
+.chartbox{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.chartbox svg{display:block;width:100%;height:170px}
+.legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;font-size:12px;color:var(--muted)}
+.swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:middle}
 </style>
 </head>
 <body>
@@ -347,7 +357,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
   <div class="card"><div class="k">Centre Frequency</div><div class="v" id="freq">-</div></div>
   <div class="card"><div class="k">Sample Rate</div><div class="v" id="rate">-</div></div>
   <div class="card"><div class="k">Total Outbound</div><div class="v" id="tx">-</div></div>
-  <div class="card"><div class="k">OSS Stream</div><div class="v" id="oss">-</div></div>
+  <div class="card"><div class="k">OpenShannon Stream</div><div class="v" id="oss">-</div></div>
   <div class="card"><div class="k">RF Overruns / Clipped</div><div class="v" id="rf">-</div></div>
   <div class="card"><div class="k">DSP Encode</div><div class="v" id="enc">-</div></div>
 </div>
@@ -357,6 +367,13 @@ button:disabled{opacity:.5;cursor:not-allowed}
     <thead><tr><th>Peer</th><th>Protocol</th><th>Name</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Action</th></tr></thead>
     <tbody id="clients"><tr><td colspan="10" style="color:var(--muted)">No clients connected</td></tr></tbody>
   </table>
+</section>
+<section>
+  <h2>Client Traffic (Last 10 Minutes)</h2>
+  <div class="chartbox">
+    <svg id="traffic-svg" viewBox="0 0 920 170" preserveAspectRatio="none"></svg>
+    <div id="traffic-legend" class="legend"><span>No active traffic history</span></div>
+  </div>
 </section>
 <section id="ctrl-panel">
   <h2>Live Radio Control</h2>
@@ -423,10 +440,57 @@ function render(s){
   const tb=$('clients');
   if(!s.clients||!s.clients.length){tb.innerHTML='<tr><td colspan="10" style="color:var(--muted)">No clients connected</td></tr>';}
   else{tb.innerHTML=s.clients.map(c=>'<tr><td>'+esc(c.peer)+'</td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join('');}
+  renderTrafficChart(s.clients||[]);
   const lg=$('log');
   if(s.events&&s.events.length){
     lg.innerHTML=s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join('');
   }
+}
+const COLORS=['#22c55e','#3b82f6','#f59e0b','#a855f7','#ec4899','#14b8a6'];
+function renderTrafficChart(clients){
+  const svg=$('traffic-svg'), leg=$('traffic-legend');
+  const W=920, H=170, L=58, R=12, T=12, B=24, PW=W-L-R, PH=H-T-B;
+  const active=clients.filter(c=>c.tx_history&&c.tx_history.length);
+  if(!active.length){
+    svg.innerHTML='<text x="'+(W/2)+'" y="'+(H/2)+'" text-anchor="middle" fill="#8b98a8" font-size="12" font-family="system-ui,sans-serif">Waiting for client traffic...</text>';
+    leg.innerHTML='<span>No active clients</span>';
+    return;
+  }
+  let maxVal=0.1;
+  for(const c of active)for(const v of c.tx_history)if(v>maxVal)maxVal=v;
+  maxVal*=1.12;
+  let out='';
+  for(let i=0;i<=3;i++){
+    const frac=i/3, y=T+PH*(1-frac), val=maxVal*frac;
+    const lbl=val>=1?val.toFixed(1)+'M':Math.round(val*1000)+'k';
+    out+='<line x1="'+L+'" y1="'+y.toFixed(1)+'" x2="'+(W-R)+'" y2="'+y.toFixed(1)+'" stroke="#233040" stroke-width="1"/>';
+    out+='<text x="'+(L-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">'+lbl+'</text>';
+  }
+  out+='<text x="'+L+'" y="'+(H-5)+'" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">-10m</text>';
+  out+='<text x="'+(L+PW/2)+'" y="'+(H-5)+'" text-anchor="middle" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">-5m</text>';
+  out+='<text x="'+(W-R)+'" y="'+(H-5)+'" text-anchor="end" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">now</text>';
+  const legItems=[];
+  active.forEach((c,idx)=>{
+    const col=COLORS[idx%COLORS.length];
+    const hist=c.tx_history, step=c.history_step_sec||1, n=hist.length;
+    const pts=[];
+    for(let i=0;i<n;i++){
+      const ageSec=(n-1-i)*step;
+      const x=W-R-Math.min(1,ageSec/600)*PW;
+      const y=T+PH*(1-Math.min(1,hist[i]/maxVal));
+      pts.push(x.toFixed(1)+','+y.toFixed(1));
+    }
+    if(pts.length===1){
+      const [cx,cy]=pts[0].split(',');
+      out+='<circle cx="'+cx+'" cy="'+cy+'" r="3.5" fill="'+col+'"/>';
+    }else{
+      out+='<polyline fill="none" stroke="'+col+'" stroke-width="2" points="'+pts.join(' ')+'"/>';
+    }
+    const fmt=c.tx_mbps>=1?c.tx_mbps.toFixed(2)+' Mbps':(c.tx_mbps*1000).toFixed(0)+' kbps';
+    legItems.push('<span><span class="swatch" style="background:'+col+'"></span>'+esc(c.peer)+' · '+esc(c.protocol)+' ('+esc(c.name)+') — <strong style="color:var(--fg)">'+fmt+'</strong></span>');
+  });
+  svg.innerHTML=out;
+  leg.innerHTML=legItems.join('');
 }
 async function disconnectClient(id){
   const headers={'Content-Type':'application/json'};

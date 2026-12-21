@@ -252,6 +252,7 @@ struct Conn {
     // Telemetry
     uint64_t sentBytes = 0, sentBytesAtStatus = 0;
     double lastTxMbps = 0;
+    std::deque<double> txHistoryMbps; // 1-second samples, up to 600s (10 min)
 
     bool isSdrClient() const { return proto == WireProtocol::Oss || proto == WireProtocol::SpyServer; }
 };
@@ -511,6 +512,8 @@ void Server::sendStatus(Conn& c, double seconds)
     const double sentBps = 8.0 * double(c.sentBytes - c.sentBytesAtStatus) / seconds;
     c.lastTxMbps = sentBps * 1e-6;
     c.sentBytesAtStatus = c.sentBytes;
+    c.txHistoryMbps.push_back(c.lastTxMbps);
+    while (c.txHistoryMbps.size() > 600) c.txHistoryMbps.pop_front();
     if (c.proto != WireProtocol::Oss || !c.ossHandshakeDone) return;
     Fields f = {{"time_ns", std::to_string(realtimeNs())},
                 {"radio", running_ ? "1" : "0"},
@@ -659,9 +662,9 @@ void Server::readFrom(Conn& c)
             c.proto = detected;
             if (controller_ == 0) controller_ = c.id;
             logLine("info", "client %s classified as %s%s", c.peer.c_str(),
-                    detected == WireProtocol::Oss ? "OSS" : "SpyServer",
+                    detected == WireProtocol::Oss ? "OpenShannon" : "SpyServer",
                     canControl(c) ? " (controls the radio)" : " (listens only)");
-            recordEvent(c.peer, std::string("connected as ") + (detected == WireProtocol::Oss ? "OSS" : "SpyServer") +
+            recordEvent(c.peer, std::string("connected as ") + (detected == WireProtocol::Oss ? "OpenShannon" : "SpyServer") +
                                     (canControl(c) ? " (controller)" : " (listener)"));
         } else if (detected == WireProtocol::Http) {
             if (httpClientCount() >= MaxHttpConns) {
@@ -1054,7 +1057,7 @@ web::StateSnapshot Server::buildSnapshot() const
         web::ClientSnapshot cs;
         cs.id = c->id;
         cs.peer = c->peer;
-        cs.protocol = c->proto == WireProtocol::SpyServer ? "SpyServer" : ("OSS v" + std::to_string(c->ossProto));
+        cs.protocol = c->proto == WireProtocol::SpyServer ? "SpyServer" : ("OpenShannon v" + std::to_string(c->ossProto));
         cs.name = c->name;
         if (c->proto == WireProtocol::SpyServer) {
             const char* fmt = c->spy.iqFormat == spy::FormatUint8 ? "Uint8"
@@ -1085,6 +1088,19 @@ web::StateSnapshot Server::buildSnapshot() const
         } else {
             cs.droppedSamples = c->queue.droppedSamples();
             cs.queueFillPct = std::min(100.0, 100.0 * double(c->queue.waitingSamples()) / maxQ);
+        }
+        // Downsample 600s history to <= 120 points when long, or 1s resolution when < 120s
+        if (c->txHistoryMbps.size() <= 120) {
+            cs.historyStepSec = 1;
+            cs.txHistoryMbps.assign(c->txHistoryMbps.begin(), c->txHistoryMbps.end());
+        } else {
+            cs.historyStepSec = 5;
+            for (size_t i = 0; i < c->txHistoryMbps.size(); i += 5) {
+                double sum = 0;
+                size_t cnt = 0;
+                for (size_t j = i; j < i + 5 && j < c->txHistoryMbps.size(); j++) { sum += c->txHistoryMbps[j]; cnt++; }
+                cs.txHistoryMbps.push_back(sum / double(cnt));
+            }
         }
         s.clients.push_back(std::move(cs));
     }
@@ -1315,7 +1331,7 @@ void Server::handleSet(Conn& c, const Fields& f)
         if (want != c.streaming) {
             c.streaming = want;
             logLine("info", "client %s (%s) %s", c.peer.c_str(), c.name.c_str(), want ? "is listening" : "stopped listening");
-            recordEvent(c.peer, want ? "started OSS stream" : "stopped OSS stream");
+            recordEvent(c.peer, want ? "started OpenShannon stream" : "stopped OpenShannon stream");
         }
     }
 }

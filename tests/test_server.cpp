@@ -570,7 +570,7 @@ TEST(webDashboardSseAndLiveSettingsControlWorkOnSamePort)
     // GET /api/state returns JSON with connected OSS client
     const std::string stateJson = httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(stateJson.find("200 OK") != std::string::npos && stateJson.find("\"centre_hz\":7200000") != std::string::npos);
-    CHECK(stateJson.find("\"OSS v1\"") != std::string::npos);
+    CHECK(stateJson.find("\"OpenShannon v1\"") != std::string::npos);
 
     // POST /api/settings without token -> 401
     const std::string body = "{\"centre_hz\":7150000}";

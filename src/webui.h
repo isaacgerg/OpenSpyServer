@@ -52,9 +52,9 @@ std::string_view dashboardHtml();
 struct ClientSnapshot {
     uint64_t id = 0;
     std::string peer;
-    std::string protocol;     // "OSS v1", "OSS v2", "SpyServer"
+    std::string protocol;     // "OpenShannon v1", "OpenShannon v2", "SpyServer"
     std::string name;
-    std::string format;       // e.g. "Int16 (IQ+FFT)" or "floor:6 (auto)"
+    std::string format;       // e.g. "Full IQ · Float32" or "Full IQ · floor:6 (auto)"
     bool canControl = false;
     bool streaming = false;
     uint32_t rate = 0;
@@ -62,6 +62,8 @@ struct ClientSnapshot {
     double txMbps = 0;
     uint64_t droppedSamples = 0;
     double queueFillPct = 0;
+    uint32_t historyStepSec = 1;
+    std::vector<double> txHistoryMbps; // up to 10 minutes of per-client traffic
 };
 
 struct LogEntry {

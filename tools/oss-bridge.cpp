@@ -210,11 +210,11 @@ button{background:var(--accent);border-color:var(--accent);color:#fff;font-weigh
   <span id="status" class="badge">Disconnected</span>
 </header>
 <div class="grid">
-  <div class="card"><div class="k">Wi-Fi In (OSS)</div><div class="v" id="rx">-</div></div>
+  <div class="card"><div class="k">Wi-Fi In (OpenShannon)</div><div class="v" id="rx">-</div></div>
   <div class="card"><div class="k">Local Out (SDR#)</div><div class="v" id="tx">-</div></div>
   <div class="card"><div class="k">Wire Savings</div><div class="v" id="ratio">-</div></div>
   <div class="card"><div class="k">Centre / Rate</div><div class="v" id="freq">-</div></div>
-  <div class="card"><div class="k">OSS Bits / Sample</div><div class="v" id="bps">-</div></div>
+  <div class="card"><div class="k">OpenShannon Bits / Sample</div><div class="v" id="bps">-</div></div>
   <div class="card"><div class="k">Drops (Radio / Link)</div><div class="v" id="drops">-</div></div>
 </div>
 <section>
@@ -224,8 +224,8 @@ button{background:var(--accent);border-color:var(--accent);color:#fff;font-weigh
     <label>Remote Port<input name="remote_port" type="number" min="1" max="65535"></label>
     <label>Sample Rate<select name="rate"></select></label>
     <label>Centre (Hz)<input name="centre_hz" type="number" step="1"></label>
-    <label>OSS Quality<input name="quality" type="text" placeholder="floor:6 or bits:16"></label>
-    <label>OSS Coding<select name="coding"><option value="auto">auto</option><option value="samples">samples</option><option value="transform">transform</option></select></label>
+    <label>OpenShannon Quality<input name="quality" type="text" placeholder="floor:6 or bits:16"></label>
+    <label>OpenShannon Coding<select name="coding"><option value="auto">auto</option><option value="samples">samples</option><option value="transform">transform</option></select></label>
     <label>Local FFT Size<select name="fft_size"><option value="1024">1024</option><option value="2048">2048</option><option value="4096">4096</option><option value="8192">8192</option><option value="16384">16384</option><option value="32768">32768</option><option value="65536">65536</option></select></label>
     <label>Local FFT FPS<input name="fft_fps" type="number" min="1" max="60"></label>
     <button type="submit">Apply / Connect</button>
