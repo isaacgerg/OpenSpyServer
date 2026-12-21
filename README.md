@@ -48,13 +48,13 @@ rounds the samples to a step just under it, and compresses what is left.
 | Retuning                       | IQ messages do not carry a frequency, so the client has to guess when the change took effect | Every block is tied to the settings it was received with |
 | Timestamps                     | None                                              | UTC time of the first sample of every block             |
 | Server health                  | Not reported                                      | CPU temperature, Pi under-voltage and throttling, Wi-Fi signal, clock sync and queue depth, once a second |
-| Clients                        | SDR#, SDR++ and others                            | A custom client, using the library here                        |
+| Clients                        | SDR#, SDR++ and others                            | OpenSpyServer clients, SpyServer clients, and a status web page |
 | Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+ only                                         |
-| Narrow-band and FFT-only modes | Yes                                               | No. It only sends the whole band                        |
-| Runs on                        | Windows and Linux                                 | Linux                                                   |
+| Narrow-band and FFT-only modes | Yes                                               | Yes on the SpyServer interface; the OSS protocol sends the whole band |
+| Runs on                        | Windows and Linux                                 | Server on Linux; client library and `oss-bridge` on Windows and Linux |
 
-The last four rows are what OpenSpyServer gives up. For listening to a remote radio in SDR#, SpyServer is the right
-tool.
+OpenSpyServer still supports only the Airspy HF+ family. On the same TCP port it serves its own compressed protocol,
+a clean-room SpyServer compatibility interface for clients such as SDR#, and a browser status page.
 
 ## Measurements
 
@@ -153,8 +153,9 @@ The server is started on the machine with the radio:
 
     build/openspyserver
 
-It listens on port 5556 and opens the radio when the first client asks for samples. From another machine, the stream
-can be checked with `oss-cli`:
+It listens on port 5555 by default and opens the radio when the first client asks for samples. The same port accepts
+OpenSpyServer clients, SpyServer clients (such as SDR#), and HTTP requests for the status and control web page
+(`http://HOST:5555/`). From another machine, the stream can be checked with `oss-cli`:
 
     build/oss-cli HOST --rate 768000 --centre 7200000 --seconds 30
 
@@ -162,25 +163,36 @@ can be checked with `oss-cli`:
 radio, samples dropped on the way, and the longest pause in the stream. The option `--out band.cf32` saves the
 samples.
 
-To run it as a service on a Raspberry Pi, the install script is run from the build folder. If the user is not `pi`,
-`deploy/openspyserver.service` has to be edited first.
+To use SDR# with Full IQ over a weak Wi-Fi link without paying the raw SpyServer bitrate over the air, run
+`oss-bridge` on the listening PC:
+
+    build/oss-bridge --remote HOST:5555
+
+`oss-bridge` pulls the compressed OpenSpyServer stream over the network and exposes a local SpyServer endpoint and
+status page on `127.0.0.1:5555`, so SDR# can connect to `sdr://127.0.0.1:5555` over loopback.
+
+To run the server as a service on a Raspberry Pi, the install script is run from the build folder. If the user is not
+`pi`, `deploy/openspyserver.service` has to be edited first.
 
     cd build && sh ../deploy/install.sh
 
-It can run next to SpyServer on the same machine. They use different ports, and whichever has a listener holds the
-radio.
+Because OpenSpyServer defaults to port 5555, it can replace stock SpyServer directly on that port, or run beside it
+on a different `--port`.
 
 ### Server options
 
-    --port N             TCP port (default 5556)
+    --port N             TCP port (default 5555)
     --bind ADDRESS       address to listen on (default 0.0.0.0)
     --serial HEX         which Airspy HF+, if there are several
     --rate N             sample rate until a client picks one (default 768000)
     --centre HZ          centre frequency until a client picks one (default 7200000)
     --quality Q          floor:N or bits:N (default floor:6)
     --buffer-seconds S   how much to hold for a slow client before dropping (default 5)
-    --max-clients N      default 4; the first to connect controls the radio, the rest listen
+    --max-clients N      default 4; the first SDR client to connect controls the radio, the rest listen
     --settle-ms N        samples discarded after a retune while the radio settles (default 100)
+    --web-token TOKEN    require Bearer or X-Auth-Token for web control mutations
+    --web-readonly       disable live settings changes and disconnects from the web page
+    --config PATH        save and reload web UI settings across restarts
     --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients
     --device sim         a simulated radio, for testing without hardware
 
@@ -212,4 +224,4 @@ language.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 only (`AGPL-3.0-only`). See [LICENSE](LICENSE).
