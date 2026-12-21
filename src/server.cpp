@@ -323,6 +323,8 @@ private:
     uint32_t fftSize_ = 1024;
     uint32_t fftFps_ = 20;
     std::vector<cfloat> fftHistory_; // rolling tail up to 65536 samples for large SpyServer FFTs
+    std::vector<float> webPsdDb_;    // cached 256-bin PSD for Web UI
+    void updateWebPsd();
     struct Epoch { Tuning tuning; uint32_t stream = 0; };
     std::map<uint32_t, Epoch> epochs_;
     uint32_t currentEpoch_ = 0, stream_ = 0;
@@ -946,6 +948,7 @@ void Server::readHttp(Conn& c)
         pushString(c, web::httpResponse(200, "OK", "text/html; charset=utf-8", web::dashboardHtml()));
         c.closeAfterFlush = true;
     } else if (req.method == "GET" && req.path == "/api/state") {
+        updateWebPsd();
         pushString(c, web::httpResponse(200, "OK", "application/json", web::serializeStateJson(buildSnapshot())));
         c.closeAfterFlush = true;
     } else if (req.method == "GET" && req.path == "/events") {
@@ -1055,6 +1058,7 @@ web::StateSnapshot Server::buildSnapshot() const
     s.streamMbps = streamBps_ * 1e-6;
     s.bitsPerSample = bitsPerSample_;
     s.encodeMs = encodeMs_;
+    s.psdDb = running_ ? webPsdDb_ : std::vector<float>{};
     const double maxQ = double(std::max<uint64_t>(1, maxQueueSamples()));
     for (const auto& c : conns_) {
         if (c->dead || !c->isSdrClient()) continue;
@@ -1432,12 +1436,39 @@ bool Server::startRadio()
     return true;
 }
 
+void Server::updateWebPsd()
+{
+    if (!running_ || fftHistory_.size() < 1024) { webPsdDb_.clear(); return; }
+    constexpr size_t N = 1024;
+    constexpr size_t Bins = 256;
+    static const Fft fft(N);
+    const cfloat* src = fftHistory_.data() + (fftHistory_.size() - N);
+    std::vector<std::complex<double>> buf(N);
+    for (size_t i = 0; i < N; i++) {
+        const double w = 0.5 * (1.0 - std::cos(2.0 * M_PI * double(i) / double(N - 1)));
+        buf[i] = std::complex<double>(src[i].real(), src[i].imag()) * w;
+    }
+    fft.forward(buf.data());
+    const double norm = 4.0 / double(N * N);
+    webPsdDb_.resize(Bins);
+    for (size_t b = 0; b < Bins; b++) {
+        const size_t i0 = b * (N / Bins);
+        double peak = 1e-20;
+        for (size_t k = 0; k < (N / Bins); k++) {
+            const size_t idx = (i0 + k + N / 2) % N;
+            peak = std::max(peak, std::norm(buf[idx]) * norm);
+        }
+        webPsdDb_[b] = float(10.0 * std::log10(peak));
+    }
+}
+
 void Server::stopRadio()
 {
     if (!running_) return;
     dev_->stop();
     blocker_.reset();
     fftHistory_.clear();
+    webPsdDb_.clear();
     running_ = false;
 }
 
@@ -1615,6 +1646,7 @@ int Server::run()
             bool anySse = false;
             for (auto& c : conns_) if (!c->dead && c->isSse) { anySse = true; break; }
             if (anySse) {
+                updateWebPsd();
                 const std::string ev = web::sseEvent(web::serializeStateJson(buildSnapshot()));
                 for (auto& c : conns_) {
                     if (!c->dead && c->isSse && c->queue.waitingBytes() < (1u << 20)) pushString(*c, ev);

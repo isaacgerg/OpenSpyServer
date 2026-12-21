@@ -268,6 +268,12 @@ std::string serializeStateJson(const StateSnapshot& st)
     j += "\"stream_mbps\":" + fmtDouble(st.streamMbps, 3) + ",";
     j += "\"bits_per_sample\":" + fmtDouble(st.bitsPerSample, 2) + ",";
     j += "\"encode_ms\":" + fmtDouble(st.encodeMs, 3) + ",";
+    j += "\"psd_db\":[";
+    for (size_t i = 0; i < st.psdDb.size(); i++) {
+        if (i) j += ',';
+        j += fmtDouble(st.psdDb[i], 1);
+    }
+    j += "],";
     j += "\"clients\":[";
     for (size_t i = 0; i < st.clients.size(); i++) {
         if (i) j += ',';
@@ -355,12 +361,19 @@ button:disabled{opacity:.5;cursor:not-allowed}
 </header>
 <div class="grid">
   <div class="card"><div class="k">Centre Frequency</div><div class="v" id="freq">-</div></div>
-  <div class="card"><div class="k">Sample Rate</div><div class="v" id="rate">-</div></div>
+  <div class="card"><div class="k">Sample Rate (BW)</div><div class="v" id="rate">-</div></div>
+  <div class="card"><div class="k">Band Span (Min – Max)</div><div class="v" id="span" style="font-size:15px">-</div></div>
   <div class="card"><div class="k">Total Outbound</div><div class="v" id="tx">-</div></div>
   <div class="card"><div class="k">OpenShannon Stream</div><div class="v" id="oss">-</div></div>
   <div class="card"><div class="k">RF Overruns / Clipped</div><div class="v" id="rf">-</div></div>
   <div class="card"><div class="k">DSP Encode</div><div class="v" id="enc">-</div></div>
 </div>
+<section>
+  <h2>Live Band PSD</h2>
+  <div class="chartbox">
+    <svg id="psd-svg" viewBox="0 0 920 155" preserveAspectRatio="none"></svg>
+  </div>
+</section>
 <section>
   <h2>Connected Clients</h2>
   <table>
@@ -412,6 +425,9 @@ function render(s){
   st.className='badge'+(s.radio_running?' on':'');
   $('freq').textContent=(s.centre_hz/1e6).toFixed(6)+' MHz';
   $('rate').textContent=(s.rate/1e3).toFixed(0)+' kS/s';
+  const fMin=(s.centre_hz-s.rate/2)/1e6, fMax=(s.centre_hz+s.rate/2)/1e6;
+  $('span').textContent=fMin.toFixed(3)+' – '+fMax.toFixed(3)+' MHz';
+  renderPsd(s.psd_db||[],s.centre_hz,s.rate,s.radio_running);
   $('tx').textContent=s.total_tx_mbps.toFixed(2)+' Mbps';
   $('oss').textContent=s.stream_mbps.toFixed(2)+' Mbps ('+s.bits_per_sample.toFixed(1)+' b/s)';
   $('rf').textContent=s.radio_lost+' / '+s.rf_clipped;
@@ -447,6 +463,42 @@ function render(s){
   }
 }
 const COLORS=['#22c55e','#3b82f6','#f59e0b','#a855f7','#ec4899','#14b8a6'];
+function renderPsd(bins,fc,rate,running){
+  const svg=$('psd-svg');
+  const W=920, H=155, L=52, R=12, T=10, B=24, PW=W-L-R, PH=H-T-B;
+  if(!running||!bins.length){
+    svg.innerHTML='<text x="'+(W/2)+'" y="'+(H/2)+'" text-anchor="middle" fill="#8b98a8" font-size="12" font-family="system-ui,sans-serif">'+(running?'Waiting for spectrum...':'Radio idle — start a client stream to view live PSD')+'</text>';
+    return;
+  }
+  let lo=1e9, hi=-1e9;
+  for(const v of bins){if(v<lo)lo=v;if(v>hi)hi=v;}
+  const yMin=Math.max(-140,Math.floor((lo-6)/10)*10);
+  const yMax=Math.min(0,Math.max(yMin+30,Math.ceil((hi+8)/10)*10));
+  let out='<defs><linearGradient id="psdg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.35"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/></linearGradient></defs>';
+  for(let i=0;i<=3;i++){
+    const frac=i/3, y=T+PH*(1-frac), db=yMin+(yMax-yMin)*frac;
+    out+='<line x1="'+L+'" y1="'+y.toFixed(1)+'" x2="'+(W-R)+'" y2="'+y.toFixed(1)+'" stroke="#233040" stroke-width="1"/>';
+    out+='<text x="'+(L-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">'+db.toFixed(0)+' dB</text>';
+  }
+  const cx=L+PW/2;
+  out+='<line x1="'+cx.toFixed(1)+'" y1="'+T+'" x2="'+cx.toFixed(1)+'" y2="'+(T+PH)+'" stroke="#3b82f6" stroke-width="1" stroke-dasharray="4,4" opacity="0.6"/>';
+  const fMin=(fc-rate/2)/1e6, fMid=fc/1e6, fMax=(fc+rate/2)/1e6;
+  out+='<text x="'+L+'" y="'+(H-5)+'" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">'+fMin.toFixed(3)+' MHz</text>';
+  out+='<text x="'+cx.toFixed(1)+'" y="'+(H-5)+'" text-anchor="middle" fill="#93c5fd" font-size="10" font-family="ui-monospace,monospace">'+fMid.toFixed(3)+' MHz</text>';
+  out+='<text x="'+(W-R)+'" y="'+(H-5)+'" text-anchor="end" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">'+fMax.toFixed(3)+' MHz</text>';
+  const pts=[];
+  const n=bins.length;
+  for(let i=0;i<n;i++){
+    const x=L+(i/(n-1))*PW;
+    const norm=Math.max(0,Math.min(1,(bins[i]-yMin)/(yMax-yMin)));
+    const y=T+PH*(1-norm);
+    pts.push(x.toFixed(1)+','+y.toFixed(1));
+  }
+  const poly=L+','+(T+PH)+' '+pts.join(' ')+' '+(W-R)+','+(T+PH);
+  out+='<polygon fill="url(#psdg)" points="'+poly+'"/>';
+  out+='<polyline fill="none" stroke="#38bdf8" stroke-width="1.6" points="'+pts.join(' ')+'"/>';
+  svg.innerHTML=out;
+}
 function renderTrafficChart(clients){
   const svg=$('traffic-svg'), leg=$('traffic-legend');
   const W=920, H=170, L=58, R=12, T=12, B=24, PW=W-L-R, PH=H-T-B;

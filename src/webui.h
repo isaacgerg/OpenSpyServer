@@ -102,6 +102,7 @@ struct StateSnapshot {
     double streamMbps = 0;
     double bitsPerSample = 0;
     double encodeMs = 0;
+    std::vector<float> psdDb;          // live 256-bin PSD in dBFS spanning [centre - rate/2, centre + rate/2]
     std::vector<ClientSnapshot> clients;
     std::vector<LogEntry> events;
 };
