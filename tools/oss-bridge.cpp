@@ -766,8 +766,8 @@ void Bridge::sendSpyDeviceInfo(LocalConn& c)
     info.deviceType = spy::DeviceAirspyHf;
     info.serial = uint32_t(std::strtoul(up_.serial.c_str(), nullptr, 16));
     info.maxSampleRate = up_.rate ? up_.rate : 768000u;
-    info.maxBandwidth = uint32_t(double(info.maxSampleRate) * 0.8);
-    info.decimationStages = 8;
+    info.maxBandwidth = uint32_t(double(info.maxSampleRate) * 0.86);
+    info.decimationStages = 9;
     info.gainStages = !up_.attSteps.empty() ? uint32_t(up_.attSteps.size()) : 9u;
     info.maxGainIndex = info.gainStages > 0 ? info.gainStages - 1 : 0;
     info.minFrequency = uint32_t(std::max(0.0, up_.minHz));
@@ -904,7 +904,7 @@ void Bridge::readLocalSpy(LocalConn& c)
                 break;
             }
             case spy::SettingIqDecimation:
-                c.spy.iqDecimation = std::min<uint32_t>(value, 8u);
+                c.spy.iqDecimation = std::min<uint32_t>(value, 9u);
                 c.spy.decAccum = {0.0f, 0.0f};
                 c.spy.decCount = 0;
                 sendSpyClientSync(c);
@@ -916,11 +916,13 @@ void Bridge::readLocalSpy(LocalConn& c)
                 c.spy.fftFormat = value;
                 break;
             case spy::SettingFftFrequency:
+            case spy::SettingDeviceCenterFreq:
                 c.spy.fftFrequency = value;
                 if (std::abs(double(value) - up_.centreHz) > 0.5) sendUpstreamSet({{"centre_hz", std::to_string(value)}});
                 else sendSpyClientSync(c);
                 break;
             case spy::SettingFftDecimation:
+            case spy::SettingFftZoom:
                 c.spy.fftDecimation = value;
                 sendSpyClientSync(c);
                 break;

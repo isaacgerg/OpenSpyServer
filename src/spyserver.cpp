@@ -135,6 +135,7 @@ std::vector<uint8_t> encodeClientSync(const ClientSyncMsg& sync, uint32_t seq)
     put32(body + 24, sync.maxIqCentre);
     put32(body + 28, sync.minFftCentre);
     put32(body + 32, sync.maxFftCentre);
+    put32(body + 36, sync.flags);
     return encodeMessage(MsgClientSync, StreamStatus, seq, body, sizeof body);
 }
 
@@ -148,22 +149,19 @@ std::vector<uint8_t> encodeIqFrame(SessionState& st, const cfloat* samples, size
 {
     if (!samples || count == 0) return {};
 
-    const uint32_t stage = std::min<uint32_t>(st.iqDecimation, 8u);
+    const uint32_t stage = std::min<uint32_t>(st.iqDecimation, 9u);
     const uint32_t factor = 1u << stage;
     const double shiftHz = (st.iqFrequency > 0) ? (double(st.iqFrequency) - deviceCentreHz) : 0.0;
     const bool needShift = (stage > 0 || st.streamingMode != ModeIqOnly) && std::abs(shiftHz) > 0.5 && deviceRate > 0;
-    const float gainScale = (st.iqDigitalGainDb > 0)
-                                ? std::pow(10.0f, float(std::clamp(st.iqDigitalGainDb, 0, 60)) / 20.0f)
-                                : 1.0f;
 
     std::vector<cfloat> work;
     const cfloat* src = samples;
     size_t outCount = count;
 
-    if (factor > 1 || needShift || gainScale != 1.0f) {
+    if (factor > 1 || needShift) {
         work.reserve(count / factor + 1);
         const double dPhase = needShift ? (-2.0 * M_PI * shiftHz / double(deviceRate)) : 0.0;
-        const float invFactor = gainScale / float(factor);
+        const float invFactor = 1.0f / float(factor);
         for (size_t i = 0; i < count; i++) {
             cfloat s = samples[i];
             if (needShift) {
@@ -175,7 +173,7 @@ std::vector<uint8_t> encodeIqFrame(SessionState& st, const cfloat* samples, size
                 else if (st.ncoPhase < -M_PI) st.ncoPhase += 2.0 * M_PI;
             }
             if (factor == 1) {
-                work.push_back(s * gainScale);
+                work.push_back(s);
             } else {
                 st.decAccum += s;
                 st.decCount++;
@@ -202,9 +200,28 @@ std::vector<uint8_t> encodeIqFrame(SessionState& st, const cfloat* samples, size
     default:            msgType = MsgInt16Iq;  bytesPerSample = 4; break;
     }
 
+    // Apply manual or automatic digital gain for integer IQ formats (reported in hi16 of messageType)
+    int32_t appliedGainDb = 0;
+    if (msgType != MsgFloatIq) {
+        if (st.iqDigitalGainDb >= 0) {
+            appliedGainDb = std::clamp(st.iqDigitalGainDb, 0, 96);
+        } else {
+            float peak = 1e-6f;
+            for (size_t i = 0; i < outCount; i++) {
+                peak = std::max(peak, std::max(std::abs(src[i].real()), std::abs(src[i].imag())));
+            }
+            const int32_t targetDb = std::clamp(int32_t(std::floor(20.0 * std::log10(0.5 / double(peak)))), 0, 96);
+            // Smooth upward gain slowly, drop immediately on strong signals to avoid clipping
+            if (targetDb < st.autoGainDb) st.autoGainDb = targetDb;
+            else if (targetDb > st.autoGainDb) st.autoGainDb += std::min<int32_t>(2, targetDb - st.autoGainDb);
+            appliedGainDb = st.autoGainDb;
+        }
+    }
+    const float gainScale = appliedGainDb > 0 ? std::pow(10.0f, float(appliedGainDb) / 20.0f) : 1.0f;
+
     const size_t bodySize = outCount * bytesPerSample;
     std::vector<uint8_t> frame(MessageHeaderSize + bodySize);
-    const uint16_t gainField = uint16_t(std::clamp(st.iqDigitalGainDb, 0, 65535));
+    const uint16_t gainField = uint16_t(std::clamp(appliedGainDb, 0, 65535));
     const uint32_t packedType = (msgType & 0xFFFFu) | (uint32_t(gainField) << 16);
     put32(frame.data() + 0, ProtocolId);
     put32(frame.data() + 4, packedType);
@@ -216,24 +233,24 @@ std::vector<uint8_t> encodeIqFrame(SessionState& st, const cfloat* samples, size
     switch (msgType) {
     case MsgUint8Iq:
         for (size_t i = 0; i < outCount; i++) {
-            const float re = clampUnit(src[i].real());
-            const float im = clampUnit(src[i].imag());
+            const float re = clampUnit(src[i].real() * gainScale);
+            const float im = clampUnit(src[i].imag() * gainScale);
             dst[2 * i + 0] = uint8_t(std::clamp(int(std::lround(re * 127.0f)) + 128, 0, 255));
             dst[2 * i + 1] = uint8_t(std::clamp(int(std::lround(im * 127.0f)) + 128, 0, 255));
         }
         break;
     case MsgInt16Iq:
         for (size_t i = 0; i < outCount; i++) {
-            const int16_t re = int16_t(std::clamp(int(std::lround(clampUnit(src[i].real()) * 32767.0f)), -32768, 32767));
-            const int16_t im = int16_t(std::clamp(int(std::lround(clampUnit(src[i].imag()) * 32767.0f)), -32768, 32767));
+            const int16_t re = int16_t(std::clamp(int(std::lround(clampUnit(src[i].real() * gainScale) * 32767.0f)), -32768, 32767));
+            const int16_t im = int16_t(std::clamp(int(std::lround(clampUnit(src[i].imag() * gainScale) * 32767.0f)), -32768, 32767));
             put16(dst + 4 * i + 0, uint16_t(re));
             put16(dst + 4 * i + 2, uint16_t(im));
         }
         break;
     case MsgInt24Iq:
         for (size_t i = 0; i < outCount; i++) {
-            const int32_t re = int32_t(std::clamp(long(std::lround(clampUnit(src[i].real()) * 8388607.0f)), -8388608l, 8388607l));
-            const int32_t im = int32_t(std::clamp(long(std::lround(clampUnit(src[i].imag()) * 8388607.0f)), -8388608l, 8388607l));
+            const int32_t re = int32_t(std::clamp(long(std::lround(clampUnit(src[i].real() * gainScale) * 8388607.0f)), -8388608l, 8388607l));
+            const int32_t im = int32_t(std::clamp(long(std::lround(clampUnit(src[i].imag() * gainScale) * 8388607.0f)), -8388608l, 8388607l));
             dst[6 * i + 0] = uint8_t(re & 0xff);
             dst[6 * i + 1] = uint8_t((re >> 8) & 0xff);
             dst[6 * i + 2] = uint8_t((re >> 16) & 0xff);

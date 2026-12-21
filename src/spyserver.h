@@ -10,11 +10,11 @@
 
 namespace oss::spy {
 
-constexpr uint32_t ProtocolId = (2u << 24) | 1700u;
+constexpr uint32_t ProtocolId = (2u << 24) | 1922u;
 constexpr size_t CommandHeaderSize = 8;
 constexpr size_t MessageHeaderSize = 20;
 constexpr size_t DeviceInfoBodySize = 48;
-constexpr size_t ClientSyncBodySize = 36;
+constexpr size_t ClientSyncBodySize = 40;
 constexpr uint32_t MaxCommandBody = 4096;
 
 enum CommandType : uint32_t {
@@ -63,12 +63,14 @@ enum SettingType : uint32_t {
     SettingIqFrequency      = 101,
     SettingIqDecimation     = 102,
     SettingIqDigitalGain    = 103,
-    SettingFftFormat        = 300,
-    SettingFftFrequency     = 301,
-    SettingFftDecimation    = 302,
-    SettingFftDbOffset      = 303,
-    SettingFftDbRange       = 304,
-    SettingFftDisplayPixels = 305,
+    SettingFftFormat        = 200,
+    SettingFftFrequency     = 201,
+    SettingFftDecimation    = 202,
+    SettingFftDbOffset      = 203,
+    SettingFftDbRange       = 204,
+    SettingFftDisplayPixels = 205,
+    SettingFftZoom          = 206,
+    SettingDeviceCenterFreq = 207,
 };
 
 enum DeviceType : uint32_t {
@@ -81,8 +83,8 @@ struct DeviceInfoMsg {
     uint32_t deviceType = DeviceAirspyHf;
     uint32_t serial = 0;
     uint32_t maxSampleRate = 768000;
-    uint32_t maxBandwidth = 614400;
-    uint32_t decimationStages = 8;
+    uint32_t maxBandwidth = 660480;
+    uint32_t decimationStages = 9;
     uint32_t gainStages = 9;
     uint32_t maxGainIndex = 8;
     uint32_t minFrequency = 500;
@@ -102,6 +104,7 @@ struct ClientSyncMsg {
     uint32_t maxIqCentre = 0;
     uint32_t minFftCentre = 0;
     uint32_t maxFftCentre = 0;
+    uint32_t flags = 1;
 };
 
 struct Command {
@@ -140,7 +143,8 @@ struct SessionState {
     uint32_t iqFormat = FormatInt16;
     uint32_t iqFrequency = 0;
     uint32_t iqDecimation = 0;
-    int32_t iqDigitalGainDb = 0;
+    int32_t iqDigitalGainDb = -1; // -1 = auto digital gain for integer IQ formats
+    int32_t autoGainDb = 0;
     uint32_t fftFormat = 1; // Uint8
     uint32_t fftFrequency = 0;
     uint32_t fftDecimation = 0;

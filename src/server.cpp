@@ -543,8 +543,8 @@ void Server::sendSpyDeviceInfo(Conn& c)
     info.deviceType = spy::DeviceAirspyHf;
     info.serial = infoKnown_ ? uint32_t(std::strtoul(info_.serial.c_str(), nullptr, 16)) : 0;
     info.maxSampleRate = tuning_.rate;
-    info.maxBandwidth = uint32_t(double(tuning_.rate) * 0.8);
-    info.decimationStages = 8;
+    info.maxBandwidth = uint32_t(double(tuning_.rate) * 0.86);
+    info.decimationStages = 9;
     info.gainStages = infoKnown_ && !info_.attSteps.empty() ? uint32_t(info_.attSteps.size()) : 9u;
     info.maxGainIndex = info.gainStages > 0 ? info.gainStages - 1 : 0;
     info.minFrequency = infoKnown_ ? uint32_t(std::max(0.0, info_.minHz)) : 500u;
@@ -568,11 +568,14 @@ void Server::sendSpyClientSync(Conn& c)
     sync.deviceCentre = devCentre;
     sync.iqCentre = c.spy.iqFrequency ? c.spy.iqFrequency : devCentre;
     sync.fftCentre = devCentre;
+    const uint32_t maxBw = uint32_t(double(tuning_.rate) * 0.86);
+    const uint32_t iqHalfBw = maxBw / (2u << std::min<uint32_t>(c.spy.iqDecimation, 9u));
+    const uint32_t fftHalfBw = maxBw / 2u;
     if (sync.canControl) {
-        sync.minIqCentre = minFreq;
-        sync.maxIqCentre = maxFreq;
-        sync.minFftCentre = minFreq;
-        sync.maxFftCentre = maxFreq;
+        sync.minIqCentre = minFreq + iqHalfBw;
+        sync.maxIqCentre = maxFreq > iqHalfBw ? maxFreq - iqHalfBw : maxFreq;
+        sync.minFftCentre = minFreq + fftHalfBw;
+        sync.maxFftCentre = maxFreq > fftHalfBw ? maxFreq - fftHalfBw : maxFreq;
     } else {
         sync.minIqCentre = devCentre > halfSpan ? devCentre - halfSpan : minFreq;
         sync.maxIqCentre = devCentre < maxFreq - halfSpan ? devCentre + halfSpan : maxFreq;
@@ -867,7 +870,7 @@ void Server::readSpyServer(Conn& c)
                 break;
             }
             case spy::SettingIqDecimation:
-                c.spy.iqDecimation = std::min<uint32_t>(value, 8u);
+                c.spy.iqDecimation = std::min<uint32_t>(value, 9u);
                 c.spy.decAccum = {0.0f, 0.0f};
                 c.spy.decCount = 0;
                 logLine("info", "SpyServer %s iqDecimation=%u", c.peer.c_str(), c.spy.iqDecimation);
@@ -885,6 +888,7 @@ void Server::readSpyServer(Conn& c)
                 logLine("info", "SpyServer %s fftFormat=%u", c.peer.c_str(), value);
                 break;
             case spy::SettingFftFrequency:
+            case spy::SettingDeviceCenterFreq:
                 c.spy.fftFrequency = value;
                 if (canControl(c)) {
                     const double lo = infoKnown_ ? info_.minHz : 0.0;
@@ -902,6 +906,7 @@ void Server::readSpyServer(Conn& c)
                 }
                 break;
             case spy::SettingFftDecimation:
+            case spy::SettingFftZoom:
                 c.spy.fftDecimation = value;
                 sendSpyClientSync(c);
                 break;

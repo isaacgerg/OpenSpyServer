@@ -510,9 +510,9 @@ TEST(spyServerClientHandshakesPingsStreamsIqAndFft)
     CHECK(get32Le(diBody + 0) == 2); // Airspy HF+
 
     CHECK(recvExact(fd, hdr, 20));
-    CHECK((get32Le(hdr + 4) & 0xFFFFu) == 1 && get32Le(hdr + 16) == 36);
-    uint8_t csBody[36];
-    CHECK(recvExact(fd, csBody, 36));
+    CHECK((get32Le(hdr + 4) & 0xFFFFu) == 1 && get32Le(hdr + 16) == 40);
+    uint8_t csBody[40];
+    CHECK(recvExact(fd, csBody, 40));
     CHECK(get32Le(csBody + 0) == 1); // canControl
 
     // Send CmdPing (cmd=3, 8-byte timestamp)
@@ -534,7 +534,7 @@ TEST(spyServerClientHandshakesPingsStreamsIqAndFft)
     };
     CHECK(sendSet(0, 5));   // StreamingMode = FFT+IQ
     CHECK(sendSet(100, 2)); // IqFormat = Int16
-    CHECK(sendSet(305, 256)); // FftDisplayPixels = 256
+    CHECK(sendSet(205, 256)); // FftDisplayPixels = 256
     CHECK(sendSet(1, 1));   // StreamingEnabled = 1
 
     bool gotIq = false, gotFft = false;
@@ -691,8 +691,8 @@ TEST(bridgeTranslatesCompressedOssToLocalSpyServerFloat32AndFft)
         uint8_t diBody[48];
         CHECK(get32Le(hdr + 16) == 48 && recvExact(fd, diBody, 48));
         CHECK(recvExact(fd, hdr, 20));
-        uint8_t csBody[36];
-        CHECK(get32Le(hdr + 16) == 36 && recvExact(fd, csBody, 36));
+        uint8_t csBody[40];
+        CHECK(get32Le(hdr + 16) == 40 && recvExact(fd, csBody, 40));
 
         auto sendSet = [&](uint32_t setting, uint32_t value) {
             uint8_t m[16];
@@ -702,7 +702,7 @@ TEST(bridgeTranslatesCompressedOssToLocalSpyServerFloat32AndFft)
         CHECK(sendSet(0, 5));     // FFT+IQ
         CHECK(sendSet(100, 4));   // Float32
         CHECK(sendSet(102, 0));   // Decimation = 0 (Full IQ)
-        CHECK(sendSet(305, 256)); // 256 FFT pixels
+        CHECK(sendSet(205, 256)); // 256 FFT pixels
         CHECK(sendSet(1, 1));     // StreamingEnabled = 1
 
         bool gotFloatIq = false, gotFft = false;

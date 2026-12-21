@@ -110,9 +110,9 @@ bool spyHello(int fd, const char* name, uint32_t& deviceCentre, uint32_t& iqCent
     if (!recvExact(fd, hdr, 20) || get32(hdr + 16) != 48) return false;
     uint8_t di[48];
     if (!recvExact(fd, di, 48)) return false;
-    if (!recvExact(fd, hdr, 20) || get32(hdr + 16) != 36) return false;
-    uint8_t cs[36];
-    if (!recvExact(fd, cs, 36)) return false;
+    if (!recvExact(fd, hdr, 20) || get32(hdr + 16) != 40) return false;
+    uint8_t cs[40];
+    if (!recvExact(fd, cs, 40)) return false;
     deviceCentre = get32(cs + 8);
     iqCentre = get32(cs + 12);
     return true;
@@ -192,7 +192,7 @@ TEST(heterogeneousClientsStreamSimultaneouslyWithSplitWebPortAndDisconnect)
     CHECK(spySet(spyFd, 0, 5));     // FFT+IQ
     CHECK(spySet(spyFd, 100, 2));   // Int16
     CHECK(spySet(spyFd, 102, 4));   // Subband /16
-    CHECK(spySet(spyFd, 305, 256)); // 256 FFT pixels
+    CHECK(spySet(spyFd, 205, 256)); // 256 FFT pixels
     CHECK(spySet(spyFd, 1, 1));     // StreamingEnabled = 1
 
     // Drain a few blocks from each client so all three are actively streaming
@@ -274,13 +274,13 @@ TEST(spyServerSubbandTuningDoesNotMoveHardwareCenterButFftFrequencyDoes)
         const uint32_t sz = get32(hdr + 16);
         std::vector<uint8_t> body(sz);
         if (sz && !recvExact(spyFd, body.data(), sz, 400)) break;
-        if (id == 1 && sz == 36) { lastDev = get32(body.data() + 8); lastIq = get32(body.data() + 12); }
+        if (id == 1 && sz == 40) { lastDev = get32(body.data() + 8); lastIq = get32(body.data() + 12); }
     }
     CHECK(lastIq == 7140000);
     CHECK(lastDev == 7120000); // hardware center did NOT jump!
 
-    // Now move FftFrequency (setting 301) -> hardware center MUST move!
-    CHECK(spySet(spyFd, 301, 7250000));
+    // Now move FftFrequency (setting 201) -> hardware center MUST move!
+    CHECK(spySet(spyFd, 201, 7250000));
     const auto end2 = steady_clock::now() + 2s;
     while (lastDev != 7250000 && steady_clock::now() < end2) {
         uint8_t hdr[20];
@@ -289,7 +289,7 @@ TEST(spyServerSubbandTuningDoesNotMoveHardwareCenterButFftFrequencyDoes)
         const uint32_t sz = get32(hdr + 16);
         std::vector<uint8_t> body(sz);
         if (sz && !recvExact(spyFd, body.data(), sz, 400)) break;
-        if (id == 1 && sz == 36) { lastDev = get32(body.data() + 8); }
+        if (id == 1 && sz == 40) { lastDev = get32(body.data() + 8); }
     }
     CHECK(lastDev == 7250000);
     close(spyFd);
