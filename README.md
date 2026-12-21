@@ -18,30 +18,33 @@ The status page is served on the same port as the IQ streams (`http://HOST:5555/
 and SpyServer clients with their format, sample rate, live bitrate, and queue depth, exposes live radio and FFT
 controls, and keeps a rolling UTC activity log.
 
-## Why I wrote it
+## The OpenSpyServer protocol
 
-My HF+ Discovery is on a Raspberry Pi 3, and the only way to reach the Pi is 2.4 GHz Wi-Fi. My receiver software
-runs on a PC and needs the whole band as raw IQ: it keeps a rolling buffer of everything the radio hears, so that it
-can go back and extract a signal after the signal has been noticed. A server that tunes and filters on the Pi and
-sends one narrow channel cannot support that.
+Streaming raw complex baseband over Wi-Fi spends most of the link on quantization noise below the RF noise floor of
+the band. OpenSpyServer replaces fixed 8-, 16-, or 32-bit sample formats with a protocol built around
+noise-floor-tracking compression, exact sample accounting, and versioned capability negotiation.
 
-SpyServer can send the whole band, but over this link it offered three options, and each one had a cost:
+The protocol provides four main benefits over uncompressed IQ streaming:
 
-* **8-bit samples** fit comfortably (5.9 Mbit/s for 369 kS/s), but 8 bits is 48 dB of range. On a quiet band the
-  noise floor ends up a small fraction of one count and weak signals are rounded away, unless the client keeps
-  adjusting the digital gain of SpyServer to suit the band.
-* **16-bit samples** double the traffic to 11.8 Mbit/s. On a good evening that stream arrives whole; on a bad
-  afternoon the same stream lost 1 to 6 % of its samples, intermittently.
-* **The radio's full bandwidth** was out of reach. 1.475 MS/s needs 23.6 Mbit/s even in 8-bit, and a third of the
-  samples never arrived.
-
-The link is uneven more than it is slow. It loses about 1 % of its packets in bursts, and each burst stalls TCP for
-a moment. The SpyServer build I measured keeps very little waiting for a client (a 512 kB send buffer, about a third
-of a second of 16-bit samples at 369 kS/s), so a stall longer than that causes samples to be thrown away.
-
-Most of those bits were never worth sending. On HF the noise floor of the band sits far above the last bit of a
-16-bit sample, so the bottom bits of every sample describe only noise. OpenSpyServer measures the noise floor,
-rounds the samples to a step just under it, and compresses what is left.
+1. **Lower wire rate while keeping full dynamic range.** The server tracks the band's noise floor continuously, sets
+   the quantization step relative to that floor (half of the noise standard deviation by default, which raises the
+   floor by 0.09 dB), and Rice-codes each block in either the time domain or the DFT domain. On a typical HF band
+   this sends full-dynamic-range IQ in 5 to 7 bits per complex sample (9.8 Mbit/s at 1.475 MS/s) instead of 16, 32,
+   or 64 bits, and removes the need to track digital gain manually as band conditions change.
+2. **Sample-accurate timing, retunes, and drop accounting.** Every IQ block carries a 64-bit sample index, a UTC
+   nanosecond arrival timestamp, and a settings epoch number. Retunes start a new epoch announced before its first
+   block, so downstream DSP knows the exact sample boundary where center frequency, sample rate, or attenuation
+   changed. When a link stall fills a client's buffer (5 s by default), the server sends a `Dropped` message with the
+   first skipped sample index and count.
+3. **Version and capability negotiation (OSS v2).** Clients open with a `Hello` message advertising a supported
+   version range (`proto_min`, `proto_max`) and a 64-bit capability bitmask (`caps`), while v1 clients opening with
+   `Set` continue to work unchanged. The server replies in `Info` with the negotiated version and capability
+   intersection. Negotiated v2 sessions add `Ping`/`Pong` probes and optional TLV extension headers in message byte
+   3, so future codecs or per-client channels can be introduced without breaking older parsers.
+4. **Single-port multiplexing and local bridging.** One TCP port (default 5555) classifies each incoming connection
+   from its opening bytes as OpenSpyServer, SpyServer, or HTTP. Existing SpyServer clients such as SDR# can connect
+   directly, or connect over loopback through `oss-bridge` so the compressed OSS stream crosses the Wi-Fi link while
+   SDR# receives full-rate Float32 or Int16 IQ locally.
 
 ## Comparison with SpyServer
 
