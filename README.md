@@ -4,12 +4,13 @@ OpenSpyServer streams the full IQ band of an Airspy HF+ over the network, as Spy
 sample where SpyServer uses 16 or 32. I built it for a radio that sits on a Raspberry Pi at the far end of a Wi-Fi
 link.
 
-OpenSpyServer is intended for software that needs every sample of a wide band from a radio on a weak link. For
-listening to a remote radio, SpyServer is the better choice. OpenSpyServer has its own protocol, so SDR# and SDR++
-cannot connect to it and a client that speaks the protocol is required. A small C++ client library is in this
-repository, and [the protocol is documented](docs/PROTOCOL.md).
+OpenSpyServer is intended for software that needs every sample of a wide band from a radio on a weak link. It speaks
+its own compressed protocol alongside a clean-room SpyServer compatibility interface and a status web page on the same
+port (default 5555). A small C++ client library is in this repository, and [the protocol is documented](docs/PROTOCOL.md).
 
-OpenSpyServer is an independent project and is not affiliated with Airspy.
+OpenSpyServer is an independent project and is not affiliated with Airspy. The SpyServer compatibility interface is a
+clean-room implementation of the protocol; no source code from any other project was used to construct it, and there
+may be errors in it.
 
 ## Why I wrote it
 

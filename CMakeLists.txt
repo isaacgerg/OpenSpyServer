@@ -25,8 +25,15 @@ target_link_libraries(oss PRIVATE oss_warnings)
 set_target_properties(oss PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The server's parts that need no sockets and no radio (tested on their own).
-add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp)
+add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp)
 target_link_libraries(oss_parts PUBLIC oss PRIVATE oss_warnings)
+
+# Cross-platform SpyServer-to-OpenSpyServer bridge (works on Linux, WSL, and Windows).
+add_executable(oss-bridge tools/oss-bridge.cpp)
+target_link_libraries(oss-bridge PRIVATE oss_parts oss oss_warnings)
+if(WIN32)
+    target_link_libraries(oss-bridge PRIVATE ws2_32)
+endif()
 
 if(OSS_BUILD_SERVER)
     find_package(Threads REQUIRED)
@@ -48,7 +55,7 @@ if(OSS_BUILD_SERVER)
     endif()
     add_executable(oss-cli tools/oss-cli.cpp)
     target_link_libraries(oss-cli PRIVATE oss_client oss oss_warnings)
-    install(TARGETS openspyserver oss-cli RUNTIME DESTINATION bin)
+    install(TARGETS openspyserver oss-cli oss-bridge RUNTIME DESTINATION bin)
 endif()
 
 if(OSS_BUILD_TESTS)
@@ -63,7 +70,9 @@ if(OSS_BUILD_TESTS)
     oss_test(test_parts oss_parts)
     if(OSS_BUILD_SERVER)
         oss_test(test_server oss_client)
-        target_compile_definitions(test_server PRIVATE OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>")
-        add_dependencies(test_server openspyserver)
+        target_compile_definitions(test_server PRIVATE
+            OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>"
+            OSS_BRIDGE_PATH="$<TARGET_FILE:oss-bridge>")
+        add_dependencies(test_server openspyserver oss-bridge)
     endif()
 endif()

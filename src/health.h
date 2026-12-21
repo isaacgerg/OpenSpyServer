@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // What the machine can say about itself, for the Status message. Every field is left out where the system does not
 // tell (these are Linux and Raspberry Pi sources).

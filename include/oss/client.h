@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // A small blocking client for POSIX systems: connect, send settings, read whole messages. The command-line client
 // and the tests use it; a program with its own sockets needs only protocol.h.
@@ -22,9 +23,11 @@ public:
     const std::string& error() const { return error_; }              ///< why connect() failed or the connection ended
 
     bool send(const Fields& settings);                               ///< a Set message
+    bool hello(const Fields& fields);                                ///< a Hello message (v2+ handshake)
+    bool ping(int64_t timestamp = 0);                                ///< a Ping probe (CapPing)
     bool sendRaw(const void* bytes, size_t n);
 
-    struct Message { Msg type; std::vector<uint8_t> payload; };
+    struct Message { Msg type; std::vector<uint8_t> payload; uint8_t flags = 0; };
     /// The next whole message, waiting up to timeoutSeconds for it. Nothing: none came in time, or the connection
     /// ended (then connected() is false and error() says why).
     std::optional<Message> read(double timeoutSeconds);

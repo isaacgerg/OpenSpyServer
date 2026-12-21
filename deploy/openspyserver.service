@@ -6,7 +6,8 @@ After=network-online.target
 [Service]
 # Any user allowed to open the radio's USB device (on Raspberry Pi OS, a member of plugdev).
 User=pi
-ExecStart=/opt/openspyserver/openspyserver --port 5556
+StateDirectory=openspyserver
+ExecStart=/opt/openspyserver/openspyserver --port 5555 --config /var/lib/openspyserver/settings.conf
 Restart=always
 RestartSec=5
 # The server only needs the radio and the network, so lock everything else down.

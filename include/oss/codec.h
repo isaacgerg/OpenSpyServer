@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // The sample codec: IQ samples are rounded to multiples of a step size, and the resulting integers are packed with
 // an adaptive Golomb-Rice code. docs/PROTOCOL.md has the exact bit layout.

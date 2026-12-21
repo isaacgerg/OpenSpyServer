@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // The server as a whole: the real program with its simulated radio, spoken to over a socket.
 // The simulated radio: noise of sigma 0.001 in I and in Q, a carrier of amplitude 0.1 at 7 100 000 Hz and one of
 // 0.003 at 7 130 000 Hz, all reduced by the attenuator's setting.
@@ -5,7 +6,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <oss/client.h>
 #include "serverproc.h"
 
@@ -60,6 +66,8 @@ struct Session {
     bool open(uint16_t port)
     {
         if (!c.connect("127.0.0.1", port)) return false;
+        // Client-speaks-first: legacy v1 client sends an opening Set message
+        if (!c.send({{"name", "test-v1"}})) return false;
         return until([&] { return !info.empty() && !state.empty(); }, 3);
     }
     bool start(const oss::Fields& settings)
@@ -315,8 +323,8 @@ TEST(nonsenseFromAClientEndsOnlyThatConnection)
     CHECK(good.start({{"rate", "192000"}}));
     oss::Client bad;
     CHECK(bad.connect("127.0.0.1", server.port()));
-    const char junk[] = "GET / HTTP/1.1\r\n\r\n";
-    CHECK(bad.sendRaw(junk, sizeof junk - 1));
+    const uint8_t junk[] = {0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x02, 0x03}; // TLS ClientHello / non-protocol bytes
+    CHECK(bad.sendRaw(junk, sizeof junk));
     bool ended = false;
     for (int i = 0; i < 30 && !ended; i++) { bad.read(0.1); ended = !bad.connected(); }
     CHECK(ended);
@@ -362,4 +370,349 @@ TEST(aRadioThatKeepsRefusingIsReportedAndUsedOnceItOpens)
     CHECK(s.blocks.empty());
     CHECK(s.until([&] { return s.blocks.size() >= 3; }, 8));
     CHECK_MSG(s.notices.size() == 1, "%zu notices: the same failure is reported once", s.notices.size());
+}
+
+// ---------------------------------------------------------------- raw TCP helpers for SpyServer & HTTP tests
+namespace {
+
+int connectLoopback(uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+bool sendAll(int fd, const void* data, size_t n)
+{
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    while (n) {
+        ssize_t s = send(fd, p, n, MSG_NOSIGNAL);
+        if (s <= 0) return false;
+        p += s; n -= size_t(s);
+    }
+    return true;
+}
+
+bool recvExact(int fd, void* data, size_t n, int timeoutMs = 3000)
+{
+    uint8_t* p = static_cast<uint8_t*>(data);
+    const auto end = steady_clock::now() + milliseconds(timeoutMs);
+    while (n) {
+        int left = int(duration_cast<milliseconds>(end - steady_clock::now()).count());
+        if (left <= 0) return false;
+        pollfd pf{fd, POLLIN, 0};
+        if (poll(&pf, 1, left) <= 0) return false;
+        ssize_t r = recv(fd, p, n, 0);
+        if (r <= 0) return false;
+        p += r; n -= size_t(r);
+    }
+    return true;
+}
+
+std::string httpExchange(uint16_t port, const std::string& req)
+{
+    int fd = connectLoopback(port);
+    if (fd < 0) return {};
+    sendAll(fd, req.data(), req.size());
+    std::string resp;
+    char buf[4096];
+    const auto end = steady_clock::now() + 3s;
+    for (;;) {
+        int left = int(duration_cast<milliseconds>(end - steady_clock::now()).count());
+        if (left <= 0) break;
+        pollfd pf{fd, POLLIN, 0};
+        if (poll(&pf, 1, left) <= 0) break;
+        ssize_t r = recv(fd, buf, sizeof buf, 0);
+        if (r <= 0) break;
+        resp.append(buf, size_t(r));
+    }
+    close(fd);
+    return resp;
+}
+
+void put32Le(uint8_t* p, uint32_t v)
+{
+    p[0] = uint8_t(v & 0xff); p[1] = uint8_t((v >> 8) & 0xff);
+    p[2] = uint8_t((v >> 16) & 0xff); p[3] = uint8_t((v >> 24) & 0xff);
+}
+uint32_t get32Le(const uint8_t* p)
+{
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+} // namespace
+
+TEST(ossV2NegotiationAndPingWork)
+{
+    ServerProcess server;
+    oss::Client c;
+    CHECK(c.connect("127.0.0.1", server.port()));
+    CHECK(c.hello({{"name", "v2-client"}, {"proto_min", "1"}, {"proto_max", "2"},
+                   {"caps", oss::formatHexCaps(oss::CapTlv | oss::CapPing)}}));
+    oss::Fields info;
+    for (int i = 0; i < 4 && info.empty(); i++) {
+        auto m = c.read(2.0);
+        if (m && m->type == oss::Msg::Info) info = oss::parseFields(std::string(m->payload.begin(), m->payload.end()));
+    }
+    CHECK(Session::get(info, "proto") == "2");
+    uint64_t caps = 0;
+    CHECK(oss::parseHexCaps(Session::get(info, "caps"), caps));
+    CHECK((caps & oss::CapTlv) && (caps & oss::CapPing));
+
+    // Ping -> Pong
+    CHECK(c.ping(123456789));
+    bool gotPong = false;
+    for (int i = 0; i < 10 && !gotPong; i++) {
+        auto m = c.read(1.0);
+        if (m && m->type == oss::Msg::Pong && m->payload.size() == 8) gotPong = true;
+    }
+    CHECK(gotPong);
+
+    // Incompatible version gets Notice(level=error) and clean close
+    oss::Client bad;
+    CHECK(bad.connect("127.0.0.1", server.port()));
+    CHECK(bad.hello({{"proto_min", "99"}, {"proto_max", "100"}}));
+    auto nm = bad.read(2.0);
+    CHECK(nm && nm->type == oss::Msg::Notice);
+    if (nm) {
+        auto nf = oss::parseFields(std::string(nm->payload.begin(), nm->payload.end()));
+        CHECK(Session::get(nf, "level") == "error");
+    }
+}
+
+TEST(spyServerClientHandshakesPingsStreamsIqAndFft)
+{
+    ServerProcess server({"--rate", "192000"});
+    int fd = connectLoopback(server.port());
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+
+    // Send CmdHello (cmd=0, body=u32 ver + "TestSDR")
+    const char name[] = "TestSDR";
+    uint8_t hello[8 + 4 + 7];
+    put32Le(hello + 0, 0);
+    put32Le(hello + 4, 4 + 7);
+    put32Le(hello + 8, (2u << 24) | 1700u);
+    std::memcpy(hello + 12, name, 7);
+    CHECK(sendAll(fd, hello, sizeof hello));
+
+    // Expect MsgDeviceInfo (0) then MsgClientSync (1)
+    uint8_t hdr[20];
+    CHECK(recvExact(fd, hdr, 20));
+    CHECK((get32Le(hdr + 4) & 0xFFFFu) == 0 && get32Le(hdr + 16) == 48);
+    uint8_t diBody[48];
+    CHECK(recvExact(fd, diBody, 48));
+    CHECK(get32Le(diBody + 0) == 2); // Airspy HF+
+
+    CHECK(recvExact(fd, hdr, 20));
+    CHECK((get32Le(hdr + 4) & 0xFFFFu) == 1 && get32Le(hdr + 16) == 36);
+    uint8_t csBody[36];
+    CHECK(recvExact(fd, csBody, 36));
+    CHECK(get32Le(csBody + 0) == 1); // canControl
+
+    // Send CmdPing (cmd=3, 8-byte timestamp)
+    uint8_t ping[16];
+    put32Le(ping + 0, 3); put32Le(ping + 4, 8);
+    put32Le(ping + 8, 0x11223344u); put32Le(ping + 12, 0x55667788u);
+    CHECK(sendAll(fd, ping, sizeof ping));
+    CHECK(recvExact(fd, hdr, 20));
+    CHECK((get32Le(hdr + 4) & 0xFFFFu) == 2 && get32Le(hdr + 16) == 8);
+    uint8_t pongBody[8];
+    CHECK(recvExact(fd, pongBody, 8));
+    CHECK(get32Le(pongBody + 0) == 0x11223344u && get32Le(pongBody + 4) == 0x55667788u);
+
+    // Enable FFT+IQ streaming (mode=5, format=Int16(2), enabled=1)
+    auto sendSet = [&](uint32_t setting, uint32_t value) {
+        uint8_t m[16];
+        put32Le(m + 0, 2); put32Le(m + 4, 8); put32Le(m + 8, setting); put32Le(m + 12, value);
+        return sendAll(fd, m, sizeof m);
+    };
+    CHECK(sendSet(0, 5));   // StreamingMode = FFT+IQ
+    CHECK(sendSet(100, 2)); // IqFormat = Int16
+    CHECK(sendSet(305, 256)); // FftDisplayPixels = 256
+    CHECK(sendSet(1, 1));   // StreamingEnabled = 1
+
+    bool gotIq = false, gotFft = false;
+    const auto end = steady_clock::now() + 4s;
+    while ((!gotIq || !gotFft) && steady_clock::now() < end) {
+        if (!recvExact(fd, hdr, 20, 1500)) break;
+        const uint32_t msgId = get32Le(hdr + 4) & 0xFFFFu;
+        const uint32_t streamType = get32Le(hdr + 8);
+        const uint32_t bodySize = get32Le(hdr + 16);
+        std::vector<uint8_t> body(bodySize);
+        if (bodySize && !recvExact(fd, body.data(), bodySize, 1500)) break;
+        if (streamType == 1 && msgId == 101 && bodySize > 0) gotIq = true;
+        if (streamType == 4 && msgId == 301 && bodySize == 256) gotFft = true;
+    }
+    CHECK(gotIq);
+    CHECK(gotFft);
+    close(fd);
+}
+
+TEST(webDashboardSseAndLiveSettingsControlWorkOnSamePort)
+{
+    ServerProcess server({"--web-token", "tok42", "--rate", "192000"});
+
+    // Connect an OSS client on the same port concurrently
+    Session ossClient;
+    CHECK(ossClient.open(server.port()));
+
+    // GET / returns HTML dashboard
+    const std::string html = httpExchange(server.port(), "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(html.find("200 OK") != std::string::npos && html.find("text/html") != std::string::npos);
+    CHECK(html.find("EventSource('/events')") != std::string::npos);
+
+    // GET /api/state returns JSON with connected OSS client
+    const std::string stateJson = httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(stateJson.find("200 OK") != std::string::npos && stateJson.find("\"centre_hz\":7200000") != std::string::npos);
+    CHECK(stateJson.find("\"OSS v1\"") != std::string::npos);
+
+    // POST /api/settings without token -> 401
+    const std::string body = "{\"centre_hz\":7150000}";
+    const std::string unauth = httpExchange(server.port(),
+        "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK(unauth.find("401 Unauthorized") != std::string::npos);
+
+    // POST /api/settings with Bearer token -> 200 and propagates new State to OSS client
+    const std::string authed = httpExchange(server.port(),
+        "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok42\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK(authed.find("200 OK") != std::string::npos && authed.find("\"centre_hz\":7150000") != std::string::npos);
+    CHECK(ossClient.until([&] { return Session::get(ossClient.state, "centre_hz") == "7150000"; }, 3));
+
+    // GET /events streams SSE data events
+    int sseFd = connectLoopback(server.port());
+    CHECK(sseFd >= 0);
+    if (sseFd >= 0) {
+        const std::string req = "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        sendAll(sseFd, req.data(), req.size());
+        std::string sseBuf;
+        char buf[2048];
+        const auto end = steady_clock::now() + 2s;
+        while (sseBuf.find("data: {") == std::string::npos && steady_clock::now() < end) {
+            pollfd pf{sseFd, POLLIN, 0};
+            if (poll(&pf, 1, 500) <= 0) break;
+            ssize_t r = recv(sseFd, buf, sizeof buf, 0);
+            if (r <= 0) break;
+            sseBuf.append(buf, size_t(r));
+        }
+        CHECK(sseBuf.find("text/event-stream") != std::string::npos);
+        CHECK(sseBuf.find("data: {") != std::string::npos);
+        close(sseFd);
+    }
+
+    // Read-only mode blocks POST /api/settings with 403
+    ServerProcess roServer({"--web-readonly"});
+    const std::string roResp = httpExchange(roServer.port(),
+        "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    CHECK(roResp.find("403 Forbidden") != std::string::npos);
+
+    // --config persists Web UI settings across server restarts
+    const std::string cfgPath = "/tmp/oss_test_settings_" + std::to_string(getpid()) + ".conf";
+    std::remove(cfgPath.c_str());
+    {
+        ServerProcess s1({"--config", cfgPath});
+        const std::string saveBody = "{\"centre_hz\":14074000,\"fft_size\":16384,\"fft_fps\":12,\"buffer_seconds\":8}";
+        const std::string r1 = httpExchange(s1.port(),
+            "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(saveBody.size()) + "\r\n\r\n" + saveBody);
+        CHECK(r1.find("200 OK") != std::string::npos);
+    }
+    {
+        ServerProcess s2({"--config", cfgPath});
+        const std::string r2 = httpExchange(s2.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r2.find("\"centre_hz\":14074000") != std::string::npos);
+        CHECK(r2.find("\"fft_size\":16384") != std::string::npos);
+        CHECK(r2.find("\"fft_fps\":12") != std::string::npos);
+        CHECK(r2.find("\"buffer_seconds\":8.00") != std::string::npos);
+    }
+    std::remove(cfgPath.c_str());
+}
+
+TEST(bridgeTranslatesCompressedOssToLocalSpyServerFloat32AndFft)
+{
+    ServerProcess server({"--rate", "192000"});
+
+    // Launch oss-bridge pointing at the simulated OpenSpyServer on an ephemeral local port
+    int outPipe[2];
+    CHECK(pipe(outPipe) == 0);
+    const std::string remote = "127.0.0.1:" + std::to_string(server.port());
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(outPipe[1], STDOUT_FILENO);
+        close(outPipe[0]); close(outPipe[1]);
+        execl(OSS_BRIDGE_PATH, OSS_BRIDGE_PATH, "--remote", remote.c_str(), "--listen-port", "0", nullptr);
+        _exit(127);
+    }
+    close(outPipe[1]);
+    std::string line;
+    char ch = 0;
+    while (read(outPipe[0], &ch, 1) == 1 && ch != '\n') line += ch;
+    close(outPipe[0]);
+    uint16_t bridgePort = 0;
+    if (line.rfind("listening on ", 0) == 0) bridgePort = uint16_t(std::atoi(line.c_str() + 13));
+    CHECK(bridgePort > 0);
+
+    // Wait briefly for bridge to complete upstream OSS handshake
+    bool upReady = false;
+    for (int i = 0; i < 30 && !upReady; i++) {
+        const std::string st = httpExchange(bridgePort, "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        if (st.find("\"upstream_connected\":true") != std::string::npos) upReady = true;
+        else std::this_thread::sleep_for(50ms);
+    }
+    CHECK(upReady);
+
+    // Connect a SpyServer client to the bridge and request Full IQ Float32 + FFT
+    int fd = connectLoopback(bridgePort);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        const char name[] = "BridgeSDR";
+        uint8_t hello[8 + 4 + 9];
+        put32Le(hello + 0, 0); put32Le(hello + 4, 4 + 9);
+        put32Le(hello + 8, (2u << 24) | 1700u);
+        std::memcpy(hello + 12, name, 9);
+        CHECK(sendAll(fd, hello, sizeof hello));
+
+        uint8_t hdr[20];
+        CHECK(recvExact(fd, hdr, 20));
+        uint8_t diBody[48];
+        CHECK(get32Le(hdr + 16) == 48 && recvExact(fd, diBody, 48));
+        CHECK(recvExact(fd, hdr, 20));
+        uint8_t csBody[36];
+        CHECK(get32Le(hdr + 16) == 36 && recvExact(fd, csBody, 36));
+
+        auto sendSet = [&](uint32_t setting, uint32_t value) {
+            uint8_t m[16];
+            put32Le(m + 0, 2); put32Le(m + 4, 8); put32Le(m + 8, setting); put32Le(m + 12, value);
+            return sendAll(fd, m, sizeof m);
+        };
+        CHECK(sendSet(0, 5));     // FFT+IQ
+        CHECK(sendSet(100, 4));   // Float32
+        CHECK(sendSet(102, 0));   // Decimation = 0 (Full IQ)
+        CHECK(sendSet(305, 256)); // 256 FFT pixels
+        CHECK(sendSet(1, 1));     // StreamingEnabled = 1
+
+        bool gotFloatIq = false, gotFft = false;
+        const auto end = steady_clock::now() + 5s;
+        while ((!gotFloatIq || !gotFft) && steady_clock::now() < end) {
+            if (!recvExact(fd, hdr, 20, 1500)) break;
+            const uint32_t msgId = get32Le(hdr + 4) & 0xFFFFu;
+            const uint32_t streamType = get32Le(hdr + 8);
+            const uint32_t bodySize = get32Le(hdr + 16);
+            std::vector<uint8_t> body(bodySize);
+            if (bodySize && !recvExact(fd, body.data(), bodySize, 1500)) break;
+            if (streamType == 1 && msgId == 103 && bodySize > 0) gotFloatIq = true;
+            if (streamType == 4 && msgId == 301 && bodySize == 256) gotFft = true;
+        }
+        CHECK(gotFloatIq);
+        CHECK(gotFft);
+        close(fd);
+    }
+
+    kill(pid, SIGTERM);
+    waitpid(pid, nullptr, 0);
 }

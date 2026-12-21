@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include <oss/client.h>
 
 #include <cerrno>
@@ -88,6 +89,21 @@ bool Client::send(const Fields& settings)
     return sendRaw(m.data(), m.size());
 }
 
+bool Client::hello(const Fields& fields)
+{
+    const auto m = textMessage(Msg::Hello, fields);
+    return sendRaw(m.data(), m.size());
+}
+
+bool Client::ping(int64_t timestamp)
+{
+    uint8_t buf[8];
+    const uint64_t v = uint64_t(timestamp);
+    for (int i = 0; i < 8; i++) buf[i] = uint8_t(v >> (8 * i));
+    const auto m = message(Msg::Ping, buf, sizeof buf);
+    return sendRaw(m.data(), m.size());
+}
+
 std::optional<Client::Message> Client::read(double timeoutSeconds)
 {
     const auto end = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(timeoutSeconds));
@@ -96,7 +112,7 @@ std::optional<Client::Message> Client::read(double timeoutSeconds)
         const Parse p = readMsgHeader(in_.data() + used_, in_.size() - used_, h);
         if (p == Parse::Bad) { error_ = "this is not an OpenSpyServer (its answer is not in the protocol)"; close(); return std::nullopt; }
         if (p == Parse::Ok && in_.size() - used_ >= MsgHeaderSize + h.length) {
-            Message m{h.type, {in_.begin() + long(used_ + MsgHeaderSize), in_.begin() + long(used_ + MsgHeaderSize + h.length)}};
+            Message m{h.type, {in_.begin() + long(used_ + MsgHeaderSize), in_.begin() + long(used_ + MsgHeaderSize + h.length)}, h.flags};
             used_ += MsgHeaderSize + h.length;
             if (used_ == in_.size()) { in_.clear(); used_ = 0; }
             else if (used_ > (1u << 20)) { in_.erase(in_.begin(), in_.begin() + long(used_)); used_ = 0; }

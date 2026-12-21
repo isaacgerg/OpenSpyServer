@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // The simulated radio: for the tests, and for trying a client without a radio. What it "hears" is fixed in the
 // radio spectrum, so tuning moves it across the band as tuning a real radio would:
 //   noise of sigma 0.001 in I and in Q

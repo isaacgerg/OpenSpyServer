@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // What is waiting to be sent to one client. When the client takes the stream too slowly and more than the allowed
 // amount of IQ is waiting, all of the waiting IQ is left out at once and a Dropped message says exactly what.

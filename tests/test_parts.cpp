@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "check.h"
 #include <algorithm>
 #include <cmath>
@@ -5,7 +6,10 @@
 #include "../src/blocker.h"
 #include "../src/clientqueue.h"
 #include "../src/floor.h"
+#include "../src/mux.h"
 #include "../src/quality.h"
+#include "../src/spyserver.h"
+#include "../src/webui.h"
 
 using oss::cfloat;
 
@@ -327,4 +331,111 @@ TEST(queueNeverCutsAMessageThatIsPartlySent)
     CHECK(out.size() == 3 && out[0].size() == 90);                // the rest of the first, the notice, the new block
     oss::DropNotice d;
     CHECK(out.size() == 3 && oss::readDropNotice(out[1].data() + oss::MsgHeaderSize, oss::DropNoticeSize, d) && d.firstIndex == 1000 && d.count == 1000);
+}
+
+// ---------------------------------------------------------------- protocol multiplexer
+TEST(muxClassifiesOssSpyServerHttpAndRejectsUnknown)
+{
+    // Fewer than 4 bytes always Pending (never classifies on 1 byte so OPTIONS doesn't collide with OS)
+    const uint8_t partial[] = {'O', 'P', 'T'};
+    CHECK(oss::classifyPrefix(partial, 1) == oss::WireProtocol::Pending);
+    CHECK(oss::classifyPrefix(partial, 3) == oss::WireProtocol::Pending);
+
+    // HTTP OPTIONS vs OSS Set/Hello
+    const uint8_t opt[] = "OPTIONS / HTTP/1.1\r\n\r\n";
+    CHECK(oss::classifyPrefix(opt, 4) == oss::WireProtocol::Http);
+    const uint8_t get[] = "GET / HTTP/1.1\r\n\r\n";
+    CHECK(oss::classifyPrefix(get, 4) == oss::WireProtocol::Http);
+
+    // OSS Set and Hello
+    const auto ossSet = oss::textMessage(oss::Msg::Set, {{"name", "x"}});
+    CHECK(oss::classifyPrefix(ossSet.data(), 4) == oss::WireProtocol::Pending); // needs length
+    CHECK(oss::classifyPrefix(ossSet.data(), ossSet.size()) == oss::WireProtocol::Oss);
+    const auto ossHello = oss::textMessage(oss::Msg::Hello, {{"proto_max", "2"}});
+    CHECK(oss::classifyPrefix(ossHello.data(), ossHello.size()) == oss::WireProtocol::Oss);
+
+    // SpyServer CmdHello (cmd=0, bodyLen=8, protoVer=(2<<24)|1700)
+    const uint8_t spyHello[16] = {
+        0, 0, 0, 0,          // CmdHello
+        8, 0, 0, 0,          // bodyLen = 8
+        0xa4, 0x06, 0x00, 0x02, // (2<<24) | 1700
+        'S', 'D', 'R', '#'
+    };
+    CHECK(oss::classifyPrefix(spyHello, 4) == oss::WireProtocol::Pending);
+    CHECK(oss::classifyPrefix(spyHello, 11) == oss::WireProtocol::Pending);
+    CHECK(oss::classifyPrefix(spyHello, 12) == oss::WireProtocol::SpyServer);
+
+    // SpyServer with wrong major version -> Invalid
+    uint8_t badSpy[12] = {0, 0, 0, 0, 8, 0, 0, 0, 0xa4, 0x06, 0x00, 0x01};
+    CHECK(oss::classifyPrefix(badSpy, 12) == oss::WireProtocol::Invalid);
+
+    // TLS ClientHello -> Invalid
+    const uint8_t tls[8] = {0x16, 0x03, 0x01, 0x00, 0x20, 0x01, 0x00, 0x00};
+    CHECK(oss::classifyPrefix(tls, 8) == oss::WireProtocol::Invalid);
+}
+
+// ---------------------------------------------------------------- clean-room SpyServer layer
+TEST(spyServerEncodesDeviceInfoSyncIqAndFft)
+{
+    oss::spy::DeviceInfoMsg di;
+    const auto diBuf = oss::spy::encodeDeviceInfo(di, 0);
+    CHECK(diBuf.size() == oss::spy::MessageHeaderSize + oss::spy::DeviceInfoBodySize);
+
+    oss::spy::ClientSyncMsg cs;
+    cs.canControl = 1;
+    cs.deviceCentre = 7'200'000;
+    const auto csBuf = oss::spy::encodeClientSync(cs, 1);
+    CHECK(csBuf.size() == oss::spy::MessageHeaderSize + oss::spy::ClientSyncBodySize);
+
+    // Test all four IQ formats + decimation
+    std::vector<cfloat> iq(1024);
+    for (size_t i = 0; i < iq.size(); i++) iq[i] = std::polar(0.5f, float(2.0 * M_PI * 0.1 * double(i)));
+
+    for (auto [fmt, bps] : {std::pair<uint32_t, size_t>{oss::spy::FormatUint8, 2},
+                            {oss::spy::FormatInt16, 4},
+                            {oss::spy::FormatInt24, 6},
+                            {oss::spy::FormatFloat32, 8}}) {
+        oss::spy::SessionState st;
+        st.iqFormat = fmt;
+        st.iqFrequency = 7'200'000;
+        const auto frame = oss::spy::encodeIqFrame(st, iq.data(), iq.size(), 7'200'000, 768000);
+        CHECK(frame.size() == oss::spy::MessageHeaderSize + iq.size() * bps);
+    }
+
+    // Decimation by 4 -> 256 samples
+    oss::spy::SessionState decSt;
+    decSt.iqFormat = oss::spy::FormatInt16;
+    decSt.iqDecimation = 2;
+    decSt.iqFrequency = 7'200'000;
+    const auto decFrame = oss::spy::encodeIqFrame(decSt, iq.data(), iq.size(), 7'200'000, 768000);
+    CHECK(decFrame.size() == oss::spy::MessageHeaderSize + 256 * 4);
+
+    // FFT frame -> 512 pixels
+    oss::spy::SessionState fftSt;
+    fftSt.fftDisplayPixels = 512;
+    fftSt.fftDbOffset = 0;
+    fftSt.fftDbRange = 120;
+    const auto fftFrame = oss::spy::encodeFftFrame(fftSt, iq.data(), iq.size());
+    CHECK(fftFrame.size() == oss::spy::MessageHeaderSize + 512);
+}
+
+// ---------------------------------------------------------------- Web UI HTTP / JSON helpers
+TEST(webHttpAndJsonParsingWork)
+{
+    const std::string body = "{\"centre_hz\":7150000,\"agc\":false,\"lna\":1}";
+    const std::string raw =
+        "POST /api/settings HTTP/1.1\r\n"
+        "Host: localhost:5555\r\n"
+        "Authorization: Bearer secret123\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "\r\n" + body;
+    oss::web::HttpRequest req;
+    size_t consumed = 0;
+    CHECK(oss::web::parseHttpRequest(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), req, consumed) == oss::web::HttpParse::Ok);
+    CHECK(req.method == "POST" && req.path == "/api/settings" && consumed == raw.size());
+    CHECK(oss::web::extractAuthToken(req) == "secret123");
+
+    std::map<std::string, std::string> kv;
+    CHECK(oss::web::parseFlatJsonObject(req.body, kv));
+    CHECK(kv["centre_hz"] == "7150000" && kv["agc"] == "false" && kv["lna"] == "1");
 }

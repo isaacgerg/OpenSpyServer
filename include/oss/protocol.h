@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // OpenSpyServer protocol, version 1: message framing, the IQ block header, and the key=value text used by every
 // other message. docs/PROTOCOL.md is the specification and this is the reference implementation.
@@ -11,8 +12,10 @@
 
 namespace oss {
 
-constexpr int ProtocolVersion = 1;
-constexpr uint16_t DefaultPort = 5556;
+constexpr int ProtocolVersion = 2;
+constexpr int ProtocolVersionMin = 1;
+constexpr int ProtocolVersionMax = 2;
+constexpr uint16_t DefaultPort = 5555;
 
 enum class Msg : uint8_t {
     Info = 1,      ///< server: describes the server and the radio (text)
@@ -21,20 +24,46 @@ enum class Msg : uint8_t {
     Status = 4,    ///< server: stream and machine health, once a second (text)
     Notice = 5,    ///< server: a message to show to the user (text: level, text)
     Dropped = 6,   ///< server: which samples were skipped for this client (DropNotice)
+    Pong = 7,      ///< server: echoes Ping payload (CapPing)
     Set = 16,      ///< client: settings to change (text)
+    Hello = 17,    ///< client: opening handshake & version/capability negotiation (text)
+    Ping = 18,     ///< client: RTT/keepalive probe (CapPing)
 };
+
+enum Cap : uint64_t {
+    CapTlv      = 1ull << 0, ///< header byte 3 flags + TLV extension support
+    CapFft      = 1ull << 1, ///< server-side spectrum stream
+    CapMultiDdc = 1ull << 2, ///< per-client independent virtual channel (channelId)
+    CapPing     = 1ull << 3, ///< explicit RTT/keepalive probe
+    CapCodecV2  = 1ull << 4, ///< future IQ compression codecs
+};
+
+constexpr uint8_t MsgFlagHasTlv = 0x01;
+constexpr uint16_t TlvTagCritical = 0x8000;
 
 constexpr size_t MsgHeaderSize = 8;
 constexpr uint32_t MaxPayload = 4u << 20;      ///< a header claiming more than this is not this protocol
 
-struct MsgHeader { Msg type; uint32_t length; };
+struct MsgHeader { Msg type; uint32_t length; uint8_t flags = 0; };
 enum class Parse { Ok, NeedMore, Bad };
 
-/// 'O' 'S' type 0 length(u32, little-endian)
-void writeMsgHeader(uint8_t* p, Msg type, uint32_t length);
+/// 'O' 'S' type flags length(u32, little-endian)
+void writeMsgHeader(uint8_t* p, Msg type, uint32_t length, uint8_t flags = 0);
 Parse readMsgHeader(const uint8_t* p, size_t n, MsgHeader& h);
 /// Builds a complete message: header followed by payload.
-std::vector<uint8_t> message(Msg type, const void* payload, size_t n);
+std::vector<uint8_t> message(Msg type, const void* payload, size_t n, uint8_t flags = 0);
+
+// ---- TLV extensions (gated on CapTlv) ----
+struct Tlv {
+    uint16_t tag = 0;
+    std::vector<uint8_t> value;
+};
+/// Encodes u16 LE extLen followed by (u16 tag, u16 len, bytes[len]) records.
+std::vector<uint8_t> encodeTlvBlock(const std::vector<Tlv>& tlvs);
+/// Decodes a TLV prefix from payload[0..n). Sets consumed = 2 + extLen on success.
+bool decodeTlvBlock(const uint8_t* payload, size_t n, std::vector<Tlv>& tlvs, size_t& consumed);
+/// Builds a complete message with optional TLV prefix (sets MsgFlagHasTlv when tlvs is non-empty).
+std::vector<uint8_t> messageWithTlv(Msg type, const std::vector<Tlv>& tlvs, const void* payload, size_t n);
 
 // ---- text messages ----
 using Fields = std::vector<std::pair<std::string, std::string>>;
@@ -45,6 +74,17 @@ Fields parseFields(std::string_view text);
 /// Returns the value of the last field with this key, or nullptr if there isn't one.
 const std::string* find(const Fields& f, std::string_view key);
 std::vector<uint8_t> textMessage(Msg type, const Fields& f);
+
+// ---- protocol version & capability negotiation ----
+struct Negotiation {
+    bool ok = true;
+    int proto = 1;
+    uint64_t caps = 0;
+    std::string error;
+};
+Negotiation negotiateProtocol(const Fields& clientFields, int serverMin, int serverMax, uint64_t serverCaps);
+std::string formatHexCaps(uint64_t caps);
+bool parseHexCaps(std::string_view text, uint64_t& out);
 
 // ---- IQ blocks ----
 constexpr uint8_t CodecRice = 1;            ///< samples rounded to the step, then Rice coded
@@ -71,6 +111,8 @@ struct IqHeader {
     uint8_t codec = CodecRice;
     uint8_t flags = 0;
     uint8_t transformLog2 = 0;  ///< CodecTransformRice only: log2 of the transform size
+    uint16_t channelId = 0;     ///< bytes 43..44 (CapMultiDdc; 0 in v1)
+    uint8_t subCodec = 0;       ///< byte 45 (CapCodecV2; 0 in v1)
 };
 constexpr size_t IqHeaderSize = 48;
 void writeIqHeader(uint8_t* p, const IqHeader& h);

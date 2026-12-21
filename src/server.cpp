@@ -1,4 +1,6 @@
-// OpenSpyServer: streams the full IQ band of an Airspy HF+ to network clients, compressed.
+// SPDX-License-Identifier: AGPL-3.0-only
+// OpenSpyServer: streams the full IQ band of an Airspy HF+ to network clients, compressed,
+// while multiplexing SpyServer clients and a real-time HTTP/SSE web dashboard on the same port.
 //
 // Three threads. The radio's own thread hands samples to the Blocker, which cuts them into blocks. The coding thread
 // (Pipeline) estimates the noise floor, chooses the step and codes each block once, for all clients. The network
@@ -33,15 +35,21 @@
 #include "device.h"
 #include "floor.h"
 #include "health.h"
+#include "mux.h"
 #include "quality.h"
+#include "spyserver.h"
+#include "webui.h"
 
 namespace {
 
 using namespace oss;
 
-constexpr const char* Version = "0.1.0";
-constexpr size_t MaxSetBytes = 65536;          // no Set message is anywhere near this
+constexpr const char* Version = "0.2.0";
+constexpr size_t MaxSetBytes = 65536;          // no Set/Hello message is anywhere near this
 constexpr size_t MaxRawBlocksWaiting = 100;    // about a second, waiting to be coded
+constexpr double HandshakeTimeoutSec = 5.0;    // bounded timeout for unclassified connections
+constexpr int MaxHttpConns = 32;
+constexpr uint64_t ServerCaps = CapTlv | CapPing;
 
 volatile std::sig_atomic_t quitRequested = 0;
 void onSignal(int) { quitRequested = 1; }
@@ -103,6 +111,9 @@ struct Options {
     double centreHz = 7'200'000;
     uint32_t rate = 768000;
     std::string station, antenna, latitude, longitude;
+    std::string webToken;
+    bool webReadOnly = false;
+    std::string configPath;
 };
 
 /// How the radio is set. Every change of it starts a new epoch.
@@ -116,8 +127,10 @@ struct Tuning {
 
 struct Encoded {
     Bytes bytes;
+    std::shared_ptr<const std::vector<cfloat>> samples;
     uint64_t index = 0;
-    uint32_t count = 0, epoch = 0, lostBefore = 0;
+    uint32_t count = 0, epoch = 0, lostBefore = 0, clipped = 0;
+    double encodeMs = 0;
 };
 
 // ------------------------------------------------------------------------------------------------ the coding thread
@@ -149,6 +162,7 @@ public:
     void restart() { std::lock_guard l(mu_); raw_.clear(); skipped_ = 0; reset_ = true; }
     void setQuality(Quality q) { std::lock_guard l(mu_); quality_ = q; }
     void setCoding(Coding c) { std::lock_guard l(mu_); coding_ = c; }
+    void setNeedOssEncode(bool need) { needOssEncode_.store(need, std::memory_order_relaxed); }
     Coding coding() { std::lock_guard l(mu_); return coding_; }
     Quality quality() { std::lock_guard l(mu_); return quality_; }
     std::vector<Encoded> take() { std::lock_guard l(outMu_); return std::exchange(out_, {}); }
@@ -172,17 +186,22 @@ private:
                 // a fixed number of bits promises the samples themselves to that many bits: never the transform
                 coding = quality_.kind == Quality::Bits ? Coding::Samples : coding_;
             }
-            floor.add(b.samples.data(), b.samples.size());
+            const double t0 = monotonicSeconds();
             IqHeader h;
             h.sampleIndex = b.index; h.timeNs = b.timeNs; h.epoch = b.epoch;
             h.count = uint32_t(b.samples.size());
-            h.step = chooser.next(floor.floorPower());
-            h.floorDb = floor.floorPower() > 0 ? float(10 * std::log10(floor.floorPower())) : -200.0f;
             h.lostBefore = b.lostBefore; h.flags = b.flags;
             for (const cfloat& v : b.samples) if (std::abs(v.real()) >= 0.999f || std::abs(v.imag()) >= 0.999f) h.clipped++;
             Encoded e;
-            e.bytes = std::make_shared<const std::vector<uint8_t>>(encodeIq(h, b.samples.data(), coding));
-            e.index = h.sampleIndex; e.count = h.count; e.epoch = h.epoch; e.lostBefore = h.lostBefore;
+            if (needOssEncode_.load(std::memory_order_relaxed)) {
+                floor.add(b.samples.data(), b.samples.size());
+                h.step = chooser.next(floor.floorPower());
+                h.floorDb = floor.floorPower() > 0 ? float(10 * std::log10(floor.floorPower())) : -200.0f;
+                e.bytes = std::make_shared<const std::vector<uint8_t>>(encodeIq(h, b.samples.data(), coding));
+                e.encodeMs = (monotonicSeconds() - t0) * 1000.0;
+            }
+            e.samples = std::make_shared<const std::vector<cfloat>>(std::move(b.samples));
+            e.index = h.sampleIndex; e.count = h.count; e.epoch = h.epoch; e.lostBefore = h.lostBefore; e.clipped = h.clipped;
             { std::lock_guard l(outMu_); out_.push_back(std::move(e)); }
             const uint64_t one = 1;
             if (write(eventFd_, &one, sizeof one) < 0) {}       // wakes the network thread; a full counter wakes it too
@@ -197,6 +216,7 @@ private:
     Coding coding_ = Coding::Auto;
     std::mutex outMu_;
     std::vector<Encoded> out_;
+    std::atomic<bool> needOssEncode_{true};
     int eventFd_;
     std::thread thread_;       // last: it uses everything above
 };
@@ -206,12 +226,31 @@ struct Conn {
     int fd = -1;
     uint64_t id = 0;
     std::string peer, name = "client";
+    WireProtocol proto = WireProtocol::Pending;
+    double acceptedAt = 0;
     std::vector<uint8_t> in;
     ClientQueue queue{0};
-    bool streaming = false, dead = false;
+    bool streaming = false, dead = false, closeAfterFlush = false;
+
+    // OpenSpyServer session state
+    bool ossHandshakeDone = false;
+    int ossProto = 1;
+    uint64_t ossCaps = 0;
     bool haveEpoch = false;
     uint32_t epochSent = 0;          // the epoch of the last State it was sent
+
+    // SpyServer session state
+    spy::SessionState spy;
+    uint64_t spyDroppedSamples = 0;
+
+    // HTTP / SSE state
+    bool isSse = false;
+
+    // Telemetry
     uint64_t sentBytes = 0, sentBytesAtStatus = 0;
+    double lastTxMbps = 0;
+
+    bool isSdrClient() const { return proto == WireProtocol::Oss || proto == WireProtocol::SpyServer; }
 };
 
 class Server {
@@ -227,14 +266,25 @@ private:
     bool listenOn();
     void acceptClient();
     void readFrom(Conn& c);
+    void readOss(Conn& c);
+    void readSpyServer(Conn& c);
+    void readHttp(Conn& c);
     void flush(Conn& c);
     void push(Conn& c, std::vector<uint8_t> message) { Item it; it.bytes = std::make_shared<const std::vector<uint8_t>>(std::move(message)); c.queue.push(std::move(it)); }
+    void pushString(Conn& c, const std::string& s) { push(c, std::vector<uint8_t>(s.begin(), s.end())); }
     void notice(Conn& c, const char* level, const std::string& text) { push(c, textMessage(Msg::Notice, {{"level", level}, {"text", text}})); }
     void sendInfo(Conn& c);
     void sendState(Conn& c, uint32_t epoch);
     void sendStateNow(Conn& c);
     void sendStatus(Conn& c, double seconds);
+    void sendSpyDeviceInfo(Conn& c);
+    void sendSpyClientSync(Conn& c);
+    void broadcastSpyClientSync();
+    void broadcastControlChange();
     void handleSet(Conn& c, const Fields& f);
+    bool applySettingsMap(const std::map<std::string, std::string>& kv, std::string& error);
+    void loadConfig();
+    bool saveConfig();
     void apply(const Tuning& t, const Quality& q);
     uint32_t newEpoch();
     bool startRadio();
@@ -242,8 +292,16 @@ private:
     void manageRadio();
     void distribute(const Encoded& e);
     void dropDead();
+    void recordEvent(const std::string& ip, const std::string& msg);
+    bool canControl(const Conn& c) const { return allowControl_ && controller_ == c.id; }
+    int sdrClientCount() const;
+    int httpClientCount() const;
+    web::StateSnapshot buildSnapshot() const;
     uint64_t maxQueueSamples() const { return uint64_t(opt_.bufferSeconds * double(tuning_.rate)); }
-    bool anyStreaming() const { for (auto& c : conns_) if (c->streaming && !c->dead) return true; return false; }
+    size_t maxSpyQueueBytes(const Conn& c) const;
+    bool anyStreaming() const { for (auto& c : conns_) if (c->isSdrClient() && c->streaming && !c->dead) return true; return false; }
+    bool anyOssStreaming() const { for (auto& c : conns_) if (c->proto == WireProtocol::Oss && c->streaming && !c->dead) return true; return false; }
+    uint32_t spyGainIndex() const;
 
     Options opt_;
     int listenFd_ = -1, eventFd_ = -1;
@@ -253,6 +311,10 @@ private:
     DeviceInfo info_;
     bool infoKnown_ = false;
     Tuning tuning_;
+    bool allowControl_ = true;
+    uint32_t fftSize_ = 1024;
+    uint32_t fftFps_ = 20;
+    std::vector<cfloat> fftHistory_; // rolling tail up to 65536 samples for large SpyServer FFTs
     struct Epoch { Tuning tuning; uint32_t stream = 0; };
     std::map<uint32_t, Epoch> epochs_;
     uint32_t currentEpoch_ = 0, stream_ = 0;
@@ -262,11 +324,64 @@ private:
     int radioFailures_ = 0;          // starts that failed in a row
     std::vector<std::unique_ptr<Conn>> conns_;
     uint64_t nextId_ = 1, controller_ = 0;
-    // for the Status message
-    uint64_t radioLost_ = 0;
+    // Telemetry & activity log
+    uint64_t radioLost_ = 0, rfClipped_ = 0;
     uint64_t codedBytesWindow_ = 0, samplesWindow_ = 0;
-    double bitsPerSample_ = 0, streamBps_ = 0;
+    double bitsPerSample_ = 0, streamBps_ = 0, totalTxMbps_ = 0, encodeMs_ = 0;
+    std::deque<web::LogEntry> events_;
 };
+
+void Server::recordEvent(const std::string& ip, const std::string& msg)
+{
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    tm parts{};
+    gmtime_r(&now.tv_sec, &parts);
+    char ts[16];
+    std::snprintf(ts, sizeof ts, "%02d:%02d:%02d", parts.tm_hour, parts.tm_min, parts.tm_sec);
+    std::string cleanIp = ip;
+    if (const size_t colon = cleanIp.rfind(':'); colon != std::string::npos) cleanIp.resize(colon);
+    events_.push_back({ts, cleanIp, msg});
+    while (events_.size() > 100) events_.pop_front();
+}
+
+size_t Server::maxSpyQueueBytes(const Conn& c) const
+{
+    const size_t bps = c.spy.iqFormat == spy::FormatUint8 ? 2
+                     : c.spy.iqFormat == spy::FormatInt16 ? 4
+                     : c.spy.iqFormat == spy::FormatInt24 ? 6
+                     : c.spy.iqFormat == spy::FormatFloat32 ? 8 : 4;
+    const uint32_t dec = std::min<uint32_t>(c.spy.iqDecimation, 8u);
+    const double effRate = double(tuning_.rate) / double(1u << dec);
+    const double want = opt_.bufferSeconds * effRate * double(bps);
+    return size_t(std::clamp(want, double(2u << 20), double(64u << 20)));
+}
+
+int Server::sdrClientCount() const
+{
+    int n = 0;
+    for (auto& c : conns_) if (!c->dead && c->isSdrClient()) n++;
+    return n;
+}
+
+int Server::httpClientCount() const
+{
+    int n = 0;
+    for (auto& c : conns_) if (!c->dead && c->proto == WireProtocol::Http) n++;
+    return n;
+}
+
+uint32_t Server::spyGainIndex() const
+{
+    if (!infoKnown_ || info_.attSteps.empty()) return 0;
+    size_t bestIdx = 0;
+    double bestDiff = 1e9;
+    for (size_t i = 0; i < info_.attSteps.size(); i++) {
+        const double d = std::abs(double(info_.attSteps[i]) - double(tuning_.attDb));
+        if (d < bestDiff) { bestDiff = d; bestIdx = i; }
+    }
+    return uint32_t(info_.attSteps.size() - 1 - bestIdx);
+}
 
 bool Server::listenOn()
 {
@@ -278,7 +393,7 @@ bool Server::listenOn()
     a.sin_family = AF_INET;
     a.sin_port = htons(uint16_t(opt_.port));
     if (inet_pton(AF_INET, opt_.bind.c_str(), &a.sin_addr) != 1) { logLine("error", "'%s' is not an IPv4 address to listen on", opt_.bind.c_str()); return false; }
-    if (bind(listenFd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(listenFd_, 8) != 0) {
+    if (bind(listenFd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(listenFd_, 16) != 0) {
         logLine("error", "cannot listen on %s:%d: %s", opt_.bind.c_str(), opt_.port, std::strerror(errno));
         return false;
     }
@@ -288,7 +403,7 @@ bool Server::listenOn()
     opt_.port = ntohs(a.sin_port);
     std::printf("listening on %d\n", opt_.port);
     std::fflush(stdout);
-    logLine("info", "OpenSpyServer %s listening on %s:%d", Version, opt_.bind.c_str(), opt_.port);
+    logLine("info", "OpenSpyServer %s listening on %s:%d (multiplexed: OSS / SpyServer / HTTP)", Version, opt_.bind.c_str(), opt_.port);
     return true;
 }
 
@@ -301,31 +416,28 @@ void Server::acceptClient()
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     const int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    const int sndBuf = 4 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof sndBuf);
     char ip[64] = "?";
     inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip);
     auto c = std::make_unique<Conn>();
     c->fd = fd;
     c->id = nextId_++;
     c->peer = std::string(ip) + ":" + std::to_string(ntohs(a.sin_port));
+    c->acceptedAt = monotonicSeconds();
     c->queue.setMaxSamples(maxQueueSamples());
-    if (int(conns_.size()) >= opt_.maxClients) {
-        notice(*c, "error", "this server already has its " + std::to_string(opt_.maxClients) + " clients");
-        flush(*c);
-        close(fd);
-        logLine("warning", "refused %s: already %d clients", c->peer.c_str(), opt_.maxClients);
-        return;
-    }
-    if (controller_ == 0) controller_ = c->id;
-    logLine("info", "client %s connected%s", c->peer.c_str(), controller_ == c->id ? " (controls the radio)" : " (listens only)");
-    sendInfo(*c);
-    sendStateNow(*c);
-    flush(*c);
+    // Client-speaks-first: wait for the initial 4..12 bytes before classifying protocol.
     conns_.push_back(std::move(c));
 }
 
 void Server::sendInfo(Conn& c)
 {
-    Fields f = {{"protocol", std::to_string(ProtocolVersion)}, {"server", std::string("OpenSpyServer ") + Version}};
+    Fields f = {{"protocol", std::to_string(c.ossProto)},
+                {"proto", std::to_string(c.ossProto)},
+                {"proto_min", std::to_string(ProtocolVersionMin)},
+                {"proto_max", std::to_string(ProtocolVersionMax)},
+                {"caps", formatHexCaps(c.ossCaps)},
+                {"server", std::string("OpenSpyServer ") + Version}};
     if (infoKnown_) {
         std::string rates, att;
         for (uint32_t r : info_.rates) rates += (rates.empty() ? "" : ",") + std::to_string(r);
@@ -334,7 +446,7 @@ void Server::sendInfo(Conn& c)
                            {"rates", rates}, {"min_hz", hzText(info_.minHz)}, {"max_hz", hzText(info_.maxHz)}, {"att_db", att},
                            {"agc", info_.agc ? "1" : "0"}, {"lna", info_.lna ? "1" : "0"}});
     } else {
-        f.emplace_back("device", "");       // not known yet: the radio could not be opened (another program has it)
+        f.emplace_back("device", "");
     }
     f.emplace_back("buffer_seconds", numberText(opt_.bufferSeconds));
     if (!opt_.station.empty()) f.emplace_back("station", opt_.station);
@@ -352,25 +464,29 @@ void Server::sendState(Conn& c, uint32_t epoch)
     push(c, textMessage(Msg::State, {{"epoch", std::to_string(epoch)}, {"stream", std::to_string(stream)},
                                      {"centre_hz", hzText(t.centreHz)}, {"rate", std::to_string(t.rate)},
                                      {"att_db", numberText(t.attDb)}, {"agc", t.agc ? "1" : "0"}, {"lna", t.lna ? "1" : "0"},
-                                     {"quality", toString(pipeline_->quality())}, {"coding", codingName(pipeline_->coding())}, {"control", controller_ == c.id ? "1" : "0"},
+                                     {"quality", toString(pipeline_->quality())}, {"coding", codingName(pipeline_->coding())},
+                                     {"control", canControl(c) ? "1" : "0"},
                                      {"block_samples", std::to_string(blockSamplesFor(t.rate))}}));
     c.haveEpoch = true;
     c.epochSent = epoch;
 }
 
-/// The State a client should have at this moment: of the epoch its blocks are in while it is being streamed to
-/// (a newer one is announced when its first block is sent), of the newest epoch otherwise.
 void Server::sendStateNow(Conn& c)
 {
+    if (c.proto != WireProtocol::Oss || !c.ossHandshakeDone) return;
     sendState(c, c.streaming && running_ && c.haveEpoch ? c.epochSent : currentEpoch_);
 }
 
 void Server::sendStatus(Conn& c, double seconds)
 {
     const double rate = double(tuning_.rate);
+    const double sentBps = 8.0 * double(c.sentBytes - c.sentBytesAtStatus) / seconds;
+    c.lastTxMbps = sentBps * 1e-6;
+    c.sentBytesAtStatus = c.sentBytes;
+    if (c.proto != WireProtocol::Oss || !c.ossHandshakeDone) return;
     Fields f = {{"time_ns", std::to_string(realtimeNs())},
                 {"radio", running_ ? "1" : "0"},
-                {"clients", std::to_string(conns_.size())},
+                {"clients", std::to_string(sdrClientCount())},
                 {"queue_ms", numberText(std::round(1000.0 * double(c.queue.waitingSamples()) / rate))},
                 {"queue_bytes", std::to_string(c.queue.waitingBytes())},
                 {"queue_dropped", std::to_string(c.queue.droppedSamples())},
@@ -378,17 +494,82 @@ void Server::sendStatus(Conn& c, double seconds)
                 {"radio_lost", std::to_string(radioLost_)},
                 {"bits_per_sample", numberText(std::round(bitsPerSample_ * 100) / 100)},
                 {"stream_bps", numberText(std::round(streamBps_))},
-                {"sent_bps", numberText(std::round(8.0 * double(c.sentBytes - c.sentBytesAtStatus) / seconds))}};
-    c.sentBytesAtStatus = c.sentBytes;
+                {"sent_bps", numberText(std::round(sentBps))}};
     addHealth(f);
     push(c, textMessage(Msg::Status, f));
+}
+
+void Server::sendSpyDeviceInfo(Conn& c)
+{
+    spy::DeviceInfoMsg info;
+    info.deviceType = spy::DeviceAirspyHf;
+    info.serial = infoKnown_ ? uint32_t(std::strtoul(info_.serial.c_str(), nullptr, 16)) : 0;
+    info.maxSampleRate = tuning_.rate;
+    info.maxBandwidth = uint32_t(double(tuning_.rate) * 0.8);
+    info.decimationStages = 8;
+    info.gainStages = infoKnown_ && !info_.attSteps.empty() ? uint32_t(info_.attSteps.size()) : 9u;
+    info.maxGainIndex = info.gainStages > 0 ? info.gainStages - 1 : 0;
+    info.minFrequency = infoKnown_ ? uint32_t(std::max(0.0, info_.minHz)) : 500u;
+    info.maxFrequency = infoKnown_ ? uint32_t(std::min(double(UINT32_MAX), info_.maxHz)) : 260000000u;
+    info.resolution = 24;
+    info.minIqDecimation = 0;
+    info.forcedIqFormat = 0;
+    push(c, spy::encodeDeviceInfo(info, c.spy.statusSeq++));
+}
+
+void Server::sendSpyClientSync(Conn& c)
+{
+    if (c.proto != WireProtocol::SpyServer || !c.spy.helloReceived) return;
+    spy::ClientSyncMsg sync;
+    sync.canControl = canControl(c) ? 1u : 0u;
+    sync.gain = spyGainIndex();
+    const uint32_t devCentre = uint32_t(std::clamp(tuning_.centreHz, 0.0, double(UINT32_MAX)));
+    const uint32_t halfSpan = tuning_.rate / 2;
+    const uint32_t minFreq = infoKnown_ ? uint32_t(std::max(0.0, info_.minHz)) : 500u;
+    const uint32_t maxFreq = infoKnown_ ? uint32_t(std::min(double(UINT32_MAX), info_.maxHz)) : 260000000u;
+    sync.deviceCentre = devCentre;
+    sync.iqCentre = c.spy.iqFrequency ? c.spy.iqFrequency : devCentre;
+    sync.fftCentre = devCentre;
+    if (sync.canControl) {
+        sync.minIqCentre = minFreq;
+        sync.maxIqCentre = maxFreq;
+        sync.minFftCentre = minFreq;
+        sync.maxFftCentre = maxFreq;
+    } else {
+        sync.minIqCentre = devCentre > halfSpan ? devCentre - halfSpan : minFreq;
+        sync.maxIqCentre = devCentre < maxFreq - halfSpan ? devCentre + halfSpan : maxFreq;
+        sync.minFftCentre = sync.minIqCentre;
+        sync.maxFftCentre = sync.maxIqCentre;
+    }
+    push(c, spy::encodeClientSync(sync, c.spy.statusSeq++));
+}
+
+void Server::broadcastSpyClientSync()
+{
+    for (auto& c : conns_) {
+        if (!c->dead && c->proto == WireProtocol::SpyServer && c->spy.helloReceived) {
+            sendSpyClientSync(*c);
+        }
+    }
+}
+
+void Server::broadcastControlChange()
+{
+    for (auto& c : conns_) {
+        if (c->dead) continue;
+        if (c->proto == WireProtocol::Oss && c->ossHandshakeDone) sendStateNow(*c);
+        else if (c->proto == WireProtocol::SpyServer && c->spy.helloReceived) sendSpyClientSync(*c);
+    }
 }
 
 void Server::flush(Conn& c)
 {
     while (!c.dead) {
         auto [p, n] = c.queue.front();
-        if (!p) return;
+        if (!p) {
+            if (c.closeAfterFlush) c.dead = true;
+            return;
+        }
         const ssize_t sent = send(c.fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (sent > 0) { c.queue.consumed(size_t(sent)); c.sentBytes += uint64_t(sent); continue; }
         if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
@@ -402,28 +583,624 @@ void Server::readFrom(Conn& c)
     uint8_t buf[4096];
     for (;;) {
         const ssize_t got = recv(c.fd, buf, sizeof buf, MSG_DONTWAIT);
-        if (got > 0) { c.in.insert(c.in.end(), buf, buf + got); continue; }
+        if (got > 0) {
+            if (c.in.size() + size_t(got) > MaxSetBytes + web::MaxHttpHeaderBytes) {
+                logLine("warning", "client %s exceeded input buffer: closing", c.peer.c_str());
+                c.dead = true;
+                return;
+            }
+            c.in.insert(c.in.end(), buf, buf + got);
+            continue;
+        }
         if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (got < 0 && errno == EINTR) continue;
         c.dead = true;
         return;
     }
+
+    if (c.proto == WireProtocol::Pending) {
+        const WireProtocol detected = classifyPrefix(c.in.data(), c.in.size());
+        if (detected == WireProtocol::Pending) return;
+        if (detected == WireProtocol::Invalid) {
+            logLine("warning", "client %s sent unrecognized protocol prefix: closing", c.peer.c_str());
+            c.dead = true;
+            return;
+        }
+        if (detected == WireProtocol::Oss || detected == WireProtocol::SpyServer) {
+            if (sdrClientCount() >= opt_.maxClients) {
+                if (detected == WireProtocol::Oss) {
+                    notice(c, "error", "this server already has its " + std::to_string(opt_.maxClients) + " clients");
+                    c.closeAfterFlush = true;
+                    flush(c);
+                } else {
+                    c.dead = true;
+                }
+                logLine("warning", "refused %s: already %d clients", c.peer.c_str(), opt_.maxClients);
+                return;
+            }
+            c.proto = detected;
+            if (controller_ == 0) controller_ = c.id;
+            logLine("info", "client %s classified as %s%s", c.peer.c_str(),
+                    detected == WireProtocol::Oss ? "OSS" : "SpyServer",
+                    canControl(c) ? " (controls the radio)" : " (listens only)");
+            recordEvent(c.peer, std::string("connected as ") + (detected == WireProtocol::Oss ? "OSS" : "SpyServer") +
+                                    (canControl(c) ? " (controller)" : " (listener)"));
+        } else if (detected == WireProtocol::Http) {
+            if (httpClientCount() >= MaxHttpConns) {
+                pushString(c, web::httpResponse(503, "Service Unavailable", "text/plain", "too many web connections"));
+                c.closeAfterFlush = true;
+                flush(c);
+                return;
+            }
+            c.proto = WireProtocol::Http;
+        }
+    }
+
+    if (c.proto == WireProtocol::Oss) readOss(c);
+    else if (c.proto == WireProtocol::SpyServer) readSpyServer(c);
+    else if (c.proto == WireProtocol::Http) readHttp(c);
+}
+
+void Server::readOss(Conn& c)
+{
     size_t used = 0;
-    while (!c.dead) {
+    while (!c.dead && !c.closeAfterFlush) {
         MsgHeader h{};
         const Parse p = readMsgHeader(c.in.data() + used, c.in.size() - used, h);
         if (p == Parse::NeedMore) break;
         if (p == Parse::Bad || h.length > MaxSetBytes) {
-            logLine("warning", "client %s sent something that is not this protocol: closing it", c.peer.c_str());
+            logLine("warning", "client %s sent malformed OSS frame: closing", c.peer.c_str());
             c.dead = true;
             return;
         }
         if (c.in.size() - used < MsgHeaderSize + h.length) break;
-        if (h.type == Msg::Set)
-            handleSet(c, parseFields(std::string_view(reinterpret_cast<const char*>(c.in.data() + used + MsgHeaderSize), h.length)));
-        used += MsgHeaderSize + h.length;        // a type this version does not know is passed over
+
+        const uint8_t* bodyPtr = c.in.data() + used + MsgHeaderSize;
+        size_t bodyLen = h.length;
+        if (h.flags & MsgFlagHasTlv) {
+            std::vector<Tlv> tlvs;
+            size_t tlvBytes = 0;
+            if (!decodeTlvBlock(bodyPtr, bodyLen, tlvs, tlvBytes)) {
+                logLine("warning", "client %s sent malformed TLV block: closing", c.peer.c_str());
+                c.dead = true;
+                return;
+            }
+            for (const auto& t : tlvs) {
+                if (t.tag & TlvTagCritical) {
+                    notice(c, "error", "unsupported critical TLV tag");
+                    c.closeAfterFlush = true;
+                    flush(c);
+                    return;
+                }
+            }
+            bodyPtr += tlvBytes;
+            bodyLen -= tlvBytes;
+        }
+
+        if (!c.ossHandshakeDone) {
+            if (h.type != Msg::Hello && h.type != Msg::Set) {
+                logLine("warning", "client %s opening OSS frame was neither Hello nor Set: closing", c.peer.c_str());
+                c.dead = true;
+                return;
+            }
+            const Fields f = parseFields(std::string_view(reinterpret_cast<const char*>(bodyPtr), bodyLen));
+            const Negotiation neg = negotiateProtocol(f, ProtocolVersionMin, ProtocolVersionMax, ServerCaps);
+            if (!neg.ok) {
+                notice(c, "error", neg.error);
+                c.closeAfterFlush = true;
+                flush(c);
+                return;
+            }
+            c.ossProto = neg.proto;
+            c.ossCaps = neg.caps;
+            c.ossHandshakeDone = true;
+            sendInfo(c);
+            sendStateNow(c);
+            handleSet(c, f);
+            flush(c);
+        } else {
+            if (h.type == Msg::Set || h.type == Msg::Hello) {
+                handleSet(c, parseFields(std::string_view(reinterpret_cast<const char*>(bodyPtr), bodyLen)));
+            } else if (h.type == Msg::Ping) {
+                push(c, message(Msg::Pong, bodyPtr, bodyLen));
+            }
+        }
+        used += MsgHeaderSize + h.length;
     }
     c.in.erase(c.in.begin(), c.in.begin() + long(used));
+}
+
+void Server::readSpyServer(Conn& c)
+{
+    size_t used = 0;
+    while (!c.dead) {
+        spy::Command cmd;
+        size_t consumed = 0;
+        const auto pr = spy::parseCommand(c.in.data() + used, c.in.size() - used, cmd, consumed);
+        if (pr == spy::ParseResult::NeedMore) break;
+        if (pr == spy::ParseResult::Bad) {
+            logLine("warning", "SpyServer client %s sent invalid command: closing", c.peer.c_str());
+            c.dead = true;
+            return;
+        }
+        used += consumed;
+
+        if (!c.spy.helloReceived) {
+            if (cmd.cmd != spy::CmdHello) { c.dead = true; return; }
+            uint32_t ver = 0;
+            std::string clientName;
+            if (!spy::decodeHello(cmd.body, ver, clientName)) {
+                logLine("warning", "SpyServer client %s failed Hello validation: closing", c.peer.c_str());
+                c.dead = true;
+                return;
+            }
+            c.spy.helloReceived = true;
+            c.spy.clientProtocolVersion = ver;
+            c.spy.iqFrequency = uint32_t(std::clamp(tuning_.centreHz, 0.0, double(UINT32_MAX)));
+            c.spy.fftFrequency = c.spy.iqFrequency;
+            c.name = clientName.substr(0, 64);
+            logLine("info", "SpyServer client %s is '%s' (v%u.%u.%u)", c.peer.c_str(), c.name.c_str(),
+                    (ver >> 24) & 0xff, (ver >> 16) & 0xff, ver & 0xffff);
+            recordEvent(c.peer, "identified as '" + c.name + "'");
+            sendSpyDeviceInfo(c);
+            sendSpyClientSync(c);
+            flush(c);
+            continue;
+        }
+
+        switch (cmd.cmd) {
+        case spy::CmdGetSetting: {
+            uint32_t setting = 0;
+            if (spy::decodeGetSetting(cmd.body, setting)) sendSpyClientSync(c);
+            break;
+        }
+        case spy::CmdSetSetting: {
+            uint32_t setting = 0, value = 0;
+            if (!spy::decodeSetSetting(cmd.body, setting, value)) break;
+            switch (setting) {
+            case spy::SettingStreamingMode:
+                c.spy.streamingMode = value;
+                logLine("info", "SpyServer %s streamingMode=%u", c.peer.c_str(), value);
+                break;
+            case spy::SettingStreamingEnabled: {
+                const bool want = value != 0;
+                c.spy.streamingEnabled = want;
+                if (want != c.streaming) {
+                    c.streaming = want;
+                    logLine("info", "SpyServer client %s (%s) %s", c.peer.c_str(), c.name.c_str(),
+                            want ? "started streaming" : "stopped streaming");
+                    recordEvent(c.peer, want ? "started streaming" : "stopped streaming");
+                }
+                break;
+            }
+            case spy::SettingGain:
+                if (canControl(c) && infoKnown_ && !info_.attSteps.empty()) {
+                    const size_t maxIdx = info_.attSteps.size() - 1;
+                    const size_t idx = std::min<size_t>(value, maxIdx);
+                    Tuning t = tuning_;
+                    t.attDb = info_.attSteps[maxIdx - idx];
+                    t.agc = false;
+                    logLine("info", "SpyServer %s gain=%u (att %g dB)", c.peer.c_str(), value, double(t.attDb));
+                    recordEvent(c.peer, "set gain " + std::to_string(value) + " (att " + numberText(t.attDb) + " dB)");
+                    apply(t, pipeline_->quality());
+                } else {
+                    sendSpyClientSync(c);
+                }
+                break;
+            case spy::SettingIqFormat:
+                logLine("info", "SpyServer %s iqFormat=%u", c.peer.c_str(), value);
+                if (value >= spy::FormatUint8 && value <= spy::FormatFloat32) {
+                    c.spy.iqFormat = value;
+                    const char* fmt = value == spy::FormatUint8 ? "Uint8"
+                                    : value == spy::FormatInt16 ? "Int16"
+                                    : value == spy::FormatInt24 ? "Int24" : "Float32";
+                    recordEvent(c.peer, std::string("set IQ format to ") + fmt);
+                }
+                break;
+            case spy::SettingIqFrequency: {
+                c.spy.iqFrequency = value;
+                const double halfUsable = double(tuning_.rate) * 0.45;
+                const bool inCurrentBand = std::abs(double(value) - tuning_.centreHz) <= halfUsable;
+                const bool subbandMode = (c.spy.iqDecimation > 0) || (c.spy.streamingMode == spy::ModeFftIq);
+                if (canControl(c) && (!subbandMode || !inCurrentBand)) {
+                    const double lo = infoKnown_ ? info_.minHz : 0.0;
+                    const double hi = infoKnown_ ? info_.maxHz : 1e12;
+                    if (double(value) >= lo && double(value) <= hi && value > 0) {
+                        Tuning t = tuning_;
+                        t.centreHz = double(value);
+                        apply(t, pipeline_->quality());
+                    } else {
+                        sendSpyClientSync(c);
+                    }
+                } else {
+                    recordEvent(c.peer, "subband tuned to " + std::to_string(value) + " Hz");
+                    sendSpyClientSync(c);
+                }
+                break;
+            }
+            case spy::SettingIqDecimation:
+                c.spy.iqDecimation = std::min<uint32_t>(value, 8u);
+                c.spy.decAccum = {0.0f, 0.0f};
+                c.spy.decCount = 0;
+                logLine("info", "SpyServer %s iqDecimation=%u", c.peer.c_str(), c.spy.iqDecimation);
+                recordEvent(c.peer, c.spy.iqDecimation == 0
+                                        ? "switched to Full IQ"
+                                        : ("switched to Subband /" + std::to_string(1u << c.spy.iqDecimation)));
+                sendSpyClientSync(c);
+                break;
+            case spy::SettingIqDigitalGain:
+                c.spy.iqDigitalGainDb = int32_t(value);
+                logLine("info", "SpyServer %s iqDigitalGain=%d dB", c.peer.c_str(), c.spy.iqDigitalGainDb);
+                break;
+            case spy::SettingFftFormat:
+                c.spy.fftFormat = value;
+                logLine("info", "SpyServer %s fftFormat=%u", c.peer.c_str(), value);
+                break;
+            case spy::SettingFftFrequency:
+                c.spy.fftFrequency = value;
+                if (canControl(c)) {
+                    const double lo = infoKnown_ ? info_.minHz : 0.0;
+                    const double hi = infoKnown_ ? info_.maxHz : 1e12;
+                    if (double(value) >= lo && double(value) <= hi && value > 0 &&
+                        std::abs(double(value) - tuning_.centreHz) > 0.5) {
+                        Tuning t = tuning_;
+                        t.centreHz = double(value);
+                        apply(t, pipeline_->quality());
+                    } else {
+                        sendSpyClientSync(c);
+                    }
+                } else {
+                    sendSpyClientSync(c);
+                }
+                break;
+            case spy::SettingFftDecimation:
+                c.spy.fftDecimation = value;
+                sendSpyClientSync(c);
+                break;
+            case spy::SettingFftDbOffset:
+                c.spy.fftDbOffset = int32_t(value);
+                break;
+            case spy::SettingFftDbRange:
+                c.spy.fftDbRange = value;
+                break;
+            case spy::SettingFftDisplayPixels:
+                c.spy.fftDisplayPixels = value;
+                break;
+            default:
+                break;
+            }
+            break;
+        }
+        case spy::CmdPing:
+            push(c, spy::encodePong(cmd.body.data(), cmd.body.size(), c.spy.statusSeq++));
+            break;
+        default:
+            break;
+        }
+    }
+    c.in.erase(c.in.begin(), c.in.begin() + long(used));
+    if (!c.queue.empty()) flush(c);
+}
+
+void Server::readHttp(Conn& c)
+{
+    if (c.isSse) { c.in.clear(); return; }
+    web::HttpRequest req;
+    size_t consumed = 0;
+    const auto pr = web::parseHttpRequest(c.in.data(), c.in.size(), req, consumed);
+    if (pr == web::HttpParse::NeedMore) return;
+    if (pr == web::HttpParse::Bad) {
+        pushString(c, web::httpResponse(400, "Bad Request", "text/plain", "bad request"));
+        c.closeAfterFlush = true;
+        flush(c);
+        return;
+    }
+    c.in.erase(c.in.begin(), c.in.begin() + long(consumed));
+
+    if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+        pushString(c, web::httpResponse(200, "OK", "text/html; charset=utf-8", web::dashboardHtml()));
+        c.closeAfterFlush = true;
+    } else if (req.method == "GET" && req.path == "/api/state") {
+        pushString(c, web::httpResponse(200, "OK", "application/json", web::serializeStateJson(buildSnapshot())));
+        c.closeAfterFlush = true;
+    } else if (req.method == "GET" && req.path == "/events") {
+        c.isSse = true;
+        pushString(c, web::sseHeaders());
+        pushString(c, web::sseEvent(web::serializeStateJson(buildSnapshot())));
+    } else if (req.method == "POST" && req.path == "/api/settings") {
+        if (opt_.webReadOnly) {
+            pushString(c, web::httpResponse(403, "Forbidden", "application/json", "{\"error\":\"read-only mode\"}"));
+            c.closeAfterFlush = true;
+        } else if (!opt_.webToken.empty() && web::extractAuthToken(req) != opt_.webToken) {
+            pushString(c, web::httpResponse(401, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}",
+                                            "WWW-Authenticate: Bearer\r\n"));
+            c.closeAfterFlush = true;
+        } else {
+            std::map<std::string, std::string> kv;
+            std::string err;
+            if (!web::parseFlatJsonObject(req.body, kv)) {
+                pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"invalid JSON\"}"));
+            } else if (!applySettingsMap(kv, err)) {
+                pushString(c, web::httpResponse(400, "Bad Request", "application/json",
+                                                "{\"error\":\"" + web::jsonEscape(err) + "\"}"));
+            } else {
+                const bool saved = opt_.configPath.empty() || saveConfig();
+                recordEvent(c.peer, saved ? "updated and saved settings via Web UI" : "updated settings via Web UI (save failed)");
+                pushString(c, web::httpResponse(200, "OK", "application/json", web::serializeStateJson(buildSnapshot())));
+            }
+            c.closeAfterFlush = true;
+        }
+    } else if (req.method == "POST" && req.path == "/api/disconnect") {
+        if (opt_.webReadOnly) {
+            pushString(c, web::httpResponse(403, "Forbidden", "application/json", "{\"error\":\"read-only mode\"}"));
+            c.closeAfterFlush = true;
+        } else if (!opt_.webToken.empty() && web::extractAuthToken(req) != opt_.webToken) {
+            pushString(c, web::httpResponse(401, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}",
+                                            "WWW-Authenticate: Bearer\r\n"));
+            c.closeAfterFlush = true;
+        } else {
+            std::map<std::string, std::string> kv;
+            uint64_t targetId = 0;
+            bool found = false;
+            if (web::parseFlatJsonObject(req.body, kv) && kv.count("id")) {
+                targetId = std::strtoull(kv["id"].c_str(), nullptr, 10);
+                for (auto& other : conns_) {
+                    if (!other->dead && other->isSdrClient() && other->id == targetId) {
+                        if (other->proto == WireProtocol::Oss && other->ossHandshakeDone) {
+                            notice(*other, "warning", "disconnected by server administrator");
+                            flush(*other);
+                        }
+                        other->dead = true;
+                        found = true;
+                        logLine("info", "client %s (%s) disconnected via Web UI", other->peer.c_str(), other->name.c_str());
+                        recordEvent(c.peer, "disconnected " + other->peer + " (" + other->name + ")");
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                pushString(c, web::httpResponse(404, "Not Found", "application/json", "{\"error\":\"client not found\"}"));
+            } else {
+                pushString(c, web::httpResponse(200, "OK", "application/json", web::serializeStateJson(buildSnapshot())));
+            }
+            c.closeAfterFlush = true;
+        }
+    } else if (req.method == "OPTIONS") {
+        pushString(c, web::httpResponse(204, "No Content", "text/plain", "",
+                                        "Allow: GET, POST, OPTIONS\r\n"));
+        c.closeAfterFlush = true;
+    } else {
+        pushString(c, web::httpResponse(404, "Not Found", "text/plain", "not found"));
+        c.closeAfterFlush = true;
+    }
+    flush(c);
+}
+
+web::StateSnapshot Server::buildSnapshot() const
+{
+    web::StateSnapshot s;
+    s.serverVersion = std::string("OpenSpyServer ") + Version;
+    s.deviceName = infoKnown_ ? info_.name : "";
+    s.serial = infoKnown_ ? info_.serial : "";
+    s.firmware = infoKnown_ ? info_.firmware : "";
+    s.station = opt_.station;
+    s.antenna = opt_.antenna;
+    s.radioRunning = running_;
+    s.centreHz = tuning_.centreHz;
+    s.rate = tuning_.rate;
+    if (infoKnown_) {
+        s.rates = info_.rates;
+        s.minHz = info_.minHz;
+        s.maxHz = info_.maxHz;
+    }
+    s.attDb = tuning_.attDb;
+    s.agc = tuning_.agc;
+    s.lna = tuning_.lna;
+    s.quality = toString(pipeline_->quality());
+    s.coding = codingName(pipeline_->coding());
+    s.bufferSeconds = opt_.bufferSeconds;
+    s.fftSize = fftSize_;
+    s.fftFps = fftFps_;
+    s.allowControl = allowControl_;
+    s.readOnly = opt_.webReadOnly;
+    s.authRequired = !opt_.webToken.empty();
+    s.radioLost = radioLost_;
+    s.rfClipped = rfClipped_;
+    s.totalTxMbps = totalTxMbps_;
+    s.streamMbps = streamBps_ * 1e-6;
+    s.bitsPerSample = bitsPerSample_;
+    s.encodeMs = encodeMs_;
+    const double maxQ = double(std::max<uint64_t>(1, maxQueueSamples()));
+    for (const auto& c : conns_) {
+        if (c->dead || !c->isSdrClient()) continue;
+        web::ClientSnapshot cs;
+        cs.id = c->id;
+        cs.peer = c->peer;
+        cs.protocol = c->proto == WireProtocol::SpyServer ? "SpyServer" : ("OSS v" + std::to_string(c->ossProto));
+        cs.name = c->name;
+        if (c->proto == WireProtocol::SpyServer) {
+            const char* fmt = c->spy.iqFormat == spy::FormatUint8 ? "Uint8"
+                            : c->spy.iqFormat == spy::FormatInt16 ? "Int16"
+                            : c->spy.iqFormat == spy::FormatInt24 ? "Int24"
+                            : c->spy.iqFormat == spy::FormatFloat32 ? "Float32" : "Int16";
+            if (c->spy.streamingMode == spy::ModeFftOnly) {
+                cs.format = "FFT only";
+            } else {
+                const std::string band = c->spy.iqDecimation == 0
+                                             ? "Full IQ"
+                                             : ("Subband /" + std::to_string(1u << c->spy.iqDecimation));
+                const char* suffix = c->spy.streamingMode == spy::ModeFftIq ? "+FFT" : "";
+                cs.format = band + " · " + fmt + suffix;
+            }
+        } else {
+            cs.format = std::string("Full IQ · ") + toString(pipeline_->quality()) + " (" + codingName(pipeline_->coding()) + ")";
+        }
+        cs.canControl = canControl(*c);
+        cs.streaming = c->streaming;
+        cs.decimation = c->proto == WireProtocol::SpyServer ? c->spy.iqDecimation : 0;
+        cs.rate = cs.decimation ? (tuning_.rate >> cs.decimation) : tuning_.rate;
+        cs.txMbps = c->lastTxMbps;
+        if (c->proto == WireProtocol::SpyServer) {
+            cs.droppedSamples = c->spyDroppedSamples;
+            const double maxB = double(std::max<size_t>(1, maxSpyQueueBytes(*c)));
+            cs.queueFillPct = std::min(100.0, 100.0 * double(c->queue.waitingBytes()) / maxB);
+        } else {
+            cs.droppedSamples = c->queue.droppedSamples();
+            cs.queueFillPct = std::min(100.0, 100.0 * double(c->queue.waitingSamples()) / maxQ);
+        }
+        s.clients.push_back(std::move(cs));
+    }
+    s.events.assign(events_.begin(), events_.end());
+    return s;
+}
+
+bool Server::applySettingsMap(const std::map<std::string, std::string>& kv, std::string& error)
+{
+    auto parseNum = [](const std::string& s, double& out) {
+        char* end = nullptr;
+        out = std::strtod(s.c_str(), &end);
+        return !s.empty() && end == s.c_str() + s.size() && std::isfinite(out);
+    };
+    auto parseBool = [](const std::string& s, bool& out) {
+        if (s == "true" || s == "1") { out = true; return true; }
+        if (s == "false" || s == "0") { out = false; return true; }
+        return false;
+    };
+
+    Tuning t = tuning_;
+    Quality q = pipeline_->quality();
+    Coding newCoding = pipeline_->coding();
+    bool newAllowControl = allowControl_;
+    double v = 0;
+
+    if (auto it = kv.find("centre_hz"); it != kv.end()) {
+        const double lo = infoKnown_ ? info_.minHz : 0.0, hi = infoKnown_ ? info_.maxHz : 1e12;
+        if (!parseNum(it->second, v) || v < lo || v > hi || v <= 0) { error = "centre_hz out of range"; return false; }
+        t.centreHz = v;
+    }
+    if (auto it = kv.find("rate"); it != kv.end()) {
+        bool ok = parseNum(it->second, v) && v > 0 && v == std::floor(v) && v < 4e9;
+        if (ok && infoKnown_) { ok = false; for (uint32_t r : info_.rates) if (double(r) == v) ok = true; }
+        if (!ok) { error = "unsupported sample rate"; return false; }
+        t.rate = uint32_t(v);
+    }
+    for (const char* k : {"att_db", "gain"}) {
+        if (auto it = kv.find(k); it != kv.end()) {
+            if (!parseNum(it->second, v) || v < 0 || v > 120) { error = "invalid att_db/gain"; return false; }
+            float best = float(v);
+            if (infoKnown_ && !info_.attSteps.empty()) {
+                best = info_.attSteps.front();
+                for (float a : info_.attSteps) if (std::abs(double(a) - v) < std::abs(double(best) - v)) best = a;
+            }
+            t.attDb = best;
+        }
+    }
+    if (auto it = kv.find("agc"); it != kv.end()) {
+        if (!parseBool(it->second, t.agc)) { error = "invalid agc"; return false; }
+    }
+    for (const char* k : {"lna", "bias_t"}) {
+        if (auto it = kv.find(k); it != kv.end()) {
+            if (!parseBool(it->second, t.lna)) { error = "invalid lna/bias_t"; return false; }
+        }
+    }
+    if (auto it = kv.find("quality"); it != kv.end()) {
+        auto parsed = parseQuality(it->second);
+        if (!parsed) { error = "invalid quality"; return false; }
+        q = *parsed;
+    }
+    if (auto it = kv.find("coding"); it != kv.end()) {
+        if (it->second == "auto") newCoding = Coding::Auto;
+        else if (it->second == "samples") newCoding = Coding::Samples;
+        else if (it->second == "transform") newCoding = Coding::Transform;
+        else { error = "invalid coding"; return false; }
+    }
+    if (auto it = kv.find("allow_control"); it != kv.end()) {
+        if (!parseBool(it->second, newAllowControl)) { error = "invalid allow_control"; return false; }
+    }
+    if (auto it = kv.find("buffer_seconds"); it != kv.end()) {
+        if (!parseNum(it->second, v) || v < 0.1 || v > 60.0) { error = "buffer_seconds must be 0.1..60"; return false; }
+        opt_.bufferSeconds = v;
+        for (auto& c : conns_) c->queue.setMaxSamples(maxQueueSamples());
+    }
+    if (auto it = kv.find("fft_size"); it != kv.end()) {
+        if (!parseNum(it->second, v) || v < 256 || v > 65536 || v != std::floor(v)) { error = "fft_size must be 256..65536"; return false; }
+        const uint32_t sz = uint32_t(v);
+        if ((sz & (sz - 1)) != 0) { error = "fft_size must be a power of 2"; return false; }
+        fftSize_ = sz;
+    }
+    if (auto it = kv.find("fft_fps"); it != kv.end()) {
+        if (!parseNum(it->second, v) || v < 1 || v > 60 || v != std::floor(v)) { error = "fft_fps must be 1..60"; return false; }
+        fftFps_ = uint32_t(v);
+    }
+
+    const bool codingChanged = newCoding != pipeline_->coding();
+    if (codingChanged) pipeline_->setCoding(newCoding);
+    const bool controlChanged = newAllowControl != allowControl_;
+    allowControl_ = newAllowControl;
+
+    apply(t, q);
+    if (codingChanged && t == tuning_ && q == pipeline_->quality()) {
+        for (auto& c : conns_) sendStateNow(*c);
+    }
+    if (controlChanged) broadcastControlChange();
+    return true;
+}
+
+void Server::loadConfig()
+{
+    if (opt_.configPath.empty()) return;
+    std::FILE* f = std::fopen(opt_.configPath.c_str(), "rb");
+    if (!f) return;
+    std::string text;
+    char buf[4096];
+    for (;;) {
+        const size_t n = std::fread(buf, 1, sizeof buf, f);
+        if (n) text.append(buf, n);
+        if (n < sizeof buf) break;
+    }
+    std::fclose(f);
+    std::map<std::string, std::string> kv;
+    for (const auto& [k, v] : parseFields(text)) kv[k] = v;
+    std::string err;
+    if (applySettingsMap(kv, err)) {
+        logLine("info", "loaded saved settings from %s", opt_.configPath.c_str());
+    } else {
+        logLine("warning", "could not apply saved settings from %s: %s", opt_.configPath.c_str(), err.c_str());
+    }
+}
+
+bool Server::saveConfig()
+{
+    if (opt_.configPath.empty()) return true;
+    const Fields f = {
+        {"centre_hz", hzText(tuning_.centreHz)},
+        {"rate", std::to_string(tuning_.rate)},
+        {"att_db", numberText(tuning_.attDb)},
+        {"agc", tuning_.agc ? "1" : "0"},
+        {"lna", tuning_.lna ? "1" : "0"},
+        {"quality", toString(pipeline_->quality())},
+        {"coding", codingName(pipeline_->coding())},
+        {"buffer_seconds", numberText(opt_.bufferSeconds)},
+        {"fft_size", std::to_string(fftSize_)},
+        {"fft_fps", std::to_string(fftFps_)},
+        {"allow_control", allowControl_ ? "1" : "0"},
+    };
+    const std::string text = encodeFields(f);
+    const std::string tmpPath = opt_.configPath + ".tmp";
+    std::FILE* fp = std::fopen(tmpPath.c_str(), "wb");
+    if (!fp) {
+        logLine("warning", "cannot save settings to %s: %s", tmpPath.c_str(), std::strerror(errno));
+        return false;
+    }
+    const bool ok = std::fwrite(text.data(), 1, text.size(), fp) == text.size() && std::fflush(fp) == 0;
+    std::fclose(fp);
+    if (!ok || std::rename(tmpPath.c_str(), opt_.configPath.c_str()) != 0) {
+        logLine("warning", "cannot commit saved settings to %s: %s", opt_.configPath.c_str(), std::strerror(errno));
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    logLine("info", "saved settings to %s", opt_.configPath.c_str());
+    return true;
 }
 
 uint32_t Server::newEpoch()
@@ -442,7 +1219,7 @@ void Server::handleSet(Conn& c, const Fields& f)
     Quality q = pipeline_->quality();
     bool asked = false;
     for (const char* key : {"centre_hz", "rate", "att_db", "agc", "lna", "quality", "coding"}) if (find(f, key)) asked = true;
-    if (asked && controller_ != c.id) {
+    if (asked && !canControl(c)) {
         notice(c, "warning", "another client controls the radio: the settings you sent were not applied");
     } else if (asked) {
         auto number = [](const std::string& s, double& out) {
@@ -500,6 +1277,7 @@ void Server::handleSet(Conn& c, const Fields& f)
         if (want != c.streaming) {
             c.streaming = want;
             logLine("info", "client %s (%s) %s", c.peer.c_str(), c.name.c_str(), want ? "is listening" : "stopped listening");
+            recordEvent(c.peer, want ? "started OSS stream" : "stopped OSS stream");
         }
     }
 }
@@ -517,6 +1295,7 @@ void Server::apply(const Tuning& t, const Quality& q)
     for (auto& c : conns_) c->queue.setMaxSamples(maxQueueSamples());
     logLine("info", "radio set to %s Hz, %u S/s, attenuator %g dB, AGC %s, preamplifier %s", hzText(t.centreHz).c_str(), t.rate, double(t.attDb),
             t.agc ? "on" : "off", t.lna ? "on" : "off");
+    recordEvent("radio", "tuned to " + hzText(t.centreHz) + " Hz, " + std::to_string(t.rate) + " S/s, att " + numberText(t.attDb) + " dB");
     if (running_ && t.rate != old.rate) {
         stopRadio();
         startRadio();                            // a new stream, and with it a new epoch
@@ -530,21 +1309,27 @@ void Server::apply(const Tuning& t, const Quality& q)
             blocker_->newEpoch(currentEpoch_, uint64_t(double(t.rate) * opt_.settleMs / 1000.0));
         }
     }
-    // Clients being streamed to learn of the new epoch just before its first block; the others, now.
-    for (auto& c : conns_) if (!(c->streaming && running_)) sendState(*c, currentEpoch_);
+    // OSS clients being streamed to learn of the new epoch just before its first block; the others, now.
+    for (auto& c : conns_) {
+        if (c->proto == WireProtocol::Oss && c->ossHandshakeDone && !(c->streaming && running_)) {
+            sendState(*c, currentEpoch_);
+        }
+    }
+    broadcastSpyClientSync();
 }
 
 bool Server::startRadio()
 {
     std::string error;
-    // A radio that was closed a moment ago may refuse to open once: the first failure is tried again quietly after
-    // half a second, and only a second one in a row is reported.
     auto failed = [&](const std::string& why) {
         radioFailures_++;
         if (radioFailures_ >= 2 && why != lastRadioError_) {
             lastRadioError_ = why;
             logLine("error", "the radio could not be started: %s", why.c_str());
-            for (auto& c : conns_) if (c->streaming) notice(*c, "error", "the radio could not be started: " + why + " (trying again every 2 s)");
+            for (auto& c : conns_) {
+                if (c->proto == WireProtocol::Oss && c->ossHandshakeDone && c->streaming)
+                    notice(*c, "error", "the radio could not be started: " + why + " (trying again every 2 s)");
+            }
         }
         nextRadioTry_ = monotonicSeconds() + (radioFailures_ >= 2 ? 2.0 : 0.5);
         return false;
@@ -553,7 +1338,12 @@ bool Server::startRadio()
     const bool firstInfo = !infoKnown_;
     info_ = dev_->info();
     infoKnown_ = true;
-    if (firstInfo) for (auto& c : conns_) sendInfo(*c);
+    if (firstInfo) {
+        for (auto& c : conns_) {
+            if (c->proto == WireProtocol::Oss && c->ossHandshakeDone) sendInfo(*c);
+            else if (c->proto == WireProtocol::SpyServer && c->spy.helloReceived) sendSpyDeviceInfo(*c);
+        }
+    }
     bool rateOk = false;
     for (uint32_t r : info_.rates) if (r == tuning_.rate) rateOk = true;
     if (!rateOk && !info_.rates.empty()) {
@@ -589,17 +1379,20 @@ void Server::stopRadio()
     if (!running_) return;
     dev_->stop();
     blocker_.reset();
+    fftHistory_.clear();
     running_ = false;
 }
 
 void Server::manageRadio()
 {
+    pipeline_->setNeedOssEncode(anyOssStreaming());
     const bool wanted = anyStreaming();
     if (wanted && !running_ && monotonicSeconds() >= nextRadioTry_) startRadio();
     if (!wanted && running_) {
         stopRadio();
         dev_->close();
         logLine("info", "radio released: nobody is listening");
+        recordEvent("radio", "released (no active listeners)");
     }
     if (!wanted) { lastRadioError_.clear(); nextRadioTry_ = 0; radioFailures_ = 0; }
 }
@@ -607,15 +1400,57 @@ void Server::manageRadio()
 void Server::distribute(const Encoded& e)
 {
     radioLost_ += e.lostBefore;
-    codedBytesWindow_ += e.bytes->size();
-    samplesWindow_ += e.count;
+    rfClipped_ += e.clipped;
+    if (e.encodeMs > 0) encodeMs_ = e.encodeMs;
+    if (e.bytes) {
+        codedBytesWindow_ += e.bytes->size();
+        samplesWindow_ += e.count;
+    }
+    if (e.samples && !e.samples->empty()) {
+        constexpr size_t MaxFftHistory = 65536;
+        const auto& s = *e.samples;
+        if (s.size() >= MaxFftHistory) {
+            fftHistory_.assign(s.end() - long(MaxFftHistory), s.end());
+        } else {
+            if (fftHistory_.size() + s.size() > MaxFftHistory) {
+                const size_t drop = fftHistory_.size() + s.size() - MaxFftHistory;
+                fftHistory_.erase(fftHistory_.begin(), fftHistory_.begin() + long(drop));
+            }
+            fftHistory_.insert(fftHistory_.end(), s.begin(), s.end());
+        }
+    }
+    const double now = monotonicSeconds();
     for (auto& c : conns_) {
         if (!c->streaming || c->dead) continue;
-        if (!c->haveEpoch || c->epochSent != e.epoch) sendState(*c, e.epoch);
-        Item it;
-        it.bytes = e.bytes; it.iq = true; it.index = e.index; it.count = e.count; it.epoch = e.epoch;
-        c->queue.push(std::move(it));
-        flush(*c);
+        if (c->proto == WireProtocol::Oss && c->ossHandshakeDone && e.bytes) {
+            if (!c->haveEpoch || c->epochSent != e.epoch) sendState(*c, e.epoch);
+            Item it;
+            it.bytes = e.bytes; it.iq = true; it.index = e.index; it.count = e.count; it.epoch = e.epoch;
+            c->queue.push(std::move(it));
+            flush(*c);
+        } else if (c->proto == WireProtocol::SpyServer && c->spy.helloReceived && e.samples) {
+            const size_t maxBytes = maxSpyQueueBytes(*c);
+            if (c->spy.wantsIq()) {
+                if (c->queue.waitingBytes() < maxBytes) {
+                    auto frame = spy::encodeIqFrame(c->spy, e.samples->data(), e.samples->size(), tuning_.centreHz, tuning_.rate);
+                    if (!frame.empty()) push(*c, std::move(frame));
+                } else {
+                    const uint32_t dec = std::min<uint32_t>(c->spy.iqDecimation, 8u);
+                    c->spyDroppedSamples += e.samples->size() >> dec;
+                }
+            }
+            const double fftInterval = 1.0 / double(std::max<uint32_t>(1u, fftFps_));
+            if (c->spy.wantsFft() && now - c->spy.lastFftTime >= fftInterval) {
+                if (c->queue.waitingBytes() < maxBytes && fftHistory_.size() >= 256) {
+                    auto fft = spy::encodeFftFrame(c->spy, fftHistory_.data(), fftHistory_.size(), fftSize_);
+                    if (!fft.empty()) {
+                        push(*c, std::move(fft));
+                        c->spy.lastFftTime = now;
+                    }
+                }
+            }
+            flush(*c);
+        }
     }
 }
 
@@ -624,16 +1459,25 @@ void Server::dropDead()
     bool changed = false;
     for (auto it = conns_.begin(); it != conns_.end();) {
         if (!(*it)->dead) { ++it; continue; }
-        logLine("info", "client %s (%s) disconnected", (*it)->peer.c_str(), (*it)->name.c_str());
+        if ((*it)->isSdrClient()) {
+            logLine("info", "client %s (%s) disconnected", (*it)->peer.c_str(), (*it)->name.c_str());
+            recordEvent((*it)->peer, "disconnected (" + (*it)->name + ")");
+        }
         close((*it)->fd);
         if (controller_ == (*it)->id) controller_ = 0;
         it = conns_.erase(it);
         changed = true;
     }
-    if (changed && controller_ == 0 && !conns_.empty()) {
-        controller_ = conns_.front()->id;
-        logLine("info", "client %s now controls the radio", conns_.front()->peer.c_str());
-        sendStateNow(*conns_.front());
+    if (changed && controller_ == 0) {
+        for (auto& c : conns_) {
+            if (c->isSdrClient()) {
+                controller_ = c->id;
+                logLine("info", "client %s now controls the radio", c->peer.c_str());
+                if (c->proto == WireProtocol::Oss && c->ossHandshakeDone) sendStateNow(*c);
+                else if (c->proto == WireProtocol::SpyServer && c->spy.helloReceived) sendSpyClientSync(*c);
+                break;
+            }
+        }
     }
 }
 
@@ -643,16 +1487,17 @@ int Server::run()
     if (!dev_) { logLine("error", "this program was built without libairspyhf: only '--device sim' is available"); return 2; }
     eventFd_ = eventfd(0, EFD_NONBLOCK);
     pipeline_ = std::make_unique<Pipeline>(eventFd_, opt_.quality);
-    {   // What the radio is, for the first client's Info. It is closed again at once: the radio is held only while
-        // somebody listens, so that another program may use it in between.
+    {
         std::string error;
         if (dev_->open(error)) { info_ = dev_->info(); infoKnown_ = true; dev_->close(); logLine("info", "radio: %s, serial %s, firmware %s", info_.name.c_str(), info_.serial.c_str(), info_.firmware.c_str()); }
         else logLine("warning", "the radio cannot be opened now (%s): it will be tried again when a client listens", error.c_str());
     }
+    loadConfig();
     newEpoch();
     if (!listenOn()) return 1;
 
     double lastStatus = monotonicSeconds();
+    double lastSse = lastStatus;
     std::vector<pollfd> fds;
     while (!quitRequested) {
         fds.clear();
@@ -676,18 +1521,44 @@ int Server::run()
             }
             if (fds[0].revents & POLLIN) acceptClient();
         }
+        const double now = monotonicSeconds();
+        // Close unclassified connections that exceed the bounded handshake timeout
+        for (auto& c : conns_) {
+            if (!c->dead && c->proto == WireProtocol::Pending && (now - c->acceptedAt) >= HandshakeTimeoutSec) {
+                logLine("warning", "client %s handshake timed out: closing", c->peer.c_str());
+                c->dead = true;
+            }
+        }
         dropDead();
         manageRadio();
-        const double now = monotonicSeconds();
         if (now - lastStatus >= 1.0) {
             const double seconds = now - lastStatus;
             bitsPerSample_ = samplesWindow_ ? 8.0 * double(codedBytesWindow_) / double(samplesWindow_) : 0;
             streamBps_ = 8.0 * double(codedBytesWindow_) / seconds;
             codedBytesWindow_ = samplesWindow_ = 0;
             lastStatus = now;
-            for (auto& c : conns_) sendStatus(*c, seconds);
+            double totalMbps = 0;
+            for (auto& c : conns_) {
+                if (c->isSdrClient()) {
+                    sendStatus(*c, seconds);
+                    totalMbps += c->lastTxMbps;
+                }
+            }
+            totalTxMbps_ = totalMbps;
+        }
+        if (now - lastSse >= 0.5) {
+            lastSse = now;
+            bool anySse = false;
+            for (auto& c : conns_) if (!c->dead && c->isSse) { anySse = true; break; }
+            if (anySse) {
+                const std::string ev = web::sseEvent(web::serializeStateJson(buildSnapshot()));
+                for (auto& c : conns_) {
+                    if (!c->dead && c->isSse && c->queue.waitingBytes() < (1u << 20)) pushString(*c, ev);
+                }
+            }
         }
         for (auto& c : conns_) if (!c->queue.empty()) flush(*c);
+        dropDead();
     }
     logLine("info", "stopping");
     stopRadio();
@@ -703,7 +1574,8 @@ int Server::run()
 void usage()
 {
     std::printf(
-        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+ to network clients, compressed.\n\n"
+        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+ to network clients, compressed,\n"
+        "with SpyServer compatibility and a real-time web dashboard on the same port.\n\n"
         "  --port N             TCP port (default %d; 0 picks a free one and prints 'listening on N')\n"
         "  --bind ADDRESS       IPv4 address to listen on (default 0.0.0.0 = all interfaces)\n"
         "  --device NAME        airspyhf (default), or sim for a simulated radio\n"
@@ -712,8 +1584,11 @@ void usage()
         "  --centre HZ          centre frequency until a client picks one (default 7200000)\n"
         "  --quality Q          floor:N (round N dB below the noise floor; default floor:6) or bits:N (fixed N-bit samples)\n"
         "  --buffer-seconds S   how much to queue for a slow client before dropping samples (default 5)\n"
-        "  --max-clients N      default 4; the first to connect controls the radio\n"
+        "  --max-clients N      default 4; the first SDR client to connect controls the radio\n"
         "  --settle-ms N        samples to discard after a retune while the radio settles (default 100)\n"
+        "  --web-token TOKEN    require Bearer / X-Auth-Token for POST /api/settings\n"
+        "  --web-readonly       disable live settings mutations via the web UI\n"
+        "  --config PATH        load/save Web UI settings across restarts\n"
         "  --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    station details passed on to clients\n"
         "  --version  --help\n",
         Version, DefaultPort);
@@ -731,7 +1606,7 @@ int main(int argc, char** argv)
             return argv[++i];
         };
         if (a == "--help" || a == "-h") { usage(); return 0; }
-        else if (a == "--version") { std::printf("OpenSpyServer %s (protocol %d)\n", Version, ProtocolVersion); return 0; }
+        else if (a == "--version") { std::printf("OpenSpyServer %s (protocol %d..%d)\n", Version, ProtocolVersionMin, ProtocolVersionMax); return 0; }
         else if (a == "--port") o.port = std::atoi(value().c_str());
         else if (a == "--bind") o.bind = value();
         else if (a == "--device") o.device = value();
@@ -741,6 +1616,9 @@ int main(int argc, char** argv)
         else if (a == "--buffer-seconds") o.bufferSeconds = std::atof(value().c_str());
         else if (a == "--max-clients") o.maxClients = std::atoi(value().c_str());
         else if (a == "--settle-ms") o.settleMs = std::atoi(value().c_str());
+        else if (a == "--web-token") o.webToken = value();
+        else if (a == "--web-readonly") o.webReadOnly = true;
+        else if (a == "--config") o.configPath = value();
         else if (a == "--station") o.station = value();
         else if (a == "--antenna") o.antenna = value();
         else if (a == "--latitude") o.latitude = value();

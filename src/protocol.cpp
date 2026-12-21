@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include <oss/protocol.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -9,6 +13,8 @@
 namespace oss {
 
 namespace {
+inline void put16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v & 0xff); p[1] = uint8_t((v >> 8) & 0xff); }
+inline uint16_t get16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
 inline void put32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = uint8_t(v >> (8 * i)); }
 inline void put64(uint8_t* p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = uint8_t(v >> (8 * i)); }
 inline uint32_t get32(const uint8_t* p) { uint32_t v = 0; for (int i = 0; i < 4; i++) v |= uint32_t(p[i]) << (8 * i); return v; }
@@ -17,9 +23,9 @@ inline void putFloat(uint8_t* p, float f) { uint32_t v; std::memcpy(&v, &f, 4); 
 inline float getFloat(const uint8_t* p) { const uint32_t v = get32(p); float f; std::memcpy(&f, &v, 4); return f; }
 }
 
-void writeMsgHeader(uint8_t* p, Msg type, uint32_t length)
+void writeMsgHeader(uint8_t* p, Msg type, uint32_t length, uint8_t flags)
 {
-    p[0] = 'O'; p[1] = 'S'; p[2] = uint8_t(type); p[3] = 0;
+    p[0] = 'O'; p[1] = 'S'; p[2] = uint8_t(type); p[3] = flags;
     put32(p + 4, length);
 }
 
@@ -30,15 +36,73 @@ Parse readMsgHeader(const uint8_t* p, size_t n, MsgHeader& h)
     const uint32_t length = get32(p + 4);
     if (length > MaxPayload) return Parse::Bad;
     h.type = Msg(p[2]);
+    h.flags = p[3];
     h.length = length;
     return Parse::Ok;
 }
 
-std::vector<uint8_t> message(Msg type, const void* payload, size_t n)
+std::vector<uint8_t> message(Msg type, const void* payload, size_t n, uint8_t flags)
 {
     std::vector<uint8_t> m(MsgHeaderSize + n);
-    writeMsgHeader(m.data(), type, uint32_t(n));
+    writeMsgHeader(m.data(), type, uint32_t(n), flags);
     if (n) std::memcpy(m.data() + MsgHeaderSize, payload, n);
+    return m;
+}
+
+std::vector<uint8_t> encodeTlvBlock(const std::vector<Tlv>& tlvs)
+{
+    size_t extLen = 0;
+    for (const auto& t : tlvs) extLen += 4 + t.value.size();
+    if (extLen > 0xFFFFu) return {};
+    std::vector<uint8_t> out(2 + extLen);
+    put16(out.data(), uint16_t(extLen));
+    size_t pos = 2;
+    for (const auto& t : tlvs) {
+        if (t.value.size() > 0xFFFFu) return {};
+        put16(out.data() + pos, t.tag);
+        put16(out.data() + pos + 2, uint16_t(t.value.size()));
+        pos += 4;
+        if (!t.value.empty()) {
+            std::memcpy(out.data() + pos, t.value.data(), t.value.size());
+            pos += t.value.size();
+        }
+    }
+    return out;
+}
+
+bool decodeTlvBlock(const uint8_t* payload, size_t n, std::vector<Tlv>& tlvs, size_t& consumed)
+{
+    tlvs.clear();
+    consumed = 0;
+    if (n < 2) return false;
+    const uint16_t extLen = get16(payload);
+    if (size_t(2) + extLen > n) return false;
+    size_t pos = 2;
+    const size_t end = 2 + extLen;
+    while (pos < end) {
+        if (pos + 4 > end) return false;
+        const uint16_t tag = get16(payload + pos);
+        const uint16_t len = get16(payload + pos + 2);
+        pos += 4;
+        if (pos + len > end) return false;
+        Tlv t;
+        t.tag = tag;
+        t.value.assign(payload + pos, payload + pos + len);
+        tlvs.push_back(std::move(t));
+        pos += len;
+    }
+    consumed = end;
+    return true;
+}
+
+std::vector<uint8_t> messageWithTlv(Msg type, const std::vector<Tlv>& tlvs, const void* payload, size_t n)
+{
+    if (tlvs.empty()) return message(type, payload, n, 0);
+    const auto block = encodeTlvBlock(tlvs);
+    std::vector<uint8_t> m(MsgHeaderSize + block.size() + n);
+    writeMsgHeader(m.data(), type, uint32_t(block.size() + n), MsgFlagHasTlv);
+    std::memcpy(m.data() + MsgHeaderSize, block.data(), block.size());
+    if (n) std::memcpy(m.data() + MsgHeaderSize + block.size(), payload, n);
     return m;
 }
 
@@ -80,6 +144,79 @@ std::vector<uint8_t> textMessage(Msg type, const Fields& f)
     return message(type, s.data(), s.size());
 }
 
+std::string formatHexCaps(uint64_t caps)
+{
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "0x%016llx", static_cast<unsigned long long>(caps));
+    return buf;
+}
+
+bool parseHexCaps(std::string_view text, uint64_t& out)
+{
+    if (text.empty()) return false;
+    std::string s(text);
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 0);
+    if (!end || end != s.c_str() + s.size()) return false;
+    out = uint64_t(v);
+    return true;
+}
+
+Negotiation negotiateProtocol(const Fields& clientFields, int serverMin, int serverMax, uint64_t serverCaps)
+{
+    Negotiation n;
+    const auto* maxField = find(clientFields, "proto_max");
+    if (!maxField) {
+        n.ok = true;
+        n.proto = 1;
+        n.caps = 0;
+        return n;
+    }
+    auto parseInt = [](const std::string& s, int& out) {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        const long v = std::strtol(s.c_str(), &end, 10);
+        if (!end || end != s.c_str() + s.size() || v < 0 || v > 1000000) return false;
+        out = int(v);
+        return true;
+    };
+    int clientMax = 0, clientMin = 1;
+    if (!parseInt(*maxField, clientMax)) {
+        n.ok = false;
+        n.error = "invalid proto_max value: " + *maxField;
+        return n;
+    }
+    if (const auto* minField = find(clientFields, "proto_min")) {
+        if (!parseInt(*minField, clientMin)) {
+            n.ok = false;
+            n.error = "invalid proto_min value: " + *minField;
+            return n;
+        }
+    }
+    if (clientMin > clientMax) {
+        n.ok = false;
+        n.error = "client protocol range [" + std::to_string(clientMin) + ", " + std::to_string(clientMax) + "] is empty";
+        return n;
+    }
+    const int chosen = std::min(clientMax, serverMax);
+    const int floorMin = std::max(clientMin, serverMin);
+    if (chosen < floorMin) {
+        n.ok = false;
+        n.error = "incompatible protocol version: client supports [" + std::to_string(clientMin) + ", " +
+                  std::to_string(clientMax) + "], server supports [" + std::to_string(serverMin) + ", " +
+                  std::to_string(serverMax) + "]";
+        return n;
+    }
+    uint64_t clientCaps = 0;
+    if (const auto* capsField = find(clientFields, "caps")) {
+        if (!parseHexCaps(*capsField, clientCaps)) clientCaps = 0;
+    }
+    n.ok = true;
+    n.proto = chosen;
+    n.caps = clientCaps & serverCaps;
+    return n;
+}
+
 void writeIqHeader(uint8_t* p, const IqHeader& h)
 {
     std::memset(p, 0, IqHeaderSize);
@@ -94,6 +231,8 @@ void writeIqHeader(uint8_t* p, const IqHeader& h)
     p[40] = h.codec;
     p[41] = h.flags;
     p[42] = h.transformLog2;
+    put16(p + 43, h.channelId);
+    p[45] = h.subCodec;
 }
 
 bool readIqHeader(const uint8_t* p, size_t n, IqHeader& h)
@@ -110,6 +249,8 @@ bool readIqHeader(const uint8_t* p, size_t n, IqHeader& h)
     h.codec = p[40];
     h.flags = p[41];
     h.transformLog2 = p[42];
+    h.channelId = get16(p + 43);
+    h.subCodec = p[45];
     return true;
 }
 

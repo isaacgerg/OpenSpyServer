@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#pragma once
+// Embedded zero-dependency HTTP/1.1 + Server-Sent Events (SSE) handler and
+// single-page real-time dashboard served on the same multiplexed TCP port.
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace oss::web {
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::map<std::string, std::string> headers; // lower-cased keys
+    std::string body;
+};
+
+enum class HttpParse { Ok, NeedMore, Bad };
+
+constexpr size_t MaxHttpHeaderBytes = 16384;
+constexpr size_t MaxHttpBodyBytes = 65536;
+
+/// Parses one HTTP/1.1 request from data[0..n). Advances consumed on Ok.
+HttpParse parseHttpRequest(const uint8_t* data, size_t n, HttpRequest& out, size_t& consumed);
+
+/// Builds an HTTP/1.1 response with Content-Length and Connection: close.
+std::string httpResponse(int statusCode, const char* statusText, const char* contentType,
+                         std::string_view body, const char* extraHeaders = nullptr);
+
+/// Builds the HTTP/1.1 response headers for an SSE stream (text/event-stream).
+std::string sseHeaders();
+
+/// Formats a single SSE data event ("data: <json>\n\n").
+std::string sseEvent(std::string_view json);
+
+/// Escapes a string for safe inclusion inside a JSON string literal.
+std::string jsonEscape(std::string_view s);
+
+/// Parses a flat JSON object (string/number/bool values) into key->raw-value pairs.
+/// Returns false if the input is not a valid flat JSON object.
+bool parseFlatJsonObject(std::string_view json, std::map<std::string, std::string>& out);
+
+/// Extracts Bearer or X-Auth-Token value from request headers (empty if absent).
+std::string extractAuthToken(const HttpRequest& req);
+
+/// Returns the self-contained HTML/CSS/JS dashboard page.
+std::string_view dashboardHtml();
+
+struct ClientSnapshot {
+    uint64_t id = 0;
+    std::string peer;
+    std::string protocol;     // "OSS v1", "OSS v2", "SpyServer"
+    std::string name;
+    std::string format;       // e.g. "Int16 (IQ+FFT)" or "floor:6 (auto)"
+    bool canControl = false;
+    bool streaming = false;
+    uint32_t rate = 0;
+    uint32_t decimation = 0;
+    double txMbps = 0;
+    uint64_t droppedSamples = 0;
+    double queueFillPct = 0;
+};
+
+struct LogEntry {
+    std::string ts;
+    std::string ip;
+    std::string msg;
+};
+
+struct StateSnapshot {
+    std::string serverVersion;
+    std::string deviceName;
+    std::string serial;
+    std::string firmware;
+    std::string station;
+    std::string antenna;
+    bool radioRunning = false;
+    double centreHz = 0;
+    uint32_t rate = 0;
+    std::vector<uint32_t> rates;
+    double minHz = 0;
+    double maxHz = 0;
+    float attDb = 0;
+    bool agc = false;
+    bool lna = false;
+    std::string quality;
+    std::string coding;
+    double bufferSeconds = 5.0;
+    uint32_t fftSize = 1024;
+    uint32_t fftFps = 20;
+    bool allowControl = true;
+    bool readOnly = false;
+    bool authRequired = false;
+    uint64_t radioLost = 0;
+    uint64_t rfClipped = 0;
+    double totalTxMbps = 0;
+    double streamMbps = 0;
+    double bitsPerSample = 0;
+    double encodeMs = 0;
+    std::vector<ClientSnapshot> clients;
+    std::vector<LogEntry> events;
+};
+
+/// Serializes StateSnapshot to a JSON object string.
+std::string serializeStateJson(const StateSnapshot& st);
+
+} // namespace oss::web

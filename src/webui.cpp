@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#include "webui.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace oss::web {
+
+namespace {
+
+std::string toLower(std::string_view s)
+{
+    std::string out(s);
+    for (char& c : out) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+std::string_view trim(std::string_view s)
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
+    return s;
+}
+
+std::string fmtDouble(double v, int prec = 3)
+{
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.*f", prec, v);
+    return buf;
+}
+
+} // namespace
+
+HttpParse parseHttpRequest(const uint8_t* data, size_t n, HttpRequest& out, size_t& consumed)
+{
+    consumed = 0;
+    std::string_view sv(reinterpret_cast<const char*>(data), n);
+    const size_t hdrEnd = sv.find("\r\n\r\n");
+    if (hdrEnd == std::string_view::npos) {
+        if (n > MaxHttpHeaderBytes) return HttpParse::Bad;
+        return HttpParse::NeedMore;
+    }
+    if (hdrEnd > MaxHttpHeaderBytes) return HttpParse::Bad;
+
+    out = HttpRequest{};
+    const size_t lineEnd = sv.find("\r\n");
+    const std::string_view reqLine = sv.substr(0, lineEnd);
+    const size_t sp1 = reqLine.find(' ');
+    if (sp1 == std::string_view::npos) return HttpParse::Bad;
+    const size_t sp2 = reqLine.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos) return HttpParse::Bad;
+
+    out.method = std::string(reqLine.substr(0, sp1));
+    std::string_view rawPath = reqLine.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (const size_t q = rawPath.find('?'); q != std::string_view::npos) rawPath = rawPath.substr(0, q);
+    out.path = std::string(rawPath);
+
+    size_t pos = lineEnd + 2;
+    while (pos < hdrEnd) {
+        const size_t next = sv.find("\r\n", pos);
+        const std::string_view line = sv.substr(pos, next - pos);
+        pos = next + 2;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) continue;
+        out.headers[toLower(trim(line.substr(0, colon)))] = std::string(trim(line.substr(colon + 1)));
+    }
+
+    size_t contentLen = 0;
+    if (auto it = out.headers.find("content-length"); it != out.headers.end()) {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(it->second.c_str(), &end, 10);
+        if (!end || *end != '\0' || v > MaxHttpBodyBytes) return HttpParse::Bad;
+        contentLen = size_t(v);
+    }
+
+    const size_t total = hdrEnd + 4 + contentLen;
+    if (n < total) return HttpParse::NeedMore;
+    out.body.assign(reinterpret_cast<const char*>(data + hdrEnd + 4), contentLen);
+    consumed = total;
+    return HttpParse::Ok;
+}
+
+std::string httpResponse(int statusCode, const char* statusText, const char* contentType,
+                         std::string_view body, const char* extraHeaders)
+{
+    std::string r = "HTTP/1.1 " + std::to_string(statusCode) + " " + statusText + "\r\n";
+    r += "Content-Type: ";
+    r += contentType;
+    r += "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    r += "Cache-Control: no-store\r\n";
+    if (extraHeaders && *extraHeaders) r += extraHeaders;
+    r += "Connection: close\r\n\r\n";
+    r.append(body.data(), body.size());
+    return r;
+}
+
+std::string sseHeaders()
+{
+    return "HTTP/1.1 200 OK\r\n"
+           "Content-Type: text/event-stream\r\n"
+           "Cache-Control: no-cache\r\n"
+           "Connection: keep-alive\r\n"
+           "X-Accel-Buffering: no\r\n\r\n";
+}
+
+std::string sseEvent(std::string_view json)
+{
+    std::string out;
+    out.reserve(json.size() + 8);
+    out += "data: ";
+    out.append(json.data(), json.size());
+    out += "\n\n";
+    return out;
+}
+
+std::string jsonEscape(std::string_view s)
+{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof buf, "\\u%04x", unsigned(c));
+                out += buf;
+            } else {
+                out += char(c);
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+bool parseFlatJsonObject(std::string_view json, std::map<std::string, std::string>& out)
+{
+    out.clear();
+    size_t i = 0;
+    const size_t n = json.size();
+    auto skipWs = [&] {
+        while (i < n && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) i++;
+    };
+    auto parseString = [&](std::string& dst) -> bool {
+        if (i >= n || json[i] != '"') return false;
+        i++;
+        dst.clear();
+        while (i < n) {
+            char c = json[i++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (i >= n) return false;
+                char e = json[i++];
+                switch (e) {
+                case '"': dst += '"'; break;
+                case '\\': dst += '\\'; break;
+                case '/': dst += '/'; break;
+                case 'n': dst += '\n'; break;
+                case 'r': dst += '\r'; break;
+                case 't': dst += '\t'; break;
+                default: dst += e; break;
+                }
+            } else {
+                dst += c;
+            }
+        }
+        return false;
+    };
+
+    skipWs();
+    if (i >= n || json[i] != '{') return false;
+    i++;
+    skipWs();
+    if (i < n && json[i] == '}') return true;
+
+    while (i < n) {
+        skipWs();
+        std::string key;
+        if (!parseString(key)) return false;
+        skipWs();
+        if (i >= n || json[i] != ':') return false;
+        i++;
+        skipWs();
+        if (i >= n) return false;
+
+        std::string val;
+        if (json[i] == '"') {
+            if (!parseString(val)) return false;
+        } else {
+            const size_t start = i;
+            while (i < n && json[i] != ',' && json[i] != '}' &&
+                   json[i] != ' ' && json[i] != '\t' && json[i] != '\r' && json[i] != '\n') {
+                i++;
+            }
+            if (i == start) return false;
+            val.assign(json.substr(start, i - start));
+        }
+        out[key] = val;
+        skipWs();
+        if (i >= n) return false;
+        if (json[i] == '}') return true;
+        if (json[i] != ',') return false;
+        i++;
+    }
+    return false;
+}
+
+std::string extractAuthToken(const HttpRequest& req)
+{
+    if (auto it = req.headers.find("x-auth-token"); it != req.headers.end() && !it->second.empty()) {
+        return it->second;
+    }
+    if (auto it = req.headers.find("authorization"); it != req.headers.end()) {
+        const std::string& v = it->second;
+        if (v.size() > 7 && toLower(std::string_view(v).substr(0, 7)) == "bearer ") {
+            return std::string(trim(std::string_view(v).substr(7)));
+        }
+    }
+    return {};
+}
+
+std::string serializeStateJson(const StateSnapshot& st)
+{
+    std::string j = "{";
+    j += "\"server\":\"" + jsonEscape(st.serverVersion) + "\",";
+    j += "\"device\":\"" + jsonEscape(st.deviceName) + "\",";
+    j += "\"serial\":\"" + jsonEscape(st.serial) + "\",";
+    j += "\"firmware\":\"" + jsonEscape(st.firmware) + "\",";
+    j += "\"station\":\"" + jsonEscape(st.station) + "\",";
+    j += "\"antenna\":\"" + jsonEscape(st.antenna) + "\",";
+    j += "\"radio_running\":" + std::string(st.radioRunning ? "true" : "false") + ",";
+    j += "\"centre_hz\":" + fmtDouble(st.centreHz, 0) + ",";
+    j += "\"rate\":" + std::to_string(st.rate) + ",";
+    j += "\"rates\":[";
+    for (size_t i = 0; i < st.rates.size(); i++) {
+        if (i) j += ',';
+        j += std::to_string(st.rates[i]);
+    }
+    j += "],";
+    j += "\"min_hz\":" + fmtDouble(st.minHz, 0) + ",";
+    j += "\"max_hz\":" + fmtDouble(st.maxHz, 0) + ",";
+    j += "\"att_db\":" + fmtDouble(st.attDb, 1) + ",";
+    j += "\"gain\":" + fmtDouble(st.attDb, 1) + ",";
+    j += "\"agc\":" + std::string(st.agc ? "true" : "false") + ",";
+    j += "\"lna\":" + std::string(st.lna ? "true" : "false") + ",";
+    j += "\"bias_t\":" + std::string(st.lna ? "true" : "false") + ",";
+    j += "\"quality\":\"" + jsonEscape(st.quality) + "\",";
+    j += "\"coding\":\"" + jsonEscape(st.coding) + "\",";
+    j += "\"buffer_seconds\":" + fmtDouble(st.bufferSeconds, 2) + ",";
+    j += "\"fft_size\":" + std::to_string(st.fftSize) + ",";
+    j += "\"fft_fps\":" + std::to_string(st.fftFps) + ",";
+    j += "\"allow_control\":" + std::string(st.allowControl ? "true" : "false") + ",";
+    j += "\"read_only\":" + std::string(st.readOnly ? "true" : "false") + ",";
+    j += "\"auth_required\":" + std::string(st.authRequired ? "true" : "false") + ",";
+    j += "\"radio_lost\":" + std::to_string(st.radioLost) + ",";
+    j += "\"rf_clipped\":" + std::to_string(st.rfClipped) + ",";
+    j += "\"total_tx_mbps\":" + fmtDouble(st.totalTxMbps, 3) + ",";
+    j += "\"stream_mbps\":" + fmtDouble(st.streamMbps, 3) + ",";
+    j += "\"bits_per_sample\":" + fmtDouble(st.bitsPerSample, 2) + ",";
+    j += "\"encode_ms\":" + fmtDouble(st.encodeMs, 3) + ",";
+    j += "\"clients\":[";
+    for (size_t i = 0; i < st.clients.size(); i++) {
+        if (i) j += ',';
+        const auto& c = st.clients[i];
+        j += "{";
+        j += "\"id\":" + std::to_string(c.id) + ",";
+        j += "\"peer\":\"" + jsonEscape(c.peer) + "\",";
+        j += "\"protocol\":\"" + jsonEscape(c.protocol) + "\",";
+        j += "\"name\":\"" + jsonEscape(c.name) + "\",";
+        j += "\"format\":\"" + jsonEscape(c.format) + "\",";
+        j += "\"can_control\":" + std::string(c.canControl ? "true" : "false") + ",";
+        j += "\"streaming\":" + std::string(c.streaming ? "true" : "false") + ",";
+        j += "\"rate\":" + std::to_string(c.rate) + ",";
+        j += "\"decimation\":" + std::to_string(c.decimation) + ",";
+        j += "\"tx_kbps\":" + fmtDouble(c.txMbps * 1000.0, 1) + ",";
+        j += "\"tx_mbps\":" + fmtDouble(c.txMbps, 3) + ",";
+        j += "\"dropped_samples\":" + std::to_string(c.droppedSamples) + ",";
+        j += "\"queue_fill_pct\":" + fmtDouble(c.queueFillPct, 1);
+        j += "}";
+    }
+    j += "],\"events\":[";
+    for (size_t i = 0; i < st.events.size(); i++) {
+        if (i) j += ',';
+        const auto& ev = st.events[i];
+        j += "{\"ts\":\"" + jsonEscape(ev.ts) + "\",\"ip\":\"" + jsonEscape(ev.ip) + "\",\"msg\":\"" + jsonEscape(ev.msg) + "\"}";
+    }
+    j += "]}";
+    return j;
+}
+
+std::string_view dashboardHtml()
+{
+    static constexpr std::string_view Html = R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenSpyServer</title>
+<style>
+:root{--bg:#0f1419;--panel:#182028;--line:#2a3542;--fg:#e6edf3;--muted:#8b98a8;--accent:#3b82f6;--ok:#22c55e;--warn:#f59e0b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,sans-serif;padding:20px;max-width:1100px;margin:0 auto}
+header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:18px}
+h1{font-size:18px;margin:0}
+.badge{font-size:12px;padding:3px 8px;border-radius:999px;background:var(--panel);border:1px solid var(--line)}
+.badge.on{border-color:var(--ok);color:var(--ok)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+.card .k{font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.04em}
+.card .v{font-size:18px;font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:18px}
+h2{font-size:14px;margin:0 0 12px 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);font-size:13px}
+th{color:var(--muted);font-weight:500}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end}
+label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+input,select,button{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font-size:13px}
+button{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}
+.msg{margin-top:10px;font-size:12px;color:var(--muted)}
+.logbox{max-height:240px;overflow-y:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.logrow{display:grid;grid-template-columns:72px 145px 1fr;gap:10px;padding:2px 0;border-bottom:1px solid rgba(42,53,66,.45)}
+.logrow:last-child{border-bottom:none}
+.logts{color:var(--muted)}
+.logip{color:var(--accent)}
+.btn-sm{padding:3px 8px;font-size:12px;background:#dc2626;border-color:#dc2626}
+.btn-sm:hover:not(:disabled){background:#b91c1c}
+</style>
+</head>
+<body>
+<header>
+  <div><h1 id="title">OpenSpyServer</h1><div id="sub" style="color:var(--muted);font-size:12px">Connecting...</div></div>
+  <span id="status" class="badge">Disconnected</span>
+</header>
+<div class="grid">
+  <div class="card"><div class="k">Centre Frequency</div><div class="v" id="freq">-</div></div>
+  <div class="card"><div class="k">Sample Rate</div><div class="v" id="rate">-</div></div>
+  <div class="card"><div class="k">Total Outbound</div><div class="v" id="tx">-</div></div>
+  <div class="card"><div class="k">OSS Stream</div><div class="v" id="oss">-</div></div>
+  <div class="card"><div class="k">RF Overruns / Clipped</div><div class="v" id="rf">-</div></div>
+  <div class="card"><div class="k">DSP Encode</div><div class="v" id="enc">-</div></div>
+</div>
+<section>
+  <h2>Connected Clients</h2>
+  <table>
+    <thead><tr><th>Peer</th><th>Protocol</th><th>Name</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Action</th></tr></thead>
+    <tbody id="clients"><tr><td colspan="10" style="color:var(--muted)">No clients connected</td></tr></tbody>
+  </table>
+</section>
+<section id="ctrl-panel">
+  <h2>Live Radio Control</h2>
+  <form id="settings" class="form">
+    <label>Centre (Hz)<input name="centre_hz" type="number" step="1"></label>
+    <label>Sample Rate<select name="rate"></select></label>
+    <label>Attenuation (dB)<input name="att_db" type="number" min="0" max="48" step="6"></label>
+    <label>AGC<select name="agc"><option value="true">On</option><option value="false">Off</option></select></label>
+    <label>Preamp / LNA<select name="lna"><option value="false">Off</option><option value="true">On</option></select></label>
+    <label>Quality<input name="quality" type="text" placeholder="floor:6 or bits:16"></label>
+    <label>Coding<select name="coding"><option value="auto">auto</option><option value="samples">samples</option><option value="transform">transform</option></select></label>
+    <label>Buffer (s)<input name="buffer_seconds" type="number" min="0.5" max="60" step="0.5"></label>
+    <label>FFT Size<select name="fft_size"><option value="512">512</option><option value="1024">1024</option><option value="2048">2048</option><option value="4096">4096</option><option value="8192">8192</option><option value="16384">16384</option><option value="32768">32768</option><option value="65536">65536</option></select></label>
+    <label>FFT FPS<input name="fft_fps" type="number" min="1" max="60" step="1"></label>
+    <label>Client Control<select name="allow_control"><option value="true">Allowed</option><option value="false">Locked</option></select></label>
+    <label id="tok-wrap" style="display:none">Auth Token<input id="token" type="password" placeholder="Bearer token"></label>
+    <button id="apply" type="submit">Apply</button>
+  </form>
+  <div class="msg" id="msg"></div>
+</section>
+<section>
+  <h2>Activity Log (UTC)</h2>
+  <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
+</section>
+<script>
+const $=id=>document.getElementById(id);
+const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const form=$('settings');
+let dirty=false, ratesInit=false;
+form.addEventListener('input',()=>dirty=true);
+function render(s){
+  $('title').textContent=s.server||'OpenSpyServer';
+  $('sub').textContent=[s.device||'No device',s.serial?('SN '+s.serial):'',s.station].filter(Boolean).join(' · ');
+  const st=$('status');
+  st.textContent=s.radio_running?'Radio Streaming':'Radio Idle';
+  st.className='badge'+(s.radio_running?' on':'');
+  $('freq').textContent=(s.centre_hz/1e6).toFixed(6)+' MHz';
+  $('rate').textContent=(s.rate/1e3).toFixed(0)+' kS/s';
+  $('tx').textContent=s.total_tx_mbps.toFixed(2)+' Mbps';
+  $('oss').textContent=s.stream_mbps.toFixed(2)+' Mbps ('+s.bits_per_sample.toFixed(1)+' b/s)';
+  $('rf').textContent=s.radio_lost+' / '+s.rf_clipped;
+  $('enc').textContent=s.encode_ms.toFixed(2)+' ms';
+  $('tok-wrap').style.display=s.auth_required?'flex':'none';
+  $('apply').disabled=!!s.read_only;
+  if(!ratesInit&&s.rates&&s.rates.length){
+    const sel=form.elements.rate;sel.innerHTML='';
+    for(const r of s.rates){const o=document.createElement('option');o.value=r;o.textContent=(r/1e3)+' kS/s';sel.appendChild(o);}
+    ratesInit=true;
+  }
+  if(!dirty){
+    form.elements.centre_hz.value=s.centre_hz;
+    if(ratesInit)form.elements.rate.value=s.rate;
+    form.elements.att_db.value=s.att_db;
+    form.elements.agc.value=String(s.agc);
+    form.elements.lna.value=String(s.lna);
+    form.elements.quality.value=s.quality;
+    form.elements.coding.value=s.coding;
+    form.elements.buffer_seconds.value=s.buffer_seconds;
+    form.elements.fft_size.value=String(s.fft_size);
+    form.elements.fft_fps.value=s.fft_fps;
+    form.elements.allow_control.value=String(s.allow_control);
+  }
+  const fmtRate=mbps=>mbps>=1?mbps.toFixed(2)+' Mbps':(mbps*1000).toFixed(0)+' kbps';
+  const tb=$('clients');
+  if(!s.clients||!s.clients.length){tb.innerHTML='<tr><td colspan="10" style="color:var(--muted)">No clients connected</td></tr>';}
+  else{tb.innerHTML=s.clients.map(c=>'<tr><td>'+esc(c.peer)+'</td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join('');}
+  const lg=$('log');
+  if(s.events&&s.events.length){
+    lg.innerHTML=s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join('');
+  }
+}
+async function disconnectClient(id){
+  const headers={'Content-Type':'application/json'};
+  const tok=$('token').value.trim();
+  if(tok)headers['Authorization']='Bearer '+tok;
+  try{
+    const r=await fetch('/api/disconnect',{method:'POST',headers,body:JSON.stringify({id})});
+    const txt=await r.text();
+    $('msg').textContent=r.ok?'Client #'+id+' disconnected.':'Error '+r.status+': '+txt;
+    if(r.ok)render(JSON.parse(txt));
+  }catch(err){$('msg').textContent='Request failed: '+err;}
+}
+form.addEventListener('submit',async e=>{
+  e.preventDefault();
+  const payload={
+    centre_hz:Number(form.elements.centre_hz.value),
+    rate:Number(form.elements.rate.value),
+    att_db:Number(form.elements.att_db.value),
+    agc:form.elements.agc.value==='true',
+    lna:form.elements.lna.value==='true',
+    quality:form.elements.quality.value.trim(),
+    coding:form.elements.coding.value,
+    buffer_seconds:Number(form.elements.buffer_seconds.value),
+    fft_size:Number(form.elements.fft_size.value),
+    fft_fps:Number(form.elements.fft_fps.value),
+    allow_control:form.elements.allow_control.value==='true'
+  };
+  const headers={'Content-Type':'application/json'};
+  const tok=$('token').value.trim();
+  if(tok)headers['Authorization']='Bearer '+tok;
+  try{
+    const r=await fetch('/api/settings',{method:'POST',headers,body:JSON.stringify(payload)});
+    const txt=await r.text();
+    $('msg').textContent=r.ok?'Settings applied.':'Error '+r.status+': '+txt;
+    if(r.ok)dirty=false;
+  }catch(err){$('msg').textContent='Request failed: '+err;}
+});
+const es=new EventSource('/events');
+es.onmessage=e=>{try{render(JSON.parse(e.data));}catch(_){}};
+es.onerror=()=>{$('status').textContent='Reconnecting...';$('status').className='badge';};
+fetch('/api/state').then(r=>r.json()).then(render).catch(()=>{});
+</script>
+</body>
+</html>
+)HTML";
+    return Html;
+}
+
+} // namespace oss::web

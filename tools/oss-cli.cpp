@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // oss-cli: a command-line client for an OpenSpyServer. Shows what the server and its radio are, streams for a
 // while, reports the stream second by second and in a summary line, and can save the samples.
 #include <algorithm>
@@ -56,6 +57,13 @@ int main(int argc, char** argv)
 
     oss::Client client;
     if (!client.connect(host, port)) { std::fprintf(stderr, "%s\n", client.error().c_str()); return 1; }
+    if (!client.hello({{"name", "oss-cli"},
+                       {"proto_min", std::to_string(oss::ProtocolVersionMin)},
+                       {"proto_max", std::to_string(oss::ProtocolVersionMax)},
+                       {"caps", oss::formatHexCaps(oss::CapTlv | oss::CapPing)}})) {
+        std::fprintf(stderr, "%s\n", client.error().c_str());
+        return 1;
+    }
     std::FILE* out = outPath.empty() ? nullptr : std::fopen(outPath.c_str(), "wb");
     if (!outPath.empty() && !out) { std::fprintf(stderr, "cannot write %s\n", outPath.c_str()); return 1; }
     std::FILE* times = timesPath.empty() ? nullptr : std::fopen(timesPath.c_str(), "w");

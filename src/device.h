@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // A radio, as the server sees it.
 #include <cstdint>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // Runs the real server program with the simulated radio on a port the system chooses, for the tests.
 #include <csignal>

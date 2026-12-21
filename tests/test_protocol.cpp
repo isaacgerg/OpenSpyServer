@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "check.h"
 #include <algorithm>
 #include <cmath>
@@ -257,4 +258,46 @@ TEST(transformDecodeRefusesPiecesThatDoNotFillTheBlock)
         bad[oss::MsgHeaderSize + 42] = size;
         CHECK_MSG(!oss::decodeIq(bad.data() + oss::MsgHeaderSize, bad.size() - oss::MsgHeaderSize, back, y), "size 2^%d", size);
     }
+}
+
+TEST(protocolNegotiationSupportsV1FallbackV2AndRejectsMismatch)
+{
+    // v1 client omits proto_max -> pinned to proto=1, caps=0
+    const auto v1 = oss::negotiateProtocol({{"name", "legacy"}}, 1, 2, oss::CapTlv | oss::CapPing);
+    CHECK(v1.ok && v1.proto == 1 && v1.caps == 0);
+
+    // v2 client negotiates intersection of capabilities
+    const auto v2 = oss::negotiateProtocol(
+        {{"name", "modern"}, {"proto_min", "1"}, {"proto_max", "2"}, {"caps", "0x1f"}},
+        1, 2, oss::CapTlv | oss::CapPing);
+    CHECK(v2.ok && v2.proto == 2 && v2.caps == (oss::CapTlv | oss::CapPing));
+
+    // incompatible version range fails with human-readable error
+    const auto bad = oss::negotiateProtocol(
+        {{"proto_min", "5"}, {"proto_max", "6"}}, 1, 2, oss::CapTlv);
+    CHECK(!bad.ok && !bad.error.empty());
+}
+
+TEST(tlvFramingRoundTripsAndRejectsTruncation)
+{
+    std::vector<oss::Tlv> tlvs = {
+        {0x0001, {'a', 'b', 'c'}},
+        {0x0002, {0x10, 0x20}},
+    };
+    const char body[] = "hello";
+    const auto frame = oss::messageWithTlv(oss::Msg::Set, tlvs, body, 5);
+    oss::MsgHeader mh{};
+    CHECK(oss::readMsgHeader(frame.data(), frame.size(), mh) == oss::Parse::Ok);
+    CHECK(mh.type == oss::Msg::Set && (mh.flags & oss::MsgFlagHasTlv));
+
+    std::vector<oss::Tlv> out;
+    size_t consumed = 0;
+    CHECK(oss::decodeTlvBlock(frame.data() + oss::MsgHeaderSize, mh.length, out, consumed));
+    CHECK(out.size() == 2 && out[0].tag == 0x0001 && out[0].value.size() == 3);
+    CHECK(out[1].tag == 0x0002 && out[1].value.size() == 2);
+    CHECK(mh.length - consumed == 5);
+    CHECK(std::memcmp(frame.data() + oss::MsgHeaderSize + consumed, "hello", 5) == 0);
+
+    // truncated TLV block must fail cleanly
+    CHECK(!oss::decodeTlvBlock(frame.data() + oss::MsgHeaderSize, consumed - 1, out, consumed));
 }

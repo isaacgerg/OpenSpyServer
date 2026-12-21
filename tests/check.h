@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // A very small test harness: TEST(name) { ... } with CHECK(...), run by main() in this header. No dependencies.
 #include <cstdio>

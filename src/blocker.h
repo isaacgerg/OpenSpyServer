@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // Makes blocks of the samples a radio delivers: each with the index of its first sample, when that sample arrived,
 // and the settings epoch it belongs to.

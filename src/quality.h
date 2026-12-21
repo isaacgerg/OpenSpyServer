@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // How finely the samples are rounded: relative to the band's noise floor, or to a fixed number of bits.
 #include <optional>

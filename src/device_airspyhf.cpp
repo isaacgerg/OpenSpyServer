@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // The Airspy HF+ family (HF+, HF+ Discovery, Ranger), through libairspyhf.
 #include "device.h"
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 // The band's noise floor, from the samples themselves: the quietest tenth of the spectrum, smoothed over about half
 // a second. The sample coder's step is set from it (quality.h).
