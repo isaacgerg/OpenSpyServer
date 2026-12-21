@@ -323,8 +323,9 @@ private:
     uint32_t fftSize_ = 1024;
     uint32_t fftFps_ = 20;
     std::vector<cfloat> fftHistory_; // rolling tail up to 65536 samples for large SpyServer FFTs
-    std::vector<float> webPsdDb_;    // cached 256-bin PSD for Web UI
-    void updateWebPsd();
+    std::vector<float> webPsdDb_;    // cached 512-bin high-res PSD for Web UI
+    double lastWebPsd_ = 0;
+    void updateWebPsd(bool force = false);
     struct Epoch { Tuning tuning; uint32_t stream = 0; };
     std::map<uint32_t, Epoch> epochs_;
     uint32_t currentEpoch_ = 0, stream_ = 0;
@@ -1364,7 +1365,7 @@ void Server::apply(const Tuning& t, const Quality& q)
     } else {
         newEpoch();
         if (running_) {
-            if (t.centreHz != old.centreHz) dev_->setCentre(t.centreHz);
+            if (t.centreHz != old.centreHz) { dev_->setCentre(t.centreHz); lastWebPsd_ = 0; }
             if (t.agc != old.agc) dev_->setAgc(t.agc);
             if (t.attDb != old.attDb) dev_->setAtt(t.attDb);
             if (t.lna != old.lna) dev_->setLna(t.lna);
@@ -1436,25 +1437,32 @@ bool Server::startRadio()
     return true;
 }
 
-void Server::updateWebPsd()
+void Server::updateWebPsd(bool force)
 {
     if (!running_ || fftHistory_.size() < 1024) { webPsdDb_.clear(); return; }
-    constexpr size_t N = 1024;
-    constexpr size_t Bins = 256;
-    static const Fft fft(N);
+    const double now = monotonicSeconds();
+    if (!force && !webPsdDb_.empty() && (now - lastWebPsd_) < 5.0) return;
+    lastWebPsd_ = now;
+    size_t N = 1024;
+    while ((N << 1) <= fftHistory_.size() && (N << 1) <= 32768u) N <<= 1;
+    constexpr size_t Bins = 512;
+    thread_local std::map<size_t, std::unique_ptr<Fft>> psdFfts;
+    auto& fft = psdFfts[N];
+    if (!fft) fft = std::make_unique<Fft>(N);
     const cfloat* src = fftHistory_.data() + (fftHistory_.size() - N);
     std::vector<std::complex<double>> buf(N);
     for (size_t i = 0; i < N; i++) {
         const double w = 0.5 * (1.0 - std::cos(2.0 * M_PI * double(i) / double(N - 1)));
         buf[i] = std::complex<double>(src[i].real(), src[i].imag()) * w;
     }
-    fft.forward(buf.data());
+    fft->forward(buf.data());
     const double norm = 4.0 / double(N * N);
     webPsdDb_.resize(Bins);
+    const size_t step = N / Bins;
     for (size_t b = 0; b < Bins; b++) {
-        const size_t i0 = b * (N / Bins);
+        const size_t i0 = b * step;
         double peak = 1e-20;
-        for (size_t k = 0; k < (N / Bins); k++) {
+        for (size_t k = 0; k < step; k++) {
             const size_t idx = (i0 + k + N / 2) % N;
             peak = std::max(peak, std::norm(buf[idx]) * norm);
         }
@@ -1469,6 +1477,7 @@ void Server::stopRadio()
     blocker_.reset();
     fftHistory_.clear();
     webPsdDb_.clear();
+    lastWebPsd_ = 0;
     running_ = false;
 }
 

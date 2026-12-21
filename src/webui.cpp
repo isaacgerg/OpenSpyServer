@@ -369,7 +369,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
   <div class="card"><div class="k">DSP Encode</div><div class="v" id="enc">-</div></div>
 </div>
 <section>
-  <h2>Live Band PSD</h2>
+  <h2>Live Band PSD (32k FFT · 5 s)</h2>
   <div class="chartbox">
     <svg id="psd-svg" viewBox="0 0 920 155" preserveAspectRatio="none"></svg>
   </div>
