@@ -12,6 +12,12 @@ OpenSpyServer is an independent project and is not affiliated with Airspy. The S
 clean-room implementation of the protocol; no source code from any other project was used to construct it, and there
 may be errors in it.
 
+<img src="docs/img/webui.png" alt="OpenSpyServer web status and control page showing an OSS v2 client and a SpyServer client streaming from the same port" width="800">
+
+The status page is served on the same port as the IQ streams (`http://HOST:5555/`). It lists connected OpenSpyServer
+and SpyServer clients with their format, sample rate, live bitrate, and queue depth, exposes live radio and FFT
+controls, and keeps a rolling UTC activity log.
+
 ## Why I wrote it
 
 My HF+ Discovery is on a Raspberry Pi 3, and the only way to reach the Pi is 2.4 GHz Wi-Fi. My receiver software
