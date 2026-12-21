@@ -51,6 +51,9 @@ inline void closeSocket(SocketFd s) { close(s); }
 inline void setNonBlock(SocketFd s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
 inline bool sockWouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS; }
 inline bool sockInterrupted() { return errno == EINTR; }
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 #endif
 
 #include <oss/protocol.h>
@@ -127,6 +130,7 @@ struct LocalConn {
     std::vector<uint8_t> in;
     ClientQueue queue{0};
     bool dead = false, closeAfterFlush = false, isSse = false;
+    bool clientSetIqFreq = false;
     spy::SessionState spy;
     uint64_t sentBytes = 0, sentBytesAtStat = 0;
     double lastTxMbps = 0;
@@ -193,6 +197,7 @@ label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--mute
 input,select,button{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font-size:13px}
 button{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;cursor:pointer}
 .btn-warn{background:#b45309;border-color:#b45309}
+.btn-danger{background:#dc2626;border-color:#dc2626}
 .msg{margin-top:10px;font-size:12px;color:var(--muted)}
 .logbox{max-height:220px;overflow-y:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
 .logrow{display:grid;grid-template-columns:72px 135px 1fr;gap:10px;padding:2px 0;border-bottom:1px solid rgba(42,53,66,.45)}
@@ -230,6 +235,7 @@ button{background:var(--accent);border-color:var(--accent);color:#fff;font-weigh
     <label>Local FFT FPS<input name="fft_fps" type="number" min="1" max="60"></label>
     <button type="submit">Apply / Connect</button>
     <button type="button" class="btn-warn" id="disc">Disconnect Upstream</button>
+    <button type="button" class="btn-danger" id="quit">Quit Bridge</button>
   </form>
   <div class="msg" id="msg"></div>
 </section>
@@ -314,6 +320,12 @@ form.addEventListener('submit',async e=>{
 $('disc').addEventListener('click',async()=>{
   await fetch('/api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   $('msg').textContent='Upstream disconnected.';
+});
+$('quit').addEventListener('click',async()=>{
+  $('msg').textContent='Shutting down bridge...';
+  try{await fetch('/api/quit',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});}catch(_){}
+  $('status').textContent='● Stopped';
+  $('status').className='badge';
 });
 $('copyurl').addEventListener('click',()=>{
   navigator.clipboard?.writeText($('sdrurl').textContent);
@@ -651,6 +663,11 @@ void Bridge::handleUpstreamMsg(Msg type, const uint8_t* payload, size_t len)
         if (auto* v = find(f, "control")) up_.canControl = (*v == "1");
         if (auto* v = find(f, "quality")) up_.quality = *v;
         if (auto* v = find(f, "coding")) up_.coding = *v;
+        for (auto& c : conns_) {
+            if (!c->dead && c->proto == WireProtocol::SpyServer && !c->clientSetIqFreq) {
+                c->spy.iqFrequency = uint32_t(std::clamp(up_.centreHz, 0.0, double(UINT32_MAX)));
+            }
+        }
         broadcastSpySync();
         break;
     }
@@ -875,6 +892,7 @@ void Bridge::readLocalSpy(LocalConn& c)
                 break;
             case spy::SettingIqFrequency: {
                 c.spy.iqFrequency = value;
+                c.clientSetIqFreq = true;
                 const double halfUsable = double(up_.rate) * 0.45;
                 const bool inBand = std::abs(double(value) - up_.centreHz) <= halfUsable;
                 const bool subband = (c.spy.iqDecimation > 0) || (c.spy.streamingMode == spy::ModeFftIq);
@@ -1009,6 +1027,12 @@ void Bridge::readLocalHttp(LocalConn& c)
         closeUpstream("disconnected by user");
         pushLocalStr(c, web::httpResponse(200, "OK", "application/json", buildStateJson()));
         c.closeAfterFlush = true;
+    } else if (req.method == "POST" && req.path == "/api/quit") {
+        recordEvent("gui", "bridge shutdown requested");
+        pushLocalStr(c, web::httpResponse(200, "OK", "application/json", "{\"status\":\"stopping\"}"));
+        c.closeAfterFlush = true;
+        flushLocal(c);
+        quitRequested = 1;
     } else {
         pushLocalStr(c, web::httpResponse(404, "Not Found", "text/plain", "not found"));
         c.closeAfterFlush = true;
@@ -1193,16 +1217,13 @@ int main(int argc, char** argv)
 #ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+    std::signal(SIGINT, onSignal);
 #else
     signal(SIGPIPE, SIG_IGN);
-#endif
     struct sigaction sa{};
-#ifndef _WIN32
     sa.sa_handler = onSignal;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
-#else
-    std::signal(SIGINT, onSignal);
 #endif
 
     Options o;

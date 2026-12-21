@@ -151,7 +151,7 @@ std::vector<uint8_t> encodeIqFrame(SessionState& st, const cfloat* samples, size
     const uint32_t stage = std::min<uint32_t>(st.iqDecimation, 8u);
     const uint32_t factor = 1u << stage;
     const double shiftHz = (st.iqFrequency > 0) ? (double(st.iqFrequency) - deviceCentreHz) : 0.0;
-    const bool needShift = std::abs(shiftHz) > 0.5 && deviceRate > 0;
+    const bool needShift = (stage > 0 || st.streamingMode != ModeIqOnly) && std::abs(shiftHz) > 0.5 && deviceRate > 0;
     const float gainScale = (st.iqDigitalGainDb > 0)
                                 ? std::pow(10.0f, float(std::clamp(st.iqDigitalGainDb, 0, 60)) / 20.0f)
                                 : 1.0f;

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <fcntl.h>
+#include <cstdint>
 #include <sys/wait.h>
 #include <unistd.h>
 

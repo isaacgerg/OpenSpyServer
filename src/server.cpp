@@ -24,10 +24,13 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 #include <oss/protocol.h>
 #include "blocker.h"
@@ -138,7 +141,7 @@ struct Encoded {
 // ------------------------------------------------------------------------------------------------ the coding thread
 class Pipeline {
 public:
-    Pipeline(int eventFd, Quality quality) : quality_(quality), eventFd_(eventFd), thread_([this] { run(); }) {}
+    Pipeline(int wakeWriteFd, Quality quality) : quality_(quality), wakeWriteFd_(wakeWriteFd), thread_([this] { run(); }) {}
     ~Pipeline()
     {
         { std::lock_guard l(mu_); stop_ = true; }
@@ -205,8 +208,8 @@ private:
             e.samples = std::make_shared<const std::vector<cfloat>>(std::move(b.samples));
             e.index = h.sampleIndex; e.count = h.count; e.epoch = h.epoch; e.lostBefore = h.lostBefore; e.clipped = h.clipped;
             { std::lock_guard l(outMu_); out_.push_back(std::move(e)); }
-            const uint64_t one = 1;
-            if (write(eventFd_, &one, sizeof one) < 0) {}       // wakes the network thread; a full counter wakes it too
+            const uint8_t one = 1;
+            if (write(wakeWriteFd_, &one, sizeof one) < 0) {}    // wakes the network thread; a full pipe wakes it too
         }
     }
     std::mutex mu_;
@@ -219,7 +222,7 @@ private:
     std::mutex outMu_;
     std::vector<Encoded> out_;
     std::atomic<bool> needOssEncode_{true};
-    int eventFd_;
+    int wakeWriteFd_;
     std::thread thread_;       // last: it uses everything above
 };
 
@@ -308,7 +311,8 @@ private:
     uint32_t spyGainIndex() const;
 
     Options opt_;
-    int listenFd_ = -1, webListenFd_ = -1, eventFd_ = -1;
+    int listenFd_ = -1, webListenFd_ = -1;
+    int wakePipe_[2] = {-1, -1};
     std::unique_ptr<Device> dev_;
     std::unique_ptr<Pipeline> pipeline_;
     std::unique_ptr<Blocker> blocker_;
@@ -1539,8 +1543,10 @@ int Server::run()
 {
     dev_ = opt_.device.rfind("sim", 0) == 0 ? makeSimDevice(opt_.device) : makeAirspyHfDevice(opt_.serial);
     if (!dev_) { logLine("error", "this program was built without libairspyhf: only '--device sim' is available"); return 2; }
-    eventFd_ = eventfd(0, EFD_NONBLOCK);
-    pipeline_ = std::make_unique<Pipeline>(eventFd_, opt_.quality);
+    if (pipe(wakePipe_) != 0) { logLine("error", "cannot create wake pipe: %s", std::strerror(errno)); return 1; }
+    fcntl(wakePipe_[0], F_SETFL, fcntl(wakePipe_[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(wakePipe_[1], F_SETFL, fcntl(wakePipe_[1], F_GETFL, 0) | O_NONBLOCK);
+    pipeline_ = std::make_unique<Pipeline>(wakePipe_[1], opt_.quality);
     {
         std::string error;
         if (dev_->open(error)) { info_ = dev_->info(); infoKnown_ = true; dev_->close(); logLine("info", "radio: %s, serial %s, firmware %s", info_.name.c_str(), info_.serial.c_str(), info_.firmware.c_str()); }
@@ -1556,7 +1562,7 @@ int Server::run()
     while (!quitRequested) {
         fds.clear();
         fds.push_back({listenFd_, POLLIN, 0});
-        fds.push_back({eventFd_, POLLIN, 0});
+        fds.push_back({wakePipe_[0], POLLIN, 0});
         const bool haveWeb = webListenFd_ >= 0;
         if (haveWeb) fds.push_back({webListenFd_, POLLIN, 0});
         const size_t connBase = fds.size();
@@ -1572,8 +1578,8 @@ int Server::run()
                 if (got & POLLOUT) flush(*conns_[i]);
             }
             if (fds[1].revents & POLLIN) {
-                uint64_t count;
-                if (read(eventFd_, &count, sizeof count) < 0) {}
+                uint8_t drain[256];
+                while (read(wakePipe_[0], drain, sizeof drain) > 0) {}
                 for (const Encoded& e : pipeline_->take()) distribute(e);
             }
             if (fds[0].revents & POLLIN) acceptClient(listenFd_, false);
@@ -1626,7 +1632,8 @@ int Server::run()
     pipeline_.reset();
     close(listenFd_);
     if (webListenFd_ >= 0) close(webListenFd_);
-    close(eventFd_);
+    close(wakePipe_[0]);
+    close(wakePipe_[1]);
     return 0;
 }
 
