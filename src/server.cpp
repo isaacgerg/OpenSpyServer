@@ -56,7 +56,7 @@ namespace {
 
 using namespace oss;
 
-constexpr const char* Version = "0.2.0";
+constexpr const char* Version = OSS_VERSION;         // from CMakeLists.txt
 constexpr size_t MaxSetBytes = 65536;          // no Set/Hello message is anywhere near this
 constexpr size_t MaxRawBlocksWaiting = 100;    // about a second, waiting to be coded
 constexpr double HandshakeTimeoutSec = 5.0;    // bounded timeout for unclassified connections

@@ -66,7 +66,7 @@ namespace {
 
 using namespace oss;
 
-constexpr const char* BridgeVersion = "0.2.0";
+constexpr const char* BridgeVersion = OSS_VERSION;   // from CMakeLists.txt
 constexpr double HandshakeTimeoutSec = 5.0;
 
 volatile std::sig_atomic_t quitRequested = 0;
