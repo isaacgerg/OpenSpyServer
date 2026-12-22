@@ -305,7 +305,9 @@ std::string serializeStateJson(const StateSnapshot& st)
         j += "\"peer\":\"" + jsonEscape(c.peer) + "\",";
         j += "\"protocol\":\"" + jsonEscape(c.protocol) + "\",";
         j += "\"name\":\"" + jsonEscape(c.name) + "\",";
+        j += "\"place\":\"" + jsonEscape(c.place) + "\",";
         j += "\"format\":\"" + jsonEscape(c.format) + "\",";
+        j += "\"tuned_hz\":" + fmtDouble(c.tunedHz, 0) + ",\"in_band\":" + (c.inBand ? "true" : "false") + ",\"connected_sec\":" + std::to_string(c.connectedSec) + ",";
         j += "\"can_control\":" + std::string(c.canControl ? "true" : "false") + ",";
         j += "\"home\":" + std::string(c.home ? "true" : "false") + ",";
         j += "\"fft_only\":" + std::string(c.fftOnly ? "true" : "false") + ",";
@@ -374,13 +376,41 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .logip{color:var(--accent)}
 .bar{display:inline-block;width:80px;height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin-right:8px;vertical-align:middle}
 .bar i{display:block;height:100%}
-.canban{cursor:pointer;justify-self:start}
-.canban:hover{text-decoration:underline}
 .btn-sm{padding:3px 8px;font-size:12px;background:#dc2626;border-color:#dc2626}
 .btn-sm:hover:not(:disabled){background:#b91c1c}
+.quiet,.quiet:hover:not(:disabled){background:var(--bg);border-color:var(--line);color:var(--fg)}
+.quiet:hover:not(:disabled){border-color:var(--muted)}
+td .btn-sm+.btn-sm{margin-left:6px}
+td.act{white-space:nowrap}
+td small{color:var(--muted)}
+dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:18px;max-width:400px}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog p{margin:0 0 16px}
+dialog form{display:flex;justify-content:flex-end;gap:8px}
 .chartbox{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
 .chartbox svg{display:block;width:100%;height:170px}
 .legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;font-size:12px;color:var(--muted)}
+#world{height:auto;aspect-ratio:920/363}
+.mapbox{position:relative}
+#world.zoomed{cursor:grab}
+.tip{position:absolute;display:none;pointer-events:none;max-width:320px;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 10px;font-size:12px;z-index:2;overflow-wrap:anywhere}
+.tip small{color:var(--muted)}
+.hours{display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start}
+.hours .chartbox{flex:0 1 690px;min-width:0}
+.hours .side{flex:1 1 260px}
+#squares{height:auto}
+#squares text{fill:var(--muted);font:11px system-ui,sans-serif}
+.side h3{font-size:12px;font-weight:600;margin:0 0 4px;color:var(--muted)}
+.side table{margin-bottom:16px}
+.side td{padding:4px 8px 4px 0}
+.side td:last-child{text-align:right}
+.picks{display:flex;flex-wrap:wrap;gap:16px;margin-bottom:12px}
+.seg{display:inline-flex}
+.seg button{background:var(--bg);border-color:var(--line);color:var(--muted);border-radius:0;padding:4px 11px;font-size:12px;margin-left:-1px}
+.seg button:first-child{border-radius:6px 0 0 6px}
+.seg button:last-child{border-radius:0 6px 6px 0}
+.seg button[aria-pressed=true]{background:var(--line);color:var(--fg)}
+.level{display:inline-block;width:11px;height:11px;border-radius:2px;margin-left:3px;vertical-align:middle}
 .swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:middle}
 </style>
 </head>
@@ -407,8 +437,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 <section>
   <h2>Connected Clients</h2>
   <table>
-    <thead><tr><th>Peer</th><th>Protocol</th><th>Name</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Samples today</th><th>Daily budget</th><th>Action</th></tr></thead>
-    <tbody id="clients"><tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr></tbody>
+    <thead><tr><th>Peer and location</th><th>Protocol</th><th>Name</th><th>Listening to</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Samples today</th><th>Daily budget</th><th>Action</th></tr></thead>
+    <tbody id="clients"><tr><td colspan="13" style="color:var(--muted)">No clients connected</td></tr></tbody>
   </table>
 </section>
 <section>
@@ -457,7 +487,6 @@ button:disabled{opacity:.5;cursor:not-allowed}
 <section>
   <h2>Activity Log (UTC)</h2>
   <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
-  <div class="msg" id="ban-status">Click an address to ban it. Drag across it to copy it.</div>
 </section>
 <section id="usage-panel" style="display:none">
   <h2>Used Today (Outside Addresses)</h2>
@@ -475,7 +504,48 @@ button:disabled{opacity:.5;cursor:not-allowed}
 <section>
   <h2>Banned Addresses</h2>
   <table><tbody id="bans"><tr><td style="color:var(--muted)">Nobody is banned</td></tr></tbody></table>
+  <div class="msg" id="ban-status"></div>
 </section>
+<section id="listening-panel" style="display:none">
+  <h2>Listening by Hour and Frequency</h2>
+  <div class="picks">
+    <span class="seg" id="pick-who"><button type="button" data-v="all">Everyone</button><button type="button" data-v="out">Outside only</button></span>
+    <span class="seg" id="pick-days"><button type="button" data-v="7">7 days</button><button type="button" data-v="30">30 days</button><button type="button" data-v="90">90 days</button></span>
+  </div>
+  <div class="hours">
+    <div class="chartbox mapbox">
+      <svg id="squares" role="img" aria-label="Listening time for each band and hour of the day"></svg>
+      <div class="tip" id="square-tip"></div>
+    </div>
+    <div class="side">
+      <h3>Top frequencies</h3><table><tbody id="top-freqs"></tbody></table>
+      <h3>Stream width</h3><table><tbody id="widths"></tbody></table>
+    </div>
+  </div>
+  <div class="legend"><span>Less <span id="levels"></span> More</span><span id="listening-note"></span></div>
+  <div class="msg">Hours are the server's own time. A frequency counts once a client has stayed on it for 10 seconds. A full-band stream counts at its center.</div>
+</section>
+<section id="visitors-panel" style="display:none">
+  <h2>Visitors, Last 24 Hours (Outside Addresses)</h2>
+  <div class="chartbox mapbox">
+    <svg id="world" viewBox="0 0 920 363" role="img" aria-label="World map of the addresses in the table below"><path id="land" fill="#2a3542" d=""/><g id="dots"></g></svg>
+    <div class="tip" id="tip"></div>
+  </div>
+  <div class="legend">
+    <span><span class="swatch" style="background:#3987e5;border-radius:50%"></span>SDR client</span>
+    <span><span class="swatch" style="background:#d95926;border-radius:50%"></span>Turned away, not recognized, or web page only</span>
+    <span id="visitors-note"></span>
+  </div>
+  <table style="margin-top:12px">
+    <thead><tr><th>Address</th><th>Location</th><th>Client</th><th>Connections</th><th>First</th><th>Last</th><th>Action</th></tr></thead>
+    <tbody id="visitors"></tbody>
+  </table>
+  <div class="msg">Scroll on the map to zoom, drag to move it, double-click to see all of it. Locations are approximate, and an address behind a VPN shows where the VPN is. <a href="https://db-ip.com" style="color:var(--accent)">IP Geolocation by DB-IP</a></div>
+</section>
+<dialog id="ban-ask">
+  <p>Ban <strong id="ban-ip"></strong><span id="ban-who"></span>? It is cut off at once and refused until you remove the ban.</p>
+  <form method="dialog"><button value="no" class="quiet" autofocus>Cancel</button><button value="yes" class="btn-sm">Ban</button></form>
+</dialog>
 <script>
 const $=id=>document.getElementById(id);
 const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
@@ -498,8 +568,11 @@ function budgetText(c,s){
 // The server refuses to ban these.
 const atHome=ip=>!/^\d+\.\d+\.\d+\.\d+$/.test(ip)||/^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|127\.0\.0\.1$)/.test(ip);
 // Redraws a list only when it changed, and never while text in it is selected, so that it can be copied.
+let pressed=false;                                          // nor while the mouse is down, or a click on a button would be lost
+addEventListener('pointerdown',()=>pressed=true,true);
+for(const ev of ['pointerup','pointercancel'])addEventListener(ev,()=>setTimeout(()=>pressed=false),true);
 function setList(el,html){
-  if(el.drawn===html)return;
+  if(el.drawn===html||pressed)return;
   const sel=getSelection();
   if(sel&&!sel.isCollapsed&&(el.contains(sel.anchorNode)||el.contains(sel.focusNode)))return;
   el.innerHTML=html;el.drawn=html;
@@ -514,7 +587,8 @@ function render(s){
   $('rate').textContent=(s.rate/1e3).toFixed(0)+' kS/s';
   const fMin=(s.centre_hz-s.rate/2)/1e6, fMax=(s.centre_hz+s.rate/2)/1e6;
   $('span').textContent=fMin.toFixed(3)+' – '+fMax.toFixed(3)+' MHz';
-  renderPsd(s.psd_db||[],s.centre_hz,s.rate,s.radio_running);
+  colorClients(s.clients||[]);
+  renderPsd(s.psd_db||[],s.centre_hz,s.rate,s.radio_running,s.clients||[]);
   $('tx').textContent=s.total_tx_mbps.toFixed(2)+' Mbps';
   $('oss').textContent=s.stream_mbps.toFixed(2)+' Mbps ('+s.bits_per_sample.toFixed(1)+' b/s)';
   $('rf').textContent=s.radio_lost+' / '+s.rf_clipped;
@@ -541,16 +615,28 @@ function render(s){
   }
   const fmtRate=mbps=>mbps>=1?mbps.toFixed(2)+' Mbps':(mbps*1000).toFixed(0)+' kbps';
   const tb=$('clients');
-  if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr>');}
-  else{setList(tb,s.clients.map(c=>'<tr><td>'+esc(c.peer)+'</td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
+  if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="13" style="color:var(--muted)">No clients connected</td></tr>');}
+  else{setList(tb,s.clients.map(c=>'<tr><td><span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small></td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small></td><td>'+tunedText(c)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
   renderTrafficChart(s.clients||[]);
   const lg=$('log');
   if(s.events&&s.events.length){
-    setList(lg,s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip'+(atHome(e.ip)?'':' canban" title="Click to ban')+'">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
+    setList(lg,s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
   }
 }
+const slots=new Map();                                      // client -> color, kept for as long as it is connected
+function colorClients(clients){
+  for(const id of slots.keys())if(!clients.some(c=>c.id===id))slots.delete(id);
+  for(const c of clients){
+    if(!slots.has(c.id)){let i=0;while([...slots.values()].includes(i))i++;slots.set(c.id,i);}
+    c.color=COLORS[slots.get(c.id)%COLORS.length];
+  }
+}
+function tunedText(c){
+  if(!c.tuned_hz)return c.fft_only?'Waterfall only':'<small>Nothing yet</small>';
+  return (c.tuned_hz/1e6).toFixed(3)+' MHz<br><small>'+(!c.in_band?'Outside the radio\'s band':c.decimation?bandOf(c.tuned_hz/1e3).name:'Full band')+'</small>';
+}
 const COLORS=['#22c55e','#3b82f6','#f59e0b','#a855f7','#ec4899','#14b8a6'];
-function renderPsd(bins,fc,rate,running){
+function renderPsd(bins,fc,rate,running,clients){
   const svg=$('psd-svg');
   const W=920, H=155, L=52, R=12, T=10, B=24, PW=W-L-R, PH=H-T-B;
   if(!running||!bins.length){
@@ -584,11 +670,18 @@ function renderPsd(bins,fc,rate,running){
   const poly=L+','+(T+PH)+' '+pts.join(' ')+' '+(W-R)+','+(T+PH);
   out+='<polygon fill="url(#psdg)" points="'+poly+'"/>';
   out+='<polyline fill="none" stroke="#38bdf8" stroke-width="1.6" points="'+pts.join(' ')+'"/>';
+  // where each client listens: a bar on top in its color, and a shade below it unless that is the whole band
+  clients.filter(c=>c.tuned_hz&&c.in_band).forEach((c,i)=>{
+    const at=hz=>L+Math.max(0,Math.min(1,(hz-(fc-rate/2))/rate))*PW, x=at(c.tuned_hz-c.rate/2), w=Math.max(2,at(c.tuned_hz+c.rate/2)-x);
+    const box='x="'+x.toFixed(1)+'" width="'+w.toFixed(1)+'" fill="'+c.color+'"';
+    if(c.decimation)out+='<rect '+box+' y="'+T+'" height="'+PH+'" opacity="0.16"/>';
+    out+='<rect '+box+' y="'+(T-9+i%3*3)+'" height="2.5"><title>'+esc(c.name)+'</title></rect>';
+  });
   svg.innerHTML=out;
 }
 function renderTrafficChart(clients){
   const svg=$('traffic-svg'), leg=$('traffic-legend');
-  const W=920, H=170, L=58, R=12, T=12, B=24, PW=W-L-R, PH=H-T-B;
+  const W=920, H=170, L=68, R=12, T=12, B=24, PW=W-L-R, PH=H-T-B;
   const active=clients.filter(c=>c.tx_history&&c.tx_history.length);
   if(!active.length){
     svg.innerHTML='<text x="'+(W/2)+'" y="'+(H/2)+'" text-anchor="middle" fill="#8b98a8" font-size="12" font-family="system-ui,sans-serif">Waiting for client traffic...</text>';
@@ -601,7 +694,7 @@ function renderTrafficChart(clients){
   let out='';
   for(let i=0;i<=3;i++){
     const frac=i/3, y=T+PH*(1-frac), val=maxVal*frac;
-    const lbl=val>=1?val.toFixed(1)+'M':Math.round(val*1000)+'k';
+    const lbl=maxVal>=1?val.toFixed(maxVal<3?2:1)+' Mbps':Math.round(val*1000)+' kbps';
     out+='<line x1="'+L+'" y1="'+y.toFixed(1)+'" x2="'+(W-R)+'" y2="'+y.toFixed(1)+'" stroke="#233040" stroke-width="1"/>';
     out+='<text x="'+(L-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">'+lbl+'</text>';
   }
@@ -609,8 +702,8 @@ function renderTrafficChart(clients){
   out+='<text x="'+(L+PW/2)+'" y="'+(H-5)+'" text-anchor="middle" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">-5m</text>';
   out+='<text x="'+(W-R)+'" y="'+(H-5)+'" text-anchor="end" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">now</text>';
   const legItems=[];
-  active.forEach((c,idx)=>{
-    const col=COLORS[idx%COLORS.length];
+  active.forEach(c=>{
+    const col=c.color;
     const hist=c.tx_history, step=c.history_step_sec||1, n=hist.length;
     const pts=[];
     for(let i=0;i<n;i++){
@@ -705,7 +798,7 @@ function renderUsage(d){
   $('usage-panel').style.display='';
   bform.rate=d.rate;
   if(!bdirty){bform.elements.free.value=d.budget_free_rate/1e3;bform.elements.daily.value=d.budget_samples/1e9;budgetHours();}
-  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td><span'+(atHome(u.ip)?'':' class="canban" title="Click to ban"')+'>'+esc(u.ip)+'</span></td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+new Date(u.last*1000).toLocaleTimeString()+'</td><td><button type="button" class="btn-sm" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button></td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
+  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td>'+esc(u.ip)+'</td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+new Date(u.last*1000).toLocaleTimeString()+'</td><td class="act"><button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button>'+banButton(u.ip)+'</td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
 }
 async function pollUsage(){
   try{const r=await fetch('/api/usage',{headers:dirHeaders()});if(r.ok)renderUsage(await r.json());}catch(_){}
@@ -723,6 +816,7 @@ bform.addEventListener('submit',e=>{
 });
 pollUsage();setInterval(pollUsage,3000);
 function renderBans(d){
+  banned.clear();for(const ip of d.banned)banned.add(ip);
   setList($('bans'),!d.banned.length?'<tr><td style="color:var(--muted)">Nobody is banned</td></tr>':d.banned.map(ip=>'<tr><td>'+esc(ip)+'</td><td><button type="button" class="btn-sm" onclick="setBan(\''+esc(ip)+'\',false)">Remove</button></td></tr>').join(''));
 }
 async function pollBans(){
@@ -732,21 +826,161 @@ async function setBan(ip,banned){
   try{
     const r=await fetch('/api/bans',{method:'POST',headers:dirHeaders(),body:JSON.stringify({ip,banned})});
     const d=await r.json();
-    $('ban-status').textContent=!r.ok?'Not changed: '+d.error:banned?ip+' is banned. To undo it, use Remove in the list below.':'The ban on '+ip+' is removed.';
-    if(r.ok)renderBans(d);
+    $('ban-status').textContent=!r.ok?'Not changed: '+d.error:banned?ip+' is banned. To undo it, use Remove in the list above.':'The ban on '+ip+' is removed.';
+    if(r.ok){renderBans(d);pollUsage();pollVisitors();}
   }catch(err){$('ban-status').textContent='Request failed: '+err;}
 }
-// A single click bans. A double click or a drag selects the address to copy it, so the click waits a moment to be sure.
-let banTimer=0;
-for(const list of ['log','usage'])$(list).addEventListener('click',e=>{
-  clearTimeout(banTimer);
-  const el=e.target.closest('.canban');
-  if(!el||e.detail>1||!getSelection().isCollapsed)return;
-  const ip=el.textContent;
-  banTimer=setTimeout(()=>setBan(ip,true),400);
-});
-for(const list of ['log','usage'])$(list).addEventListener('dblclick',()=>clearTimeout(banTimer));
+const banned=new Set();
+const banButton=ip=>atHome(ip)?'':banned.has(ip)?'<small style="margin-left:6px">Banned</small>':'<button type="button" class="btn-sm" onclick="askBan(\''+esc(ip)+'\')">Ban</button>';
+let known=[];                                               // the visitors, to say who an address is
+function askBan(ip){
+  const v=known.find(v=>v.ip===ip);
+  $('ban-ip').textContent=ip;
+  $('ban-who').textContent=v&&(v.name||v.country)?' ('+[v.name,v.country?where(v):''].filter(Boolean).join(', ')+')':'';
+  const ask=$('ban-ask');
+  ask.returnValue='no';
+  ask.onclose=()=>{if(ask.returnValue==='yes')setBan(ip,true);};
+  ask.showModal();
+}
 pollBans();setInterval(pollBans,3000);
+// name, from kHz, to kHz; where two overlap the first one counts
+const BANDS=[['LW broadcast',148.5,283.5],['630 m ham',472,479],['MW broadcast',530,1700],['160 m ham',1800,2000],['120 m broadcast',2300,2495],['90 m broadcast',3200,3400],['80 m ham',3500,4000],['60 m broadcast',4750,5060],['60 m ham',5330,5410],['49 m broadcast',5900,6200],['40 m ham',7000,7300],['41 m broadcast',7300,7450],['31 m broadcast',9400,9900],['30 m ham',10100,10150],['25 m broadcast',11600,12100],['22 m broadcast',13570,13870],['20 m ham',14000,14350],['19 m broadcast',15100,15830],['16 m broadcast',17480,17900],['17 m ham',18068,18168],['15 m ham',21000,21450],['13 m broadcast',21450,21850],['12 m ham',24890,24990],['CB',26965,27405],['10 m ham',28000,29700],['6 m ham',50000,54000],['FM broadcast',87500,108000],['Aircraft',108000,137000],['2 m ham',144000,148000],['1.25 m ham',222000,225000]];
+function bandOf(khz){
+  const b=BANDS.find(b=>khz>=b[1]&&khz<b[2]);
+  if(b)return {name:b[0],lo:b[1]};
+  const step=khz<30000?1000:10000, lo=Math.floor(khz/step)*step;     // what has no name goes by its MHz
+  return {name:lo/1000+'–'+(lo+step)/1000+' MHz',lo};
+}
+const LEVELS=['#1c2530','#184f95','#256abf','#3987e5','#86b6ef'];
+$('levels').innerHTML=LEVELS.map(c=>'<span class="level" style="background:'+c+'"></span>').join('');
+const fmtMHz=khz=>(khz/1000).toFixed(3)+' MHz';
+const fmtWidth=r=>(r/1e3>=10?Math.round(r/1e3):+(r/1e3).toFixed(1))+' kHz';
+const WIDTHS=[['Under 16 kHz',16e3],['16 to 64 kHz',64e3],['64 to 256 kHz',256e3],['Over 256 kHz',1/0]];
+const sumBy=(rows,key)=>{const m=new Map();for(const r of rows)m.set(key(r),(m.get(key(r))||0)+r[4]);return [...m].sort((a,b)=>b[1]-a[1]);};
+const picked={who:'all',days:'30'};
+let heard={rows:[],recorded_days:0};
+function renderListening(){
+  $('listening-panel').style.display='';
+  for(const k of ['who','days'])for(const b of $('pick-'+k).children)b.setAttribute('aria-pressed',b.dataset.v===picked[k]);
+  const rows=heard.rows.filter(r=>picked.who==='all'||r[3]), bands=new Map(), L=118, P=22, T=20;
+  for(const r of rows){
+    const b=bandOf(r[1]);
+    if(!bands.has(b.name))bands.set(b.name,{...b,cells:Array.from({length:24},()=>[])});
+    bands.get(b.name).cells[r[0]].push(r);
+  }
+  const list=[...bands.values()].sort((a,b)=>b.lo-a.lo), sum=c=>c.reduce((n,r)=>n+r[4],0);
+  const most=Math.max(1,...list.flatMap(b=>b.cells.map(sum))), H=T+Math.max(1,list.length)*P;
+  let out='';
+  for(let h=0;h<24;h+=3)out+='<text x="'+(L+h*P)+'" y="12">'+String(h).padStart(2,'0')+'</text>';
+  if(!list.length)out+='<text x="'+(L+12*P)+'" y="'+(T+15)+'" text-anchor="middle">Nothing yet</text>';
+  list.forEach((b,i)=>{
+    out+='<text x="'+(L-8)+'" y="'+(T+i*P+13)+'" text-anchor="end">'+b.name+'</text>';
+    b.cells.forEach((c,h)=>{const s=sum(c);out+='<rect x="'+(L+h*P)+'" y="'+(T+i*P)+'" width="19" height="19" rx="3" fill="'+LEVELS[s?Math.max(1,Math.ceil(4*Math.sqrt(s/most))):0]+'" data-b="'+i+'" data-h="'+h+'"/>';});
+  });
+  const svg=$('squares');
+  svg.bands=list;
+  svg.setAttribute('viewBox','0 0 '+(L+24*P)+' '+H);
+  if(svg.drawn!==out){svg.innerHTML=out;svg.drawn=out;}
+  const all=sum(rows), none='<tr><td style="color:var(--muted)">Nothing yet</td></tr>';
+  setList($('top-freqs'),sumBy(rows,r=>r[1]).slice(0,8).map(([f,s])=>'<tr><td>'+fmtMHz(f)+'</td><td style="color:var(--muted)">'+bandOf(f).name+'</td><td>'+fmtTime(s)+'</td></tr>').join('')||none);
+  const wide=new Map(sumBy(rows,r=>WIDTHS.find(w=>r[2]<w[1])[0]));
+  setList($('widths'),all?WIDTHS.map(([n])=>'<tr><td>'+n+'</td><td><span class="bar"><i style="width:'+(100*(wide.get(n)||0)/all).toFixed(0)+'%;background:#3987e5"></i></span></td><td>'+fmtTime(wide.get(n)||0)+'</td></tr>').join(''):none);
+  $('listening-note').textContent=(all?fmtTime(all)+' of listening. ':'')+(heard.recorded_days?'Recorded for '+heard.recorded_days+(heard.recorded_days===1?' day':' days')+' so far.':'');
+}
+function placeTip(tip,box,e){
+  tip.style.display='block';
+  const px=e.clientX-box.left+10, w=box.width+20;
+  tip.style.left=Math.max(4,px+14+tip.offsetWidth>w?px-14-tip.offsetWidth:px+14)+'px';
+  tip.style.top=(e.clientY-box.top+16)+'px';
+}
+for(const ev of ['pointermove','pointerdown'])$('squares').addEventListener(ev,e=>{
+  const tip=$('square-tip'), d=e.target.dataset;
+  if(d.h===undefined){tip.style.display='none';return;}
+  const b=$('squares').bands[d.b], c=b.cells[d.h], hh=n=>String(n).padStart(2,'0')+':00';
+  tip.innerHTML='<strong>'+b.name+'</strong>, '+hh(+d.h)+' to '+hh((+d.h+1)%24)+'<br>'+(c.length?fmtTime(c.reduce((n,r)=>n+r[4],0))+sumBy(c,r=>fmtMHz(r[1])+', '+fmtWidth(r[2])+' wide').slice(0,5).map(([t,s])=>'<br><small>'+t+': '+fmtTime(s)+'</small>').join(''):'<small>No listening</small>');
+  placeTip(tip,$('squares').getBoundingClientRect(),e);
+});
+$('squares').addEventListener('pointerleave',()=>$('square-tip').style.display='none');
+async function pollListening(){
+  try{const days=picked.days, r=await fetch('/api/listening/'+days,{headers:dirHeaders()});if(r.ok){const d=await r.json();if(days===picked.days){heard=d;renderListening();}}}catch(_){}
+}
+for(const k of ['who','days'])$('pick-'+k).addEventListener('click',e=>{
+  const b=e.target.closest('button');
+  if(!b)return;
+  picked[k]=b.dataset.v;renderListening();pollListening();
+});
+pollListening();setInterval(pollListening,15000);
+const KINDS={client:'SDR client',refused:'Turned away',web:'Web page',unknown:'Not recognized',silent:'Sent nothing'};
+const what=v=>v.kind==='client'?(v.name||KINDS.client):KINDS[v.kind];
+const where=v=>[v.city,v.region!==v.city?v.region:'',v.country].filter(Boolean).join(', ')||'Unknown';
+const when=t=>new Date(t*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'});
+let spots=[];
+const view={x:0,y:0,w:920};                                 // the part of the map that is shown, 920 by 363 in all
+function drawMap(){
+  const k=view.w/920;                                       // dots keep their size on the screen
+  view.x=Math.max(0,Math.min(920-view.w,view.x));
+  view.y=Math.max(0,Math.min(363*(1-k),view.y));
+  $('world').setAttribute('viewBox',[view.x,view.y,view.w,363*k].map(n=>n.toFixed(3)).join(' '));
+  $('world').classList.toggle('zoomed',k<1);
+  $('dots').innerHTML=spots.map(s=>'<circle cx="'+s.x.toFixed(2)+'" cy="'+s.y.toFixed(2)+'" r="'+(s.r*k).toFixed(3)+'" fill="'+(s.client?'#3987e5':'#d95926')+'" stroke="#0f1419" stroke-width="'+(1.5*k).toFixed(3)+'"/>').join('');
+}
+function renderVisitors(d){
+  $('visitors-panel').style.display='';
+  known=d.visitors;
+  const all=d.visitors.sort((a,b)=>b.last-a.last), at={};
+  for(const v of all)if(v.lat!==undefined){
+    const key=v.lat.toFixed(1)+','+v.lon.toFixed(1);        // one dot for each place
+    (at[key]=at[key]||{x:(v.lon+180)*920/360,y:Math.max(4,Math.min(359,(84-v.lat)*920/360)),list:[]}).list.push(v);
+  }
+  spots=Object.values(at);
+  for(const s of spots){s.client=s.list.some(v=>v.kind==='client');s.r=Math.min(12,4+1.5*Math.sqrt(s.list.length-1));}
+  spots.sort((a,b)=>a.client-b.client);                     // clients on top
+  drawMap();
+  const lost=all.filter(v=>v.lat===undefined).length, n=all.length;
+  $('visitors-note').textContent=n+(n===1?' address':' addresses')+(!d.locations?'. No location database: see deploy/get-locations.sh':lost?', '+lost+' without a known location':'');
+  setList($('visitors'),n?all.map(v=>'<tr><td>'+esc(v.ip)+'</td><td>'+esc(where(v))+'</td><td>'+esc(what(v))+'</td><td>'+v.count+'</td><td>'+when(v.first)+'</td><td>'+when(v.last)+'</td><td class="act">'+banButton(v.ip)+'</td></tr>').join(''):'<tr><td colspan="7" style="color:var(--muted)">Nobody from outside in the last 24 hours</td></tr>');
+}
+function showTip(e){
+  const box=$('world').getBoundingClientRect(), k=view.w/box.width, x=view.x+(e.clientX-box.left)*k, y=view.y+(e.clientY-box.top)*k, tip=$('tip');
+  const near=spots.map(s=>({s,d:Math.hypot(s.x-x,s.y-y)-s.r*view.w/920})).filter(o=>o.d<8*k).sort((a,b)=>a.d-b.d).flatMap(o=>o.s.list);
+  if(!near.length){tip.style.display='none';return;}
+  tip.innerHTML=near.slice(0,6).map(v=>'<div><strong>'+esc(v.ip)+'</strong> '+esc(where(v))+'<br><small>'+esc(what(v))+', last '+when(v.last)+'</small></div>').join('')+(near.length>6?'<small>and '+(near.length-6)+' more</small>':'');
+  placeTip(tip,box,e);
+}
+for(const ev of ['pointermove','pointerdown'])$('world').addEventListener(ev,showTip);
+$('world').addEventListener('pointerleave',()=>$('tip').style.display='none');
+$('world').addEventListener('wheel',e=>{
+  const w=Math.max(920/40,Math.min(920,view.w*Math.exp(Math.max(-100,Math.min(100,e.deltaY*(e.deltaMode?33:1)))*0.002)));
+  if(w===view.w&&w===920)return;                            // all of it is shown: the page scrolls on
+  e.preventDefault();
+  const box=$('world').getBoundingClientRect(), fx=(e.clientX-box.left)/box.width, fy=(e.clientY-box.top)/box.height;
+  view.x+=fx*(view.w-w);view.y+=fy*(view.w-w)*363/920;view.w=w;     // what is under the pointer stays there
+  drawMap();showTip(e);
+},{passive:false});
+let drag=null;
+$('world').addEventListener('pointerdown',e=>{
+  if(e.pointerType!=='mouse'||e.button!==0||view.w===920)return;
+  drag={x:e.clientX,y:e.clientY};$('world').setPointerCapture(e.pointerId);
+});
+$('world').addEventListener('pointermove',e=>{
+  if(!drag)return;
+  const k=view.w/$('world').getBoundingClientRect().width;
+  view.x-=(e.clientX-drag.x)*k;view.y-=(e.clientY-drag.y)*k;
+  drag={x:e.clientX,y:e.clientY};
+  drawMap();showTip(e);
+});
+for(const ev of ['pointerup','pointercancel'])$('world').addEventListener(ev,()=>drag=null);
+$('world').addEventListener('dblclick',()=>{view.w=920;drawMap();});
+async function pollVisitors(){
+  try{
+    const r=await fetch('/api/visitors',{headers:dirHeaders()});
+    if(!r.ok)return;
+    const d=await r.json();
+    if(!$('land').getAttribute('d')){const w=await fetch('/world.txt');if(w.ok)$('land').setAttribute('d',await w.text());}
+    renderVisitors(d);
+  }catch(_){}
+}
+pollVisitors();setInterval(pollVisitors,10000);
 pollDirectory();setInterval(pollDirectory,3000);
 const es=new EventSource('/events');
 es.onmessage=e=>{try{render(JSON.parse(e.data));}catch(_){}};

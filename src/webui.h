@@ -53,12 +53,19 @@ bool fromOwnPage(const HttpRequest& req, const std::vector<std::string>& names);
 /// Returns the self-contained HTML/CSS/JS dashboard page.
 std::string_view dashboardHtml();
 
+/// The coasts of the world as an SVG path, for the page's map (worldmap.cpp).
+std::string_view worldPath();
+
 struct ClientSnapshot {
     uint64_t id = 0;
     std::string peer;
     std::string protocol;     // "OpenShannon v1", "OpenShannon v2", "SpyServer"
     std::string name;
+    std::string place;        // "City, Region, Country", or empty if not known
     std::string format;       // e.g. "Full IQ · Float32" or "Full IQ · floor:6 (auto)"
+    double tunedHz = 0;       // the middle of its samples; 0 while it receives none
+    bool inBand = true;       // whether that is in the radio's band
+    uint32_t connectedSec = 0;
     bool canControl = false;
     bool home = true;
     bool fftOnly = false;

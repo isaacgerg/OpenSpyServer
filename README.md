@@ -53,8 +53,9 @@ such as port 80. The pictures here show it with the simulated radio, four exampl
 
 The top of the page, shown above, has the center frequency and sample rate, the total outgoing traffic, and counts of
 the samples the radio lost or clipped. Below these are the spectrum of the band, the connected clients, and the traffic
-of each client over the last 10 minutes. For each client it gives the format, the sample rate, the bitrate, the queue
-depth, the samples its address was sent today, and how much of the daily budget is used.
+of each client over the last 10 minutes. Each client has a color, which also marks the part of the spectrum it listens
+to. The list gives its location, the frequency, the format, the sample rate, the bitrate, the queue depth, the samples
+its address was sent today, and how much of the daily budget is used.
 
 ### Daily budgets
 
@@ -70,14 +71,35 @@ below the list set the sample rate up to which a stream is free and the size of 
 
 <img src="docs/img/webui-bans.png" alt="Banned Addresses panel with one address and its Remove button" width="800">
 
-The log shows the last 100 events in UTC. Clicking an address in the log, or in the list of daily budgets, bans it, and
-the Remove button lifts the ban. Dragging across an address selects it for copying.
+The log shows the last 100 events in UTC. The lists of daily budgets and of visitors have a Ban button for each address,
+which asks before it bans, and the Remove button lifts the ban.
 
 ### Radio settings
 
 <img src="docs/img/webui-control.png" alt="Live Radio Control panel with center frequency, sample rate, attenuation, AGC, preamplifier, quality, coding, buffer and FFT settings" width="800">
 
 These settings take effect while clients are listening. Client Control decides whether clients may tune the radio.
+
+### Listening by hour and frequency
+
+A grid of squares shows when each band is listened to: one column for each hour of the day and one row for each band
+that was used. A brighter square means more listening time. Pointing at a square gives its frequencies and stream
+widths. Beside the grid are the most used frequencies and the time spent at each width. The buttons above it choose the
+last 7, 30 or 90 days, and all clients or only those from outside.
+
+A frequency counts once a client has received samples on it for 10 seconds. The waterfall alone does not count, and a
+full-band stream counts at its center. No addresses are stored with these times.
+
+### Map of visitors
+
+At the bottom of the page is a world map of every outside address that connected in the last 24 hours, with a table of
+the same addresses. It includes those that were turned away or sent something the server does not know. The mouse wheel
+zooms the map, dragging moves it, and a double-click shows all of it again. Only the home network, or someone with the
+web token, can see it.
+
+The locations come from a file on the server's own disk, so no address is sent to a lookup service. Without the file the
+table still works. `deploy/get-locations.sh` fetches the free city database of [DB-IP](https://db-ip.com) (CC BY 4.0,
+125 MB unpacked), and `--locations` names the file. Running the script again fetches newer locations.
 
 ### Listing in Airspy's directory
 
@@ -287,7 +309,10 @@ on a different `--port`.
     --web-readonly       disable live settings changes and disconnects from the web page
     --web-host NAME      a further name the web page is reached by, such as radio.example.org
     --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)
-    --config PATH        save and reload web UI settings, bans and the day's usage (PATH.usage) across restarts
+    --config PATH        save and reload web UI settings, bans, the day's usage (PATH.usage), the
+                         last day's visitors (PATH.visitors) and 90 days of listening times (PATH.listening)
+                         across restarts
+    --locations PATH     a city database in the MaxMind DB format, for the map of visitors
     --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
     --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on
     --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients

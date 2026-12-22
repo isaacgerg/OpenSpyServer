@@ -4,7 +4,14 @@
 #include <cmath>
 #include <random>
 #include "../src/blocker.h"
+#include <cstring>
+#include <string>
+#include <vector>
+#include "cityfile.h"
 #include "../src/budget.h"
+#include "../src/geodb.h"
+#include "../src/listening.h"
+#include "../src/visitors.h"
 #include "../src/clientqueue.h"
 #include "../src/directory.h"
 #include "../src/floor.h"
@@ -622,4 +629,106 @@ TEST(theBudgetCountsWideStreamsOnlyAndStartsAnewEachDay)
     b.load("");
     b.load("2026-12-23\nnonsense\n1.2.3.4 1 x 3 1 name\n");
     CHECK(b.today().empty());
+}
+
+// ---------------------------------------------------------------- what was listened to
+TEST(listeningIsSummedByHourAndKeptFor90Days)
+{
+    oss::Listening l;
+    const oss::Listening::What ham{20, 7200, 48000, true}, home{20, 7200, 48000, false}, fm{3, 101100, 768000, false};
+    l.add(1000, ham, 60);
+    l.add(1006, ham, 30);
+    l.add(1006, home, 5);
+    l.add(1007, fm, 40);
+    const auto week = l.sums(1007, 7);                                  // days 1001 to 1007
+    CHECK(week.size() == 3 && week[0].what == fm && week[0].seconds == 40 && week[1].what == ham && week[1].seconds == 30);
+    CHECK(l.sums(1007, 30)[0].seconds == 90 && l.sums(1007, 30, 1).size() == 1);
+    oss::Listening again;
+    again.load(l.save());
+    CHECK(again.save() == l.save() && again.firstDay() == 1000);
+    again.prune(1089);
+    CHECK(again.firstDay() == 1000);
+    again.prune(1090);
+    CHECK(again.firstDay() == 1006);
+    for (uint32_t i = 0; i < 3000; i++) again.add(1007, {1, 1000 + i, 48000, true}, 1);
+    CHECK(again.sums(1007, 1).size() == oss::Listening::MaxPerDay && again.sums(1007, 1)[0].what == fm);
+    again.load("nonsense\n5 24 7200 48000 1 60\n5 1 7200 48000 1 -4\n5 1 7200 48000 1\n-1 1 7200 48000 1 60\n5 1 7200 48000 7 60\n");
+    CHECK(again.firstDay() == -1 && again.sums(5, 90).empty());
+}
+
+TEST(onlyAFrequencyStayedOnCounts)
+{
+    oss::Dwell d;
+    for (int i = 0; i < 9; i++) CHECK(d.tick(7200, 48000, 1) == 0);
+    CHECK(d.tick(7200, 48000, 1) == 10 && d.tick(7200, 48000, 1) == 1);
+    CHECK(d.tick(7201, 48000, 1) == 0 && d.tick(7201, 24000, 9) == 0 && d.tick(7201, 24000, 2) == 11);
+    d.stop();
+    CHECK(d.tick(7201, 24000, 9) == 0);
+}
+
+// ---------------------------------------------------------------- who connected, and from where
+TEST(visitorsAreKeptFor24Hours)
+{
+    using K = oss::Visitors::Kind;
+    const int64_t t = 1'800'000'000, h = 3600;                           // t is on the hour
+    oss::Visitors v;
+    v.connected("203.0.113.7", t);
+    v.became("203.0.113.7", K::Client, "SDR sharp\n1 2 3");
+    v.connected("203.0.113.7", t + 10);
+    v.became("203.0.113.7", K::Unknown);                                // it stays the client it was
+    v.connected("203.0.113.7", t + 20 * h);
+    v.connected("203.0.113.8", t + 1);
+    v.became("203.0.113.9", K::Client);                                 // never connected
+    CHECK(v.all().size() == 2 && v.all().at("203.0.113.8").kind == K::Silent);
+
+    oss::Visitors again;
+    again.load(v.save());
+    CHECK(again.save() == v.save() && again.all().size() == 2);
+    const auto& a = again.all().at("203.0.113.7");
+    CHECK(a.kind == K::Client && a.name == "SDR sharp 1 2 3" && a.count() == 3 && a.first() == t && a.last() == t + 20 * h);
+    again.prune(t + 24 * h);
+    CHECK(again.all().size() == 2);
+    again.prune(t + 24 * h + 11);                                       // the first hour is out of the window
+    CHECK(again.all().size() == 1 && again.all().at("203.0.113.7").count() == 1);
+    again.prune(t + 44 * h);
+    CHECK(again.all().empty());
+
+    for (int i = 0; i < 40; i++) v.connected("203.0.113.7", t + i * h);
+    CHECK(v.all().at("203.0.113.7").hours.size() == 25);
+    for (int i = 0; i < 3000; i++) v.connected("10.1." + std::to_string(i / 250) + "." + std::to_string(i % 250), t + 50 * h);
+    CHECK(v.all().size() == oss::Visitors::MaxAddresses && v.all().count("203.0.113.7"));     // scanners do not push a client out
+    again.load("");
+    again.load("nonsense\n1.2.3.4 9 1 1 1 1 x\n1.2.3.4 1 3 1 1 1 x\n1.2.3.4 1 0 x\n1.2.3.4 1 99999999999999999999 1\n");
+    CHECK(again.all().empty());
+}
+
+namespace {
+const uint8_t* bytesOf(const std::string& s) { return reinterpret_cast<const uint8_t*>(s.data()); }
+}
+
+TEST(anAddressIsFoundInACityDatabase)
+{
+    for (const int version : {4, 6}) for (const int bits : {24, 28, 32}) {
+        const std::string f = cityFile(bits, version);
+        oss::GeoDb db;
+        CHECK_MSG(db.openMemory(bytesOf(f), f.size()), "%d bits, IPv%d", bits, version);
+        const auto p = db.find("203.0.113.7");
+        CHECK_MSG(p && p->latitude == -33.5 && p->longitude == 151.25 && p->city == "Testville" && p->region == "Teststate" && p->country == "Testland", "%d bits, IPv%d", bits, version);
+        for (const char* none : {"202.0.113.7", "8.8.8.8", "", "203.0.113", "203.0.113.999", "203.0.113.7x", "::1"}) CHECK_MSG(!db.find(none), "'%s'", none);
+    }
+    oss::GeoDb none;
+    CHECK(!none.isOpen() && !none.find("203.0.113.7") && !none.open("/nonexistent") && !none.open("/tmp"));
+}
+
+TEST(aDamagedCityDatabaseDoesNoHarm)
+{
+    std::mt19937 g(5);
+    for (int i = 0; i < 20000; i++) {
+        std::string f = cityFile(i % 2 ? 28 : 24, i % 4 < 2 ? 6 : 4);
+        for (int k = int(g() % 6); k >= 0; k--) f[g() % f.size()] = char(g());
+        if (i % 5 == 0) f.resize(g() % f.size());
+        const std::vector<uint8_t> exact(f.begin(), f.end());           // so that reading past the end is seen
+        oss::GeoDb db;
+        if (db.openMemory(exact.data(), exact.size())) { db.find("203.0.113.7"); db.find("8.8.8.8"); }
+    }
 }

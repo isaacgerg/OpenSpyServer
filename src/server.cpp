@@ -26,6 +26,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <thread>
 #include <unistd.h>
@@ -42,10 +43,13 @@
 #include "device.h"
 #include "directory.h"
 #include "floor.h"
+#include "geodb.h"
 #include "health.h"
+#include "listening.h"
 #include "mux.h"
 #include "quality.h"
 #include "spyserver.h"
+#include "visitors.h"
 #include "webui.h"
 
 namespace {
@@ -140,6 +144,7 @@ struct Options {
     std::string webBind = "0.0.0.0";
     int webPort = -1; // -1 = multiplex HTTP on main port; 0 = disable HTTP; >0 = separate HTTP-only port
     std::string configPath;
+    std::string locationsPath;          // the city database for the map of visitors
     std::string directoryHost = "directory.api.airspy.com";
     int directoryPort = 8080;
     double directorySeconds = 15;       // as often as SpyServer does
@@ -282,6 +287,7 @@ struct Conn {
     bool isSse = false;
     bool seesAddresses = true;       // its page shows who listens and the log
     bool httpOnlyPort = false;
+    Dwell dwell;                     // how long it has listened where it is
     double overSince = 0;            // when it began to ask for a wide stream with its daily budget used up; 0 if it does not
     std::string address() const { return peer.substr(0, peer.rfind(':')); }
     bool home = true;                // from the home network (directory::isHomeAddress)
@@ -337,6 +343,22 @@ private:
     void loadUsage();
     void saveUsage();
     void keepDay();
+    std::string visitorsJson();
+    void loadVisitors();
+    void saveVisitors();
+    void countListening(uint32_t seconds);
+    bool takesSamples(const Conn& c) const { return running_ && c.streaming && (c.proto == WireProtocol::Oss || c.spy.wantsIq()); }
+    static uint32_t stageOf(const Conn& c) { return c.proto == WireProtocol::SpyServer ? std::min<uint32_t>(c.spy.iqDecimation, 9u) : 0; }
+    /// Whether the radio receives where it is tuned. A client that may not tune the radio can ask for anywhere.
+    bool inBand(const Conn& c) const { return std::abs(tunedHz(c) - tuning_.centreHz) <= 0.5 * tuning_.rate; }
+    /// The middle of the samples it gets; the full band counts at its own middle.
+    double tunedHz(const Conn& c) const { return stageOf(c) > 0 && c.spy.iqFrequency ? double(c.spy.iqFrequency) : tuning_.centreHz; }
+    void saveListening();
+    std::string listeningJson(int days);
+    void openLocations();
+    void locateOne();
+    /// What came of a connection from outside the home network.
+    void visit(const Conn& c, Visitors::Kind kind, const std::string& name = {}) { if (!c.home) visitors_.became(c.address(), kind, name); }
     bool overBudget(Conn& c, uint32_t rate, double now);
     void updateListing(bool now);
     bool webAllowed(Conn& c, const web::HttpRequest& req, bool changes);
@@ -407,6 +429,14 @@ private:
     DayBudget budget_;
     std::string usageSaved_;            // what the usage file holds
     double lastUsageSave_ = 0;
+    Visitors visitors_;
+    std::string visitorsSaved_;         // what the visitors' file holds
+    Listening listening_;
+    std::string listeningSaved_;        // what its file holds
+    double lastListeningSave_ = 0, listeningCountedAt_ = 0;
+    GeoDb locations_;
+    std::string locationsStamp_;        // which file that is: its number, size and time
+    std::map<std::string, std::optional<Place>> places_;    // of the visitors, as far as they were looked up
     std::unique_ptr<directory::Announcer> announcer_;
 };
 
@@ -583,6 +613,8 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip);
     if (std::find(banned_.begin(), banned_.end(), ip) != banned_.end()) {
         logLine("info", "refused %s: banned", ip);
+        visitors_.connected(ip, std::time(nullptr));
+        visitors_.became(ip, Visitors::Kind::Refused);
         close(fd);
         return;
     }
@@ -600,6 +632,7 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     std::vector<std::string> outside = opt_.outside;
     if (!router_.empty()) outside.push_back(router_);
     const bool home = directory::isHomeAddress(ip, outside);
+    if (!home) visitors_.connected(ip, std::time(nullptr));
     int waiting = 0, same = 0;
     Conn* oldest = nullptr;
     for (auto& other : conns_) {
@@ -610,6 +643,7 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     }
     if ((!home && same >= MaxWaitingPerAddress) || (waiting >= MaxWaitingConns && !oldest)) {
         if (now - refusalLoggedAt_ >= 10) { refusalLoggedAt_ = now; logLine("warning", "refused %s: too many connections", ip); }
+        visitors_.became(ip, Visitors::Kind::Refused);      // a home address is not in the list
         close(fd);
         return;
     }
@@ -821,6 +855,7 @@ void Server::readFrom(Conn& c)
     if (c.proto == WireProtocol::Pending) {
         const WireProtocol detected = classifyPrefix(c.in.data(), c.in.size());
         if (detected == WireProtocol::Pending) return;
+        visit(c, Visitors::Kind::Unknown);                  // until it proves to be more
         if (detected == WireProtocol::Invalid) {
             logLine("warning", "client %s sent unrecognized protocol prefix: closing", c.peer.c_str());
             c.dead = true;
@@ -845,6 +880,7 @@ void Server::readFrom(Conn& c)
                 } else {
                     c.dead = true;
                 }
+                visit(c, Visitors::Kind::Refused);
                 logLine("warning", "refused %s: already %d clients", c.peer.c_str(), opt_.maxClients);
                 return;
             }
@@ -857,6 +893,7 @@ void Server::readFrom(Conn& c)
                 } else {
                     c.dead = true;
                 }
+                visit(c, Visitors::Kind::Refused);
                 logLine("warning", "refused %s: already %d clients from %s", c.peer.c_str(), sameFull ? MaxListenersPerAddress : outsideCount(),
                         sameFull ? "its address" : "outside");
                 return;
@@ -865,10 +902,12 @@ void Server::readFrom(Conn& c)
                 notice(c, "error", "the daily budget of full-band samples for your address is used up");
                 c.closeAfterFlush = true;
                 flush(c);
+                visit(c, Visitors::Kind::Refused);
                 logLine("info", "refused %s: daily budget used up", c.peer.c_str());
                 return;
             }
             c.proto = detected;
+            visit(c, Visitors::Kind::Client);
             budget_.seen(c.address(), c.name, !c.home, std::time(nullptr));
             if (controller_ == 0 && mayControl(c)) controller_ = c.id;
             logLine("info", "client %s classified as %s%s", c.peer.c_str(),
@@ -878,12 +917,14 @@ void Server::readFrom(Conn& c)
                                     (canControl(c) ? " (controller)" : " (listener)"));
         } else if (detected == WireProtocol::Http) {
             if (httpClientCount(c.home) >= (c.home ? MaxHttpConns : MaxOutsideHttpConns)) {
+                visit(c, Visitors::Kind::Refused);
                 pushString(c, web::httpResponse(503, "Service Unavailable", "text/plain", "too many web connections"));
                 c.closeAfterFlush = true;
                 flush(c);
                 return;
             }
             c.proto = WireProtocol::Http;
+            visit(c, Visitors::Kind::Web);
         }
     }
 
@@ -996,6 +1037,7 @@ void Server::readSpyServer(Conn& c)
                     (ver >> 24) & 0xff, (ver >> 16) & 0xff, ver & 0xffff);
             recordEvent(c.peer, "identified as '" + c.name + "'");
             budget_.seen(c.address(), c.name, !c.home, std::time(nullptr));
+            visit(c, Visitors::Kind::Client, c.name);
             sendSpyDeviceInfo(c);
             sendSpyClientSync(c);
             flush(c);
@@ -1225,6 +1267,15 @@ void Server::readHttp(Conn& c)
             pushString(c, web::httpResponse(200, "OK", "application/json", bansJson()));
         }
         c.closeAfterFlush = true;
+    } else if (req.method == "GET" && req.path == "/api/visitors") {
+        if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", visitorsJson()));
+        c.closeAfterFlush = true;
+    } else if (req.method == "GET" && (req.path == "/api/listening/7" || req.path == "/api/listening/30" || req.path == "/api/listening/90")) {
+        if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", listeningJson(std::atoi(req.path.c_str() + 15))));
+        c.closeAfterFlush = true;
+    } else if (req.method == "GET" && req.path == "/world.txt") {
+        pushString(c, web::httpResponse(200, "OK", "text/plain", web::worldPath()));
+        c.closeAfterFlush = true;
     } else if (req.method == "GET" && req.path == "/api/usage") {
         if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", usageJson()));
         c.closeAfterFlush = true;
@@ -1333,6 +1384,14 @@ web::StateSnapshot Server::buildSnapshot(bool addresses) const
         cs.peer = addresses ? c->peer : "hidden";
         cs.protocol = c->proto == WireProtocol::SpyServer ? "SpyServer" : ("OpenShannon v" + std::to_string(c->ossProto));
         cs.name = c->name;
+        cs.tunedHz = takesSamples(*c) ? tunedHz(*c) : 0;
+        cs.inBand = inBand(*c);
+        cs.connectedSec = uint32_t(std::max(0.0, monotonicSeconds() - c->acceptedAt));
+        if (const auto at = places_.find(c->address()); addresses && !c->home && at != places_.end() && at->second) {
+            const Place& p = *at->second;
+            for (const std::string& part : {p.city, p.region == p.city ? std::string() : p.region, p.country})
+                if (!part.empty()) cs.place += (cs.place.empty() ? "" : ", ") + part;
+        }
         if (c->proto == WireProtocol::SpyServer) {
             const char* fmt = c->spy.iqFormat == spy::FormatUint8 ? "Uint8"
                             : c->spy.iqFormat == spy::FormatInt16 ? "Int16"
@@ -1681,30 +1740,144 @@ void Server::keepDay()
     for (const auto& c : conns_) if (!c->dead && c->isSdrClient()) budget_.seen(c->address(), c->name, !c->home, now);
 }
 
+/// All of a file, or "" if there is none.
+std::string readWhole(const std::string& path)
+{
+    std::string text;
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+        std::fclose(f);
+    }
+    return text;
+}
+
+/// Replaces a file in one step, if `text` is not what it holds already.
+void saveWhole(const std::string& path, std::string text, std::string& saved)
+{
+    if (text == saved) return;
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) { logLine("warning", "cannot save %s: %s", tmp.c_str(), std::strerror(errno)); return; }
+    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if ((std::fclose(f) != 0) || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) { logLine("warning", "cannot save %s", path.c_str()); return; }
+    saved = std::move(text);
+}
+
 void Server::loadUsage()
 {
     if (!opt_.configPath.empty()) {
-        if (std::FILE* f = std::fopen((opt_.configPath + ".usage").c_str(), "rb")) {
-            char buf[4096];
-            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) usageSaved_.append(buf, n);
-            std::fclose(f);
-            budget_.load(usageSaved_);
-        }
+        usageSaved_ = readWhole(opt_.configPath + ".usage");
+        budget_.load(usageSaved_);
     }
     keepDay();
 }
 
 void Server::saveUsage()
 {
+    if (!opt_.configPath.empty()) saveWhole(opt_.configPath + ".usage", budget_.save(), usageSaved_);
+}
+
+void Server::loadVisitors()
+{
     if (opt_.configPath.empty()) return;
-    std::string text = budget_.save();
-    if (text == usageSaved_) return;
-    const std::string path = opt_.configPath + ".usage", tmp = path + ".tmp";
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) { logLine("warning", "cannot save the usage to %s: %s", tmp.c_str(), std::strerror(errno)); return; }
-    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    if ((std::fclose(f) != 0) || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) { logLine("warning", "cannot save the usage to %s", path.c_str()); return; }
-    usageSaved_ = std::move(text);
+    visitorsSaved_ = readWhole(opt_.configPath + ".visitors");
+    visitors_.load(visitorsSaved_);
+    visitors_.prune(std::time(nullptr));
+    listeningSaved_ = readWhole(opt_.configPath + ".listening");
+    listening_.load(listeningSaved_);
+}
+
+void Server::saveListening()
+{
+    if (!opt_.configPath.empty()) saveWhole(opt_.configPath + ".listening", listening_.save(), listeningSaved_);
+}
+
+/// The day, counted from 1970, and the hour by the machine's own time zone.
+std::pair<int64_t, int> localDayAndHour()
+{
+    const time_t now = std::time(nullptr);
+    tm parts{};
+    localtime_r(&now, &parts);
+    const int hour = parts.tm_hour;
+    parts.tm_isdst = 0;
+    return {int64_t(timegm(&parts)) / 86400, hour};
+}
+
+/// Adds the seconds since the last time to what each client listens to. Only samples count, not the waterfall.
+void Server::countListening(uint32_t seconds)
+{
+    const auto [day, hour] = localDayAndHour();
+    listening_.prune(day);
+    for (auto& c : conns_) {
+        if (c->dead || !c->isSdrClient()) continue;
+        if (!takesSamples(*c) || c->lastTxMbps <= 0 || c->overSince != 0 || !inBand(*c)) { c->dwell.stop(); continue; }
+        const uint32_t khz = uint32_t(std::lround(std::clamp(tunedHz(*c), 0.0, double(UINT32_MAX)) / 1000)), rate = tuning_.rate >> stageOf(*c);
+        if (const uint32_t n = c->dwell.tick(khz, rate, seconds)) listening_.add(day, {hour, khz, rate, !c->home}, n);
+    }
+}
+
+/// What was listened to in the last `days` days: rows of hour, kHz, rate, 1 if from outside, seconds.
+std::string Server::listeningJson(int days)
+{
+    const int64_t today = localDayAndHour().first;
+    std::string rows;
+    for (const auto& r : listening_.sums(today, days))
+        rows += std::string(rows.empty() ? "[" : ",[") + std::to_string(r.what.hour) + "," + std::to_string(r.what.khz) + "," + std::to_string(r.what.rate) +
+                (r.what.outside ? ",1," : ",0,") + std::to_string(r.seconds) + "]";
+    return "{\"days\":" + std::to_string(days) + ",\"recorded_days\":" + std::to_string(listening_.firstDay() < 0 ? 0 : today - listening_.firstDay() + 1) + ",\"rows\":[" + rows + "]}";
+}
+
+void Server::saveVisitors()
+{
+    if (!opt_.configPath.empty()) saveWhole(opt_.configPath + ".visitors", visitors_.save(), visitorsSaved_);
+}
+
+/// Opens the city database, and opens it again when another file has taken its place.
+void Server::openLocations()
+{
+    if (opt_.locationsPath.empty()) return;
+    struct stat st{};
+    std::string stamp;
+    if (stat(opt_.locationsPath.c_str(), &st) == 0)
+        stamp = std::to_string(st.st_ino) + " " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtime);
+    if (stamp == locationsStamp_ || stamp.empty()) return;
+    locationsStamp_ = stamp;
+    places_.clear();
+    if (locations_.open(opt_.locationsPath)) logLine("info", "locations of visitors from %s", opt_.locationsPath.c_str());
+    else logLine("warning", "%s is not a city database: the map of visitors has no locations", opt_.locationsPath.c_str());
+}
+
+/// Looks up one visitor not looked up yet. One at a time, because each may wait for the disk while clients listen.
+void Server::locateOne()
+{
+    if (!locations_.isOpen()) return;
+    for (const auto& [ip, v] : visitors_.all()) {
+        if (places_.count(ip)) continue;
+        if (places_.size() >= 2 * Visitors::MaxAddresses) places_.clear();      // most of these are gone
+        places_[ip] = locations_.find(ip);
+        return;
+    }
+}
+
+/// Who connected from outside the home network in the last 24 hours, and from where.
+std::string Server::visitorsJson()
+{
+    const int64_t now = std::time(nullptr);
+    visitors_.prune(now);
+    auto text = [](const char* key, const std::string& v) { return ",\"" + std::string(key) + "\":\"" + web::jsonEscape(v) + "\""; };
+    std::string rows;
+    for (const auto& [ip, v] : visitors_.all()) {
+        rows += std::string(rows.empty() ? "" : ",") + "{\"ip\":\"" + web::jsonEscape(ip) + "\"" + text("name", v.name) + text("kind", toString(v.kind)) +
+                ",\"count\":" + std::to_string(v.count()) + ",\"first\":" + std::to_string(v.first()) + ",\"last\":" + std::to_string(v.last());
+        if (const auto at = places_.find(ip); at != places_.end() && at->second) {
+            char where[64];
+            std::snprintf(where, sizeof where, ",\"lat\":%.4f,\"lon\":%.4f", at->second->latitude, at->second->longitude);
+            rows += where + text("city", at->second->city) + text("region", at->second->region) + text("country", at->second->country);
+        }
+        rows += "}";
+    }
+    return "{\"locations\":" + std::string(locations_.isOpen() ? "true" : "false") + ",\"visitors\":[" + rows + "]}";
 }
 
 /// Bans an address or removes the ban. Whoever is connected from a banned address is cut off.
@@ -1759,7 +1932,7 @@ uint32_t Server::newEpoch()
 
 void Server::handleSet(Conn& c, const Fields& f)
 {
-    if (auto* v = find(f, "name")) { c.name = plainText(v->substr(0, 64)); budget_.seen(c.address(), c.name, !c.home, std::time(nullptr)); logLine("info", "client %s is '%s'", c.peer.c_str(), c.name.c_str()); }
+    if (auto* v = find(f, "name")) { c.name = plainText(v->substr(0, 64)); budget_.seen(c.address(), c.name, !c.home, std::time(nullptr)); visit(c, Visitors::Kind::Client, c.name); logLine("info", "client %s is '%s'", c.peer.c_str(), c.name.c_str()); }
 
     Tuning t = wantedTuning(c);
     Quality q = wantedQuality(c);
@@ -2143,6 +2316,8 @@ int Server::run()
     }
     loadConfig();
     loadUsage();
+    loadVisitors();
+    openLocations();
     newEpoch();
     if (!listenOn()) return 1;
     announcer_ = std::make_unique<directory::Announcer>(opt_.directoryHost, opt_.directoryPort, opt_.directorySeconds,
@@ -2150,6 +2325,7 @@ int Server::run()
     updateListing(true);
 
     double lastStatus = monotonicSeconds();
+    listeningCountedAt_ = lastListeningSave_ = lastStatus;
     double lastSse = lastStatus;
     std::vector<pollfd> fds;
     while (!quitRequested) {
@@ -2184,6 +2360,7 @@ int Server::run()
         applyHeld(now);
         dropDead();
         manageRadio();
+        locateOne();
         if (now - lastStatus >= 1.0) {
             const double seconds = now - lastStatus;
             bitsPerSample_ = samplesWindow_ ? 8.0 * double(codedBytesWindow_) / double(samplesWindow_) : 0;
@@ -2199,7 +2376,10 @@ int Server::run()
             }
             totalTxMbps_ = totalMbps;
             keepDay();
-            if (now - lastUsageSave_ >= 60) { lastUsageSave_ = now; saveUsage(); }
+            visitors_.prune(std::time(nullptr));
+            if (const uint32_t whole = uint32_t(std::min(60.0, now - listeningCountedAt_))) { countListening(whole); listeningCountedAt_ = whole == 60 ? now : listeningCountedAt_ + whole; }
+            if (now - lastListeningSave_ >= 300) { lastListeningSave_ = now; saveListening(); }
+            if (now - lastUsageSave_ >= 60) { lastUsageSave_ = now; saveUsage(); saveVisitors(); openLocations(); }
             updateListing(false);
         }
         if (now - lastSse >= 0.5) {
@@ -2221,6 +2401,8 @@ int Server::run()
     }
     logLine("info", "stopping");
     saveUsage();
+    saveVisitors();
+    saveListening();
     announcer_.reset();
     stopRadio();
     dev_->close();
@@ -2257,6 +2439,7 @@ void usage()
         "  --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)\n"
         "  --config PATH        load/save Web UI settings across restarts\n"
         "  --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    station details passed on to clients\n"
+        "  --locations PATH     a city database (MaxMind DB format), for the map of who connected; see deploy/get-locations.sh\n"
         "  --outside ADDRESS    an address in the home network that passes strangers on, such as a relay (may be repeated;\n"
         "                       the router is known)\n"
         "  --directory HOST:PORT  --directory-seconds S    where and how often the listing is sent, when it is on\n"
@@ -2294,6 +2477,7 @@ int main(int argc, char** argv)
         else if (a == "--web-host") o.webHosts.push_back(value());
         else if (a == "--idle-seconds") o.idleSeconds = std::atof(value().c_str());
         else if (a == "--config") o.configPath = value();
+        else if (a == "--locations") o.locationsPath = value();
         else if (a == "--outside") o.outside.push_back(value());
         else if (a == "--directory-seconds") o.directorySeconds = std::atof(value().c_str());
         else if (a == "--directory") {

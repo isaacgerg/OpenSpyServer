@@ -16,6 +16,7 @@
 #include <thread>
 #include <unistd.h>
 #include <oss/client.h>
+#include "cityfile.h"
 #include "serverproc.h"
 
 using oss::cfloat;
@@ -1061,4 +1062,79 @@ TEST(aSpentDailyBudgetLeavesOnlyNarrowStreams)
     CHECK(!later.open(all.port()));
     CHECK(usage(all.port()).find("403 Forbidden") != std::string::npos);
     for (const char* end : {"", ".usage"}) std::remove((cfg + end).c_str());
+}
+
+TEST(whatIsListenedToIsCountedAndRemembered)
+{
+    const std::string cfg = "/tmp/oss_test_listening_" + std::to_string(getpid()) + ".conf";
+    const auto clean = [&] { for (const char* end : {"", ".usage", ".visitors", ".listening"}) std::remove((cfg + end).c_str()); };
+    clean();
+    const std::vector<std::string> args = {"--config", cfg, "--outside", "127.0.0.2"};
+    auto heard = [](uint16_t port, const char* days) { return httpExchange(port, std::string("GET /api/listening/") + days + " HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+    {
+        ServerProcess server(args);
+        CHECK(heard(server.port(), "7").find("{\"days\":7,\"recorded_days\":0,\"rows\":[]}") != std::string::npos);
+        CHECK(heard(server.port(), "8").find("404") != std::string::npos);
+        SpyFrom there("127.0.0.2", server.port());
+        there.set(0, 1); there.set(100, 2); there.set(102, 4); there.set(101, 7150000); there.set(1, 1);
+        there.listen(7);
+        CHECK(heard(server.port(), "7").find("\"rows\":[]") != std::string::npos);        // not yet 10 seconds
+        there.listen(8);
+        const std::string state = httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(state.find("\"tuned_hz\":7150000,\"in_band\":true,\"connected_sec\":1") != std::string::npos);
+        const std::string h = heard(server.port(), "7");
+        CHECK_MSG(h.find(",7150,48000,1,1") != std::string::npos && h.find("127.0.0") == std::string::npos, "%s", h.c_str());
+    }
+    {
+        ServerProcess server(args);                                     // remembered
+        CHECK(heard(server.port(), "90").find(",7150,48000,1,1") != std::string::npos);
+    }
+    clean();
+    ServerProcess all({"--outside", "127.0.0.1"});                      // strangers do not see it
+    CHECK(heard(all.port(), "7").find("403 Forbidden") != std::string::npos);
+}
+
+TEST(aConnectedClientFromOutsideHasALocation)
+{
+    const std::string db = "/tmp/oss_test_cities_" + std::to_string(getpid()) + ".mmdb";
+    { std::ofstream f(db, std::ios::binary); f << cityFile(28, 6, 127); }
+    ServerProcess server({"--outside", "127.0.0.2", "--locations", db});
+    SpyFrom there("127.0.0.2", server.port()), home("127.0.0.1", server.port());
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    auto get = [&](const char* path) { return httpExchange(server.port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+    const std::string s = get("/api/state"), where = "\"place\":\"Testville, Teststate, Testland\"";
+    CHECK_MSG(s.find(where) != std::string::npos && s.find(where) == s.rfind(where), "%s", s.c_str());      // home has none
+    CHECK(get("/api/visitors").find("\"lat\":-33.5000,\"lon\":151.2500,\"city\":\"Testville\"") != std::string::npos);
+    std::remove(db.c_str());
+}
+
+TEST(visitorsFromOutsideAreListedAndRemembered)
+{
+    const std::string cfg = "/tmp/oss_test_visitors_" + std::to_string(getpid()) + ".conf";
+    const auto clean = [&] { for (const char* end : {"", ".usage", ".visitors", ".listening"}) std::remove((cfg + end).c_str()); };
+    clean();
+    const std::vector<std::string> args = {"--config", cfg, "--outside", "127.0.0.2", "--outside", "127.0.0.3", "--locations", "/nonexistent"};
+    auto list = [](uint16_t port) { return httpExchange(port, "GET /api/visitors HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+    {
+        ServerProcess server(args);
+        CHECK(list(server.port()).find("{\"locations\":false,\"visitors\":[]}") != std::string::npos);
+        { SpyFrom a("127.0.0.2", server.port()); CHECK(a.control == 0); }
+        { SpyFrom b("127.0.0.2", server.port()); CHECK(b.control == 0); }
+        SpyFrom home("127.0.0.1", server.port());
+        const std::string bans = "{\"ip\":\"127.0.0.3\",\"banned\":true}";
+        httpExchange(server.port(), "POST /api/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(bans.size()) + "\r\n\r\n" + bans);
+        CHECK(SpyFrom("127.0.0.3", server.port()).control == -1);
+        const std::string v = list(server.port());
+        CHECK_MSG(v.find("\"ip\":\"127.0.0.2\",\"name\":\"test\",\"kind\":\"client\",\"count\":2,") != std::string::npos, "%s", v.c_str());
+        CHECK(v.find("\"ip\":\"127.0.0.3\",\"name\":\"\",\"kind\":\"refused\",\"count\":1,") != std::string::npos);
+        CHECK(v.find("127.0.0.1") == std::string::npos);
+        CHECK(httpExchange(server.port(), "GET /world.txt HTTP/1.1\r\nHost: localhost\r\n\r\n").find("\r\n\r\nM") != std::string::npos);
+    }
+    {
+        ServerProcess server(args);                                     // remembered
+        CHECK(list(server.port()).find("\"kind\":\"client\",\"count\":2,") != std::string::npos);
+    }
+    clean();
+    ServerProcess all({"--outside", "127.0.0.1"});                      // strangers do not see it
+    CHECK(list(all.port()).find("403 Forbidden") != std::string::npos);
 }

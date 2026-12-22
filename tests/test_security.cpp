@@ -243,7 +243,7 @@ TEST(anotherSiteCannotUseTheOwnersBrowser)
         CHECK_MSG(has(http(server.port(), post(path, body, rebound)), "403 Forbidden"), "%s under another name", path.c_str());
         CHECK_MSG(has(http(server.port(), post(path, body, "Host: 192.168.1.50\r\nOrigin: null\r\n" + plain)), "403 Forbidden"), "%s from a page without a site", path.c_str());
     }
-    for (const std::string path : {"/api/state", "/api/directory", "/api/bans", "/api/usage", "/events"})
+    for (const std::string path : {"/api/state", "/api/directory", "/api/bans", "/api/usage", "/api/visitors", "/api/listening/30", "/events"})
         CHECK_MSG(has(http(server.port(), get(path, "Host: evil.example\r\n"), "127.0.0.1", 0.5), "403 Forbidden"), "%s read under another name", path.c_str());
     CHECK(!has(http(server.port(), get("/api/state")), "\"centre_hz\":7150000"));
     for (const std::string host : {"192.168.1.50", "192.168.1.50:8080", "raspberrypi", "raspberrypi.local", "radio.lan", "localhost:5555", "[::1]:80"})
@@ -355,11 +355,11 @@ TEST(aDamagedSettingsFileDoesNotStopTheServer)
     for (int i = 0; i < 12; i++) {
         std::string text = "centre_hz=7100000\nrate=768000\nbanned=1.2.3.4,,x,999.1.1.1\nbudget_samples=99999999999999999999\nquality=\ndirectory_location=1,2,3\ndirectory_outside_max=-1\n";
         for (int k = 0; k < i * 4; k++) text[size_t(g()) % text.size()] = char(g());
-        for (const char* end : {"", ".usage"}) { std::ofstream f(cfg + end); f << text; }
+        for (const char* end : {"", ".usage", ".visitors", ".listening"}) { std::ofstream f(cfg + end); f << text; }
         ServerProcess server({"--config", cfg});
         CHECK(serves(server));
     }
-    for (const char* end : {"", ".usage"}) std::remove((cfg + end).c_str());
+    for (const char* end : {"", ".usage", ".visitors", ".listening"}) std::remove((cfg + end).c_str());
 }
 
 // ------------------------------------------------------------------------------------------------ limits and refusals
