@@ -13,19 +13,15 @@ OpenSpyServer is an independent project and is not affiliated with Airspy. The S
 clean-room implementation of the protocol; no source code from any other project was used to construct it, and there
 may be errors in it.
 
-<img src="docs/img/webui.png" alt="OpenSpyServer web status and control page showing an OpenShannon v2 client and a SpyServer client streaming from the same port with a 10-minute traffic graph" width="800">
-
-The status page is served on the same port as the IQ streams (`http://HOST:5555/`) or on a dedicated `--web-port`
-such as port 80. It lists connected OpenShannon and SpyServer clients with their format, sample rate, live bitrate,
-and queue depth, plots a 10-minute per-client traffic graph, exposes live radio and FFT controls, and keeps a rolling
-UTC activity log.
+<img src="docs/img/webui.png" alt="Top of the OpenSpyServer status page: the band's spectrum, one OpenShannon client at home and three SpyServer clients from outside with their samples and daily budgets, and a 10-minute traffic graph" width="800">
 
 ## Features
 
 * OpenShannon sends the full band of the radio in 5 to 7 bits per IQ sample on a typical HF band and keeps its full
   dynamic range. Every block of samples carries its UTC time and the radio settings it was received with.
 * SDR# and other SpyServer clients connect to the same port as OpenShannon clients.
-* The status page shows who is connected, changes the radio settings, and disconnects clients.
+* A [status page](#status-page) in the browser shows the band and who is connected, changes the radio settings, and
+  disconnects clients.
 * Clicking an address in the activity log bans it. Its connections are closed and new ones are refused until the ban
   is removed on the same page. Addresses in the home network cannot be banned.
 * The server can be listed in Airspy's public directory, as with SpyServer's `list_in_directory`. The listing is off by
@@ -35,8 +31,48 @@ UTC activity log.
 * Each address outside the home network has a daily budget of samples, by default one hour of the full band at 768
   kS/s. Streams up to 48 kS/s, which is enough for listening, and the waterfall do not count. An address that has used
   its budget can still have the narrow streams. The status page shows what each address has used and sets both limits.
-* Bans, the daily budgets, the directory listing and the radio settings are kept across restarts when `--config` is given.
+* Bans, the daily budgets, the directory listing and the radio settings are kept across restarts when `--config` is
+  given.
 * `oss-bridge` receives the compressed stream on a PC and passes it to SDR# there as ordinary SpyServer samples.
+
+## Status page
+
+The status page is served on the same port as the IQ streams (`http://HOST:5555/`) or on a dedicated `--web-port`
+such as port 80. The pictures here show it with the simulated radio, four example clients and made-up addresses.
+
+The top of the page, shown above, has the spectrum of the band, the connected clients, and the traffic of each client
+over the last 10 minutes. For each client it gives the format, the sample rate, the bitrate, the queue depth, the
+samples its address was sent today, and how much of the daily budget is used.
+
+### Daily budgets
+
+<img src="docs/img/webui-usage.png" alt="Used Today panel: four outside addresses with their samples and budget bars, one of them used up, and the two settings for the free rate and the daily budget" width="800">
+
+Every address outside the home network that connected since midnight is listed with the samples it was sent. The bar
+fills as wide streams use up the budget, and the Reset button gives an address its whole budget back. The two fields
+below the list set the sample rate up to which a stream is free and the size of the budget.
+
+### Activity log and bans
+
+<img src="docs/img/webui-log.png" alt="Activity log with times, addresses and what each client did" width="800">
+
+<img src="docs/img/webui-bans.png" alt="Banned Addresses panel with one address and its Remove button" width="800">
+
+The log shows the last 100 events in UTC. Clicking an address in the log, or in the list of daily budgets, bans it, and
+the Remove button lifts the ban. Dragging across an address selects it for copying.
+
+### Radio settings
+
+<img src="docs/img/webui-control.png" alt="Live Radio Control panel with center frequency, sample rate, attenuation, AGC, preamplifier, quality, coding, buffer and FFT settings" width="800">
+
+These settings take effect while clients are listening. Client Control decides whether clients may tune the radio.
+
+### Listing in Airspy's directory
+
+<img src="docs/img/webui-directory.png" alt="Airspy Directory panel with the listing switched on, an antenna, a location, a description and the limits for outside listeners" width="800">
+
+This panel puts the server in Airspy's public directory and sets how many listeners from outside may connect at a time
+and whether they may tune. The line below the fields gives the directory's last answer.
 
 ## The OpenShannon protocol
 
