@@ -33,7 +33,7 @@ target_link_libraries(oss PRIVATE oss_warnings)
 set_target_properties(oss PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The server's parts that need no sockets and no radio (tested on their own).
-add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp)
+add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp src/budget.cpp)
 target_link_libraries(oss_parts PUBLIC oss PRIVATE oss_warnings)
 
 # Cross-platform SpyServer-to-OpenSpyServer bridge (works on Linux, WSL, and Windows).

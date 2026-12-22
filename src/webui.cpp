@@ -274,6 +274,7 @@ std::string serializeStateJson(const StateSnapshot& st)
         j += fmtDouble(st.psdDb[i], 1);
     }
     j += "],";
+    j += "\"budget_samples\":" + std::to_string(st.budgetSamples) + ",\"budget_free_rate\":" + std::to_string(st.budgetFreeRate) + ",";
     j += "\"clients\":[";
     for (size_t i = 0; i < st.clients.size(); i++) {
         if (i) j += ',';
@@ -285,6 +286,10 @@ std::string serializeStateJson(const StateSnapshot& st)
         j += "\"name\":\"" + jsonEscape(c.name) + "\",";
         j += "\"format\":\"" + jsonEscape(c.format) + "\",";
         j += "\"can_control\":" + std::string(c.canControl ? "true" : "false") + ",";
+        j += "\"home\":" + std::string(c.home ? "true" : "false") + ",";
+        j += "\"fft_only\":" + std::string(c.fftOnly ? "true" : "false") + ",";
+        j += "\"samples_today\":" + std::to_string(c.samplesToday) + ",";
+        j += "\"budget_used\":" + std::to_string(c.budgetUsed) + ",";
         j += "\"streaming\":" + std::string(c.streaming ? "true" : "false") + ",";
         j += "\"rate\":" + std::to_string(c.rate) + ",";
         j += "\"decimation\":" + std::to_string(c.decimation) + ",";
@@ -346,6 +351,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .logrow:last-child{border-bottom:none}
 .logts{color:var(--muted)}
 .logip{color:var(--accent)}
+.bar{display:inline-block;width:80px;height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin-right:8px;vertical-align:middle}
+.bar i{display:block;height:100%}
 .canban{cursor:pointer;justify-self:start}
 .canban:hover{text-decoration:underline}
 .btn-sm{padding:3px 8px;font-size:12px;background:#dc2626;border-color:#dc2626}
@@ -379,8 +386,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 <section>
   <h2>Connected Clients</h2>
   <table>
-    <thead><tr><th>Peer</th><th>Protocol</th><th>Name</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Action</th></tr></thead>
-    <tbody id="clients"><tr><td colspan="10" style="color:var(--muted)">No clients connected</td></tr></tbody>
+    <thead><tr><th>Peer</th><th>Protocol</th><th>Name</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Samples today</th><th>Daily budget</th><th>Action</th></tr></thead>
+    <tbody id="clients"><tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr></tbody>
   </table>
 </section>
 <section>
@@ -430,9 +437,22 @@ button:disabled{opacity:.5;cursor:not-allowed}
   <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
   <div class="msg" id="ban-status">Click an address to ban it. Drag across it to copy it.</div>
 </section>
-<section id="ban-panel" style="display:none">
+<section id="usage-panel" style="display:none">
+  <h2>Used Today (Outside Addresses)</h2>
+  <table>
+    <thead><tr><th>Address</th><th>Name</th><th>Samples</th><th>Daily budget</th><th>Last seen</th><th>Action</th></tr></thead>
+    <tbody id="usage"></tbody>
+  </table>
+  <form id="budget" class="form" style="margin-top:14px">
+    <label>Free up to (kS/s)<input name="free" type="number" min="0" step="any"></label>
+    <label>Daily budget (billion samples, 0 = no limit)<input name="daily" type="number" min="0" step="any"></label>
+    <button type="submit">Apply</button>
+  </form>
+  <div class="msg" id="budget-status"></div>
+</section>
+<section>
   <h2>Banned Addresses</h2>
-  <table><tbody id="bans"></tbody></table>
+  <table><tbody id="bans"><tr><td style="color:var(--muted)">Nobody is banned</td></tr></tbody></table>
 </section>
 <script>
 const $=id=>document.getElementById(id);
@@ -440,6 +460,19 @@ const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>
 const form=$('settings');
 let dirty=false, ratesInit=false;
 form.addEventListener('input',()=>dirty=true);
+const fmtSamples=n=>n>=1e9?(n/1e9).toFixed(2)+' G':n>=1e6?(n/1e6).toFixed(1)+' M':(n/1e3).toFixed(0)+' k';
+const fmtTime=sec=>sec>=5400?(sec/3600).toFixed(1)+' h':sec>=60?Math.round(sec/60)+' min':Math.round(sec)+' s';
+function budgetBar(used,all){
+  const p=Math.min(100,100*used/all);
+  return '<span class="bar"><i style="width:'+p.toFixed(0)+'%;background:'+(p>=100?'#dc2626':p>=80?'#f59e0b':'#22c55e')+'"></i></span>'+(p>=100?'used up':p.toFixed(0)+'%');
+}
+function budgetText(c,s){
+  if(c.home)return 'no limit (home)';
+  if(!s.budget_samples)return 'no limit';
+  if(c.fft_only||c.rate<=s.budget_free_rate)return 'free (narrow)'+(c.budget_used?', '+Math.min(100,100*c.budget_used/s.budget_samples).toFixed(0)+'% used':'');
+  const left=s.budget_samples-c.budget_used;
+  return budgetBar(c.budget_used,s.budget_samples)+(left>0?', '+fmtTime(left/c.rate)+' left':'');
+}
 // The server refuses to ban these.
 const atHome=ip=>!/^\d+\.\d+\.\d+\.\d+$/.test(ip)||/^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|127\.0\.0\.1$)/.test(ip);
 // Redraws a list only when it changed, and never while text in it is selected, so that it can be copied.
@@ -486,8 +519,8 @@ function render(s){
   }
   const fmtRate=mbps=>mbps>=1?mbps.toFixed(2)+' Mbps':(mbps*1000).toFixed(0)+' kbps';
   const tb=$('clients');
-  if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="10" style="color:var(--muted)">No clients connected</td></tr>');}
-  else{setList(tb,s.clients.map(c=>'<tr><td>'+esc(c.peer)+'</td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
+  if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr>');}
+  else{setList(tb,s.clients.map(c=>'<tr><td>'+esc(c.peer)+'</td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
   renderTrafficChart(s.clients||[]);
   const lg=$('log');
   if(s.events&&s.events.length){
@@ -639,9 +672,36 @@ dform.addEventListener('submit',async e=>{
     if(r.ok){ddirty=false;renderDirectory(d);}else $('dir-status').textContent='Not applied: '+d.error;
   }catch(err){$('dir-status').textContent='Request failed: '+err;}
 });
+const bform=$('budget');
+let bdirty=false;
+function budgetHours(){
+  const n=Number(bform.elements.daily.value)*1e9;
+  $('budget-status').textContent=(n>0?fmtTime(n/bform.rate)+' of the full band at '+(bform.rate/1e3)+' kS/s per address and day.':'No daily limit.')+' Streams up to '+bform.elements.free.value+' kS/s and the waterfall are free. The home network is never limited.';
+}
+bform.addEventListener('input',()=>{bdirty=true;budgetHours();});
+function renderUsage(d){
+  $('usage-panel').style.display='';
+  bform.rate=d.rate;
+  if(!bdirty){bform.elements.free.value=d.budget_free_rate/1e3;bform.elements.daily.value=d.budget_samples/1e9;budgetHours();}
+  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td><span'+(atHome(u.ip)?'':' class="canban" title="Click to ban"')+'>'+esc(u.ip)+'</span></td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+new Date(u.last*1000).toLocaleTimeString()+'</td><td><button type="button" class="btn-sm" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button></td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
+}
+async function pollUsage(){
+  try{const r=await fetch('/api/usage',{headers:dirHeaders()});if(r.ok)renderUsage(await r.json());}catch(_){}
+}
+async function postUsage(what){
+  try{
+    const r=await fetch('/api/usage',{method:'POST',headers:dirHeaders(),body:JSON.stringify(what)});
+    const d=await r.json();
+    if(r.ok){if(!what.reset)bdirty=false;renderUsage(d);}else $('budget-status').textContent='Not applied: '+d.error;
+  }catch(err){$('budget-status').textContent='Request failed: '+err;}
+}
+bform.addEventListener('submit',e=>{
+  e.preventDefault();
+  postUsage({budget_samples:String(Math.round(Number(bform.elements.daily.value)*1e9)),budget_free_rate:String(Math.round(Number(bform.elements.free.value)*1e3))});
+});
+pollUsage();setInterval(pollUsage,3000);
 function renderBans(d){
-  $('ban-panel').style.display=d.banned.length?'':'none';
-  setList($('bans'),d.banned.map(ip=>'<tr><td>'+esc(ip)+'</td><td><button type="button" class="btn-sm" onclick="setBan(\''+esc(ip)+'\',false)">Remove</button></td></tr>').join(''));
+  setList($('bans'),!d.banned.length?'<tr><td style="color:var(--muted)">Nobody is banned</td></tr>':d.banned.map(ip=>'<tr><td>'+esc(ip)+'</td><td><button type="button" class="btn-sm" onclick="setBan(\''+esc(ip)+'\',false)">Remove</button></td></tr>').join(''));
 }
 async function pollBans(){
   try{const r=await fetch('/api/bans',{headers:dirHeaders()});if(r.ok)renderBans(await r.json());}catch(_){}
@@ -656,14 +716,14 @@ async function setBan(ip,banned){
 }
 // A single click bans. A double click or a drag selects the address to copy it, so the click waits a moment to be sure.
 let banTimer=0;
-$('log').addEventListener('click',e=>{
+for(const list of ['log','usage'])$(list).addEventListener('click',e=>{
   clearTimeout(banTimer);
   const el=e.target.closest('.canban');
   if(!el||e.detail>1||!getSelection().isCollapsed)return;
   const ip=el.textContent;
   banTimer=setTimeout(()=>setBan(ip,true),400);
 });
-$('log').addEventListener('dblclick',()=>clearTimeout(banTimer));
+for(const list of ['log','usage'])$(list).addEventListener('dblclick',()=>clearTimeout(banTimer));
 pollBans();setInterval(pollBans,3000);
 pollDirectory();setInterval(pollDirectory,3000);
 const es=new EventSource('/events');

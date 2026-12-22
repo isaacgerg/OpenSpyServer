@@ -56,6 +56,9 @@ struct ClientSnapshot {
     std::string name;
     std::string format;       // e.g. "Full IQ · Float32" or "Full IQ · floor:6 (auto)"
     bool canControl = false;
+    bool home = true;
+    bool fftOnly = false;
+    uint64_t samplesToday = 0, budgetUsed = 0;   // of its address, since midnight
     bool streaming = false;
     uint32_t rate = 0;
     uint32_t decimation = 0;
@@ -96,6 +99,8 @@ struct StateSnapshot {
     bool allowControl = true;
     bool readOnly = false;
     bool authRequired = false;
+    uint64_t budgetSamples = 0;
+    uint32_t budgetFreeRate = 0;
     uint64_t radioLost = 0;
     uint64_t rfClipped = 0;
     double totalTxMbps = 0;

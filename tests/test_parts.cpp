@@ -4,6 +4,7 @@
 #include <cmath>
 #include <random>
 #include "../src/blocker.h"
+#include "../src/budget.h"
 #include "../src/clientqueue.h"
 #include "../src/directory.h"
 #include "../src/floor.h"
@@ -586,4 +587,39 @@ TEST(homeIsThePrivateNetworkWithoutItsRouter)
     CHECK(!isHomeAddress("192.168.1.1", {"192.168.1.1"}));
     CHECK(oss::directory::defaultGateway("Iface\tDestination\tGateway \tFlags\nwlan0\t0001A8C0\t00000000\t0001\nwlan0\t00000000\t0101A8C0\t0003\n") == "192.168.1.1");
     CHECK(oss::directory::defaultGateway("Iface\tDestination\tGateway\n").empty());
+}
+
+// ---------------------------------------------------------------- the daily budget
+TEST(theBudgetCountsWideStreamsOnlyAndStartsAnewEachDay)
+{
+    oss::DayBudget b;
+    CHECK(b.daily == 3600ull * 768000 && !b.wide(48000) && b.wide(96000));
+    CHECK(b.freeStage(768000) == 4 && b.freeStage(48000) == 0 && b.freeStage(1536000) == 5);
+    b.freeRate = 0;
+    CHECK(b.freeStage(768000) == 9);                                    // nothing is free: the narrowest there is
+    b.freeRate = 48000;
+    b.daily = 1000;
+    b.setDay("2026-12-22");
+    b.add("203.0.113.7", 5000, false, 10);
+    CHECK(!b.spent("203.0.113.7") && b.of("203.0.113.7").samples == 5000);
+    b.add("203.0.113.7", 999, true, 11);
+    CHECK(!b.spent("203.0.113.7"));
+    b.add("203.0.113.7", 1, true, 12);
+    b.seen("203.0.113.7", "SDR sharp\n1 2 3", true, 13);
+    CHECK(b.spent("203.0.113.7") && !b.spent("203.0.113.8"));
+
+    oss::DayBudget again;
+    again.daily = 1000;
+    again.load(b.save());
+    CHECK(again.spent("203.0.113.7") && again.of("203.0.113.7").samples == 6000 && again.of("203.0.113.7").name == "SDR sharp 1 2 3" && again.of("203.0.113.7").outside);
+    CHECK(!again.setDay("2026-12-22") && again.spent("203.0.113.7"));
+    again.giveBack("203.0.113.7");
+    CHECK(!again.spent("203.0.113.7") && again.of("203.0.113.7").samples == 6000);
+    b.daily = 0;
+    CHECK(!b.spent("203.0.113.7"));                                     // no limit
+    b.daily = 1000;
+    CHECK(b.setDay("2026-12-23") && !b.spent("203.0.113.7") && b.today().empty());
+    b.load("");
+    b.load("2026-12-23\nnonsense\n1.2.3.4 1 x 3 1 name\n");
+    CHECK(b.today().empty());
 }

@@ -32,7 +32,10 @@ UTC activity log.
   default and is set on the status page.
 * Listeners from outside the home network have their own limit, one at a time by default, and cannot tune the radio
   unless the owner allows it. One place is always kept for a client at home.
-* Bans, the directory listing and the radio settings are kept across restarts when `--config` is given.
+* Each address outside the home network has a daily budget of samples, by default one hour of the full band at 768
+  kS/s. Streams up to 48 kS/s, which is enough for listening, and the waterfall do not count. An address that has used
+  its budget can still have the narrow streams. The status page shows what each address has used and sets both limits.
+* Bans, the daily budgets, the directory listing and the radio settings are kept across restarts when `--config` is given.
 * `oss-bridge` receives the compressed stream on a PC and passes it to SDR# there as ordinary SpyServer samples.
 
 ## The OpenShannon protocol
@@ -230,7 +233,7 @@ on a different `--port`.
     --settle-ms N        samples discarded after a retune while the radio settles (default 100)
     --web-token TOKEN    require Bearer or X-Auth-Token for web control mutations
     --web-readonly       disable live settings changes and disconnects from the web page
-    --config PATH        save and reload web UI settings and bans across restarts
+    --config PATH        save and reload web UI settings, bans and the day's usage (PATH.usage) across restarts
     --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
     --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on
     --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients

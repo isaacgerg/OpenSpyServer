@@ -35,6 +35,7 @@
 
 #include <oss/protocol.h>
 #include "announcer.h"
+#include "budget.h"
 #include "blocker.h"
 #include "clientqueue.h"
 #include "device.h"
@@ -258,6 +259,8 @@ struct Conn {
     // HTTP / SSE state
     bool isSse = false;
     bool httpOnlyPort = false;
+    double overSince = 0;            // when it began to ask for a wide stream with its daily budget used up; 0 if it does not
+    std::string address() const { return peer.substr(0, peer.rfind(':')); }
     bool home = true;                // from the home network (directory::isHomeAddress)
 
     // Telemetry
@@ -304,6 +307,12 @@ private:
     std::string directoryJson() const;
     bool setBanned(const std::string& ip, bool banned, std::string& error);
     std::string bansJson() const;
+    bool applyBudgetMap(const std::map<std::string, std::string>& kv, std::string& error);
+    std::string usageJson() const;
+    void loadUsage();
+    void saveUsage();
+    void keepDay();
+    bool overBudget(Conn& c, uint32_t rate, double now);
     void updateListing(bool now);
     bool webAllowed(Conn& c, const web::HttpRequest& req, bool changes);
     bool mayControl(const Conn& c) const { return c.isSdrClient() && !c.dead && (c.home || listing_.outsideTune); }
@@ -360,6 +369,9 @@ private:
     std::deque<web::LogEntry> events_;
     directory::Settings listing_;
     std::vector<std::string> banned_;   // addresses whose connections are closed at once
+    DayBudget budget_;
+    std::string usageSaved_;            // what the usage file holds
+    double lastUsageSave_ = 0;
     std::unique_ptr<directory::Announcer> announcer_;
 };
 
@@ -586,7 +598,8 @@ void Server::sendSpyDeviceInfo(Conn& c)
     info.minFrequency = infoKnown_ ? uint32_t(std::max(0.0, info_.minHz)) : 500u;
     info.maxFrequency = infoKnown_ ? uint32_t(std::min(double(UINT32_MAX), info_.maxHz)) : 260000000u;
     info.resolution = 24;
-    info.minIqDecimation = 0;
+    // With the daily budget used up only the free, narrow streams are on offer.
+    info.minIqDecimation = !c.home && budget_.spent(c.address()) ? budget_.freeStage(tuning_.rate) : 0;
     info.forcedIqFormat = 0;
     push(c, spy::encodeDeviceInfo(info, c.spy.statusSeq++));
 }
@@ -728,7 +741,15 @@ void Server::readFrom(Conn& c)
                 logLine("warning", "refused %s: already %d clients from outside", c.peer.c_str(), outsideCount());
                 return;
             }
+            if (detected == WireProtocol::Oss && !c.home && budget_.spent(c.address()) && budget_.wide(tuning_.rate)) {
+                notice(c, "error", "the daily budget of full-band samples for your address is used up");
+                c.closeAfterFlush = true;
+                flush(c);
+                logLine("info", "refused %s: daily budget used up", c.peer.c_str());
+                return;
+            }
             c.proto = detected;
+            budget_.seen(c.address(), c.name, !c.home, std::time(nullptr));
             if (controller_ == 0 && mayControl(c)) controller_ = c.id;
             logLine("info", "client %s classified as %s%s", c.peer.c_str(),
                     detected == WireProtocol::Oss ? "OpenShannon" : "SpyServer",
@@ -852,6 +873,7 @@ void Server::readSpyServer(Conn& c)
             logLine("info", "SpyServer client %s is '%s' (v%u.%u.%u)", c.peer.c_str(), c.name.c_str(),
                     (ver >> 24) & 0xff, (ver >> 16) & 0xff, ver & 0xffff);
             recordEvent(c.peer, "identified as '" + c.name + "'");
+            budget_.seen(c.address(), c.name, !c.home, std::time(nullptr));
             sendSpyDeviceInfo(c);
             sendSpyClientSync(c);
             flush(c);
@@ -1073,6 +1095,30 @@ void Server::readHttp(Conn& c)
             pushString(c, web::httpResponse(200, "OK", "application/json", bansJson()));
         }
         c.closeAfterFlush = true;
+    } else if (req.method == "GET" && req.path == "/api/usage") {
+        if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", usageJson()));
+        c.closeAfterFlush = true;
+    } else if (req.method == "POST" && req.path == "/api/usage") {
+        const auto type = req.headers.find("content-type");
+        std::map<std::string, std::string> kv;
+        std::string err;
+        if (!webAllowed(c, req, true)) {
+        } else if (type == req.headers.end() || type->second.rfind("application/json", 0) != 0 || !web::parseFlatJsonObject(req.body, kv)) {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"invalid JSON\"}"));
+        } else if (!applyBudgetMap(kv, err)) {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"" + web::jsonEscape(err) + "\"}"));
+        } else {
+            if (const auto it = kv.find("reset"); it != kv.end()) {
+                budget_.giveBack(it->second);
+                recordEvent(c.peer, "gave back the daily budget of " + it->second);
+            }
+            if (kv.count("budget_samples") || kv.count("budget_free_rate")) {
+                const bool saved = saveConfig();
+                recordEvent(c.peer, saved ? "changed the daily budget" : "changed the daily budget (save failed)");
+            }
+            pushString(c, web::httpResponse(200, "OK", "application/json", usageJson()));
+        }
+        c.closeAfterFlush = true;
     } else if (req.method == "POST" && req.path == "/api/disconnect") {
         if (webAllowed(c, req, true)) {
             std::map<std::string, std::string> kv;
@@ -1139,6 +1185,8 @@ web::StateSnapshot Server::buildSnapshot() const
     s.fftFps = fftFps_;
     s.allowControl = allowControl_;
     s.readOnly = opt_.webReadOnly;
+    s.budgetSamples = budget_.daily;
+    s.budgetFreeRate = budget_.freeRate;
     s.authRequired = !opt_.webToken.empty();
     s.radioLost = radioLost_;
     s.rfClipped = rfClipped_;
@@ -1173,6 +1221,9 @@ web::StateSnapshot Server::buildSnapshot() const
             cs.format = std::string("Full IQ · ") + toString(pipeline_->quality()) + " (" + codingName(pipeline_->coding()) + ")";
         }
         cs.canControl = canControl(*c);
+        cs.home = c->home;
+        cs.fftOnly = c->proto == WireProtocol::SpyServer && c->spy.streamingMode == spy::ModeFftOnly;
+        { const auto use = budget_.of(c->address()); cs.samplesToday = use.samples; cs.budgetUsed = use.counted; }
         cs.streaming = c->streaming;
         cs.decimation = c->proto == WireProtocol::SpyServer ? c->spy.iqDecimation : 0;
         cs.rate = cs.decimation ? (tuning_.rate >> cs.decimation) : tuning_.rate;
@@ -1313,6 +1364,7 @@ void Server::loadConfig()
     for (const auto& [k, v] : parseFields(text)) kv[k] = v;
     std::string err;
     if (std::string why; !applyDirectoryMap(kv, why)) logLine("warning", "could not apply the saved directory listing: %s", why.c_str());
+    if (std::string why; !applyBudgetMap(kv, why)) logLine("warning", "could not apply the saved daily budget: %s", why.c_str());
     for (size_t at = 0; at < kv["banned"].size();) {
         const std::string& list = kv["banned"];
         const size_t end = std::min(list.find(',', at), list.size());
@@ -1333,6 +1385,8 @@ bool Server::saveConfig()
     for (const auto& ip : banned_) banned += (banned.empty() ? "" : ",") + ip;
     const Fields f = {
         {"banned", banned},
+        {"budget_samples", std::to_string(budget_.daily)},
+        {"budget_free_rate", std::to_string(budget_.freeRate)},
         {"centre_hz", hzText(tuning_.centreHz)},
         {"rate", std::to_string(tuning_.rate)},
         {"att_db", numberText(tuning_.attDb)},
@@ -1442,6 +1496,78 @@ std::string Server::directoryJson() const
            ",\"ok\":" + (st.ok ? "true" : "false") + ",\"time\":" + std::to_string(st.unixTime) + ",\"sent\":" + std::to_string(st.sent) + "}";
 }
 
+bool Server::applyBudgetMap(const std::map<std::string, std::string>& kv, std::string& error)
+{
+    auto whole = [&](const char* key, uint64_t most, uint64_t& out) {
+        const auto it = kv.find(key);
+        if (it == kv.end()) return true;
+        const std::string& s = it->second;
+        if (s.empty() || s.size() > 16 || s.find_first_not_of("0123456789") != std::string::npos || std::stoull(s) > most) {
+            error = std::string("invalid ") + key;
+            return false;
+        }
+        out = std::stoull(s);
+        return true;
+    };
+    uint64_t daily = budget_.daily, freeRate = budget_.freeRate;
+    if (!whole("budget_samples", 1'000'000'000'000'000, daily) || !whole("budget_free_rate", 100'000'000, freeRate)) return false;
+    budget_.daily = daily;
+    budget_.freeRate = uint32_t(freeRate);
+    return true;
+}
+
+/// The budget, and what each address from outside the home network has used of it today.
+std::string Server::usageJson() const
+{
+    std::string rows;
+    for (const auto& [ip, u] : budget_.today()) {
+        if (!u.outside) continue;
+        rows += std::string(rows.empty() ? "" : ",") + "{\"ip\":\"" + web::jsonEscape(ip) + "\",\"name\":\"" + web::jsonEscape(u.name) +
+                "\",\"samples\":" + std::to_string(u.samples) + ",\"counted\":" + std::to_string(u.counted) +
+                ",\"last\":" + std::to_string(u.lastSeen) + "}";
+    }
+    return "{\"budget_samples\":" + std::to_string(budget_.daily) + ",\"budget_free_rate\":" + std::to_string(budget_.freeRate) +
+           ",\"rate\":" + std::to_string(tuning_.rate) + ",\"today\":[" + rows + "]}";
+}
+
+/// A new day by the machine's own time zone starts every budget anew.
+void Server::keepDay()
+{
+    const time_t now = std::time(nullptr);
+    tm parts{};
+    localtime_r(&now, &parts);
+    char day[16];
+    std::strftime(day, sizeof day, "%Y-%m-%d", &parts);
+    if (!budget_.setDay(day)) return;
+    for (const auto& c : conns_) if (!c->dead && c->isSdrClient()) budget_.seen(c->address(), c->name, !c->home, now);
+}
+
+void Server::loadUsage()
+{
+    if (!opt_.configPath.empty()) {
+        if (std::FILE* f = std::fopen((opt_.configPath + ".usage").c_str(), "rb")) {
+            char buf[4096];
+            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) usageSaved_.append(buf, n);
+            std::fclose(f);
+            budget_.load(usageSaved_);
+        }
+    }
+    keepDay();
+}
+
+void Server::saveUsage()
+{
+    if (opt_.configPath.empty()) return;
+    std::string text = budget_.save();
+    if (text == usageSaved_) return;
+    const std::string path = opt_.configPath + ".usage", tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) { logLine("warning", "cannot save the usage to %s: %s", tmp.c_str(), std::strerror(errno)); return; }
+    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if ((std::fclose(f) != 0) || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) { logLine("warning", "cannot save the usage to %s", path.c_str()); return; }
+    usageSaved_ = std::move(text);
+}
+
 /// Bans an address or removes the ban. Whoever is connected from a banned address is cut off.
 bool Server::setBanned(const std::string& ip, bool banned, std::string& error)
 {
@@ -1494,7 +1620,7 @@ uint32_t Server::newEpoch()
 
 void Server::handleSet(Conn& c, const Fields& f)
 {
-    if (auto* v = find(f, "name")) { c.name = v->substr(0, 64); logLine("info", "client %s is '%s'", c.peer.c_str(), c.name.c_str()); }
+    if (auto* v = find(f, "name")) { c.name = v->substr(0, 64); budget_.seen(c.address(), c.name, !c.home, std::time(nullptr)); logLine("info", "client %s is '%s'", c.peer.c_str(), c.name.c_str()); }
 
     Tuning t = tuning_;
     Quality q = pipeline_->quality();
@@ -1739,6 +1865,15 @@ void Server::distribute(const Encoded& e)
     for (auto& c : conns_) {
         if (!c->streaming || c->dead) continue;
         if (c->proto == WireProtocol::Oss && c->ossHandshakeDone && e.bytes) {
+            if (!c->home && budget_.spent(c->address()) && budget_.wide(tuning_.rate)) {
+                notice(*c, "error", "the daily budget of full-band samples for your address is used up");
+                c->streaming = false;
+                c->closeAfterFlush = true;
+                recordEvent(c->peer, "daily budget used up");
+                flush(*c);
+                continue;
+            }
+            budget_.add(c->address(), e.count, !c->home && budget_.wide(tuning_.rate), std::time(nullptr));
             if (!c->haveEpoch || c->epochSent != e.epoch) sendState(*c, e.epoch);
             Item it;
             it.bytes = e.bytes; it.iq = true; it.index = e.index; it.count = e.count; it.epoch = e.epoch;
@@ -1746,10 +1881,16 @@ void Server::distribute(const Encoded& e)
             flush(*c);
         } else if (c->proto == WireProtocol::SpyServer && c->spy.helloReceived && e.samples) {
             const size_t maxBytes = maxSpyQueueBytes(*c);
-            if (c->spy.wantsIq()) {
+            const uint32_t iqRate = tuning_.rate >> std::min<uint32_t>(c->spy.iqDecimation, 9u);
+            if (!c->spy.wantsIq()) c->overSince = 0;
+            if (c->spy.wantsIq() && !overBudget(*c, iqRate, now)) {
                 if (c->queue.waitingBytes() < maxBytes) {
                     auto frame = spy::encodeIqFrame(c->spy, e.samples->data(), e.samples->size(), tuning_.centreHz, tuning_.rate);
-                    if (!frame.empty()) push(*c, std::move(frame));
+                    if (!frame.empty()) {
+                        const size_t each = c->spy.iqFormat == spy::FormatUint8 ? 2 : c->spy.iqFormat == spy::FormatInt24 ? 6 : c->spy.iqFormat == spy::FormatFloat32 ? 8 : 4;
+                        budget_.add(c->address(), (frame.size() - 20) / each, !c->home && budget_.wide(iqRate), std::time(nullptr));
+                        push(*c, std::move(frame));
+                    }
                 } else {
                     const uint32_t dec = std::min<uint32_t>(c->spy.iqDecimation, 8u);
                     c->spyDroppedSamples += e.samples->size() >> dec;
@@ -1768,6 +1909,21 @@ void Server::distribute(const Encoded& e)
             flush(*c);
         }
     }
+}
+
+/// Whether a SpyServer client may not have the stream it asks for, because its daily budget is used up. It gets a
+/// moment to ask for a narrower one, and is then cut off: its program learns what is still on offer when it connects.
+bool Server::overBudget(Conn& c, uint32_t rate, double now)
+{
+    if (c.home || !budget_.wide(rate) || !budget_.spent(c.address())) { c.overSince = 0; return false; }
+    if (c.overSince == 0) {
+        c.overSince = now;
+    } else if (now - c.overSince > 3 && !c.dead) {
+        logLine("info", "client %s: daily budget used up", c.peer.c_str());
+        recordEvent(c.peer, "daily budget used up");
+        c.dead = true;
+    }
+    return true;
 }
 
 void Server::dropDead()
@@ -1824,6 +1980,7 @@ int Server::run()
         else logLine("warning", "the radio cannot be opened now (%s): it will be tried again when a client listens", error.c_str());
     }
     loadConfig();
+    loadUsage();
     newEpoch();
     if (!listenOn()) return 1;
     announcer_ = std::make_unique<directory::Announcer>(opt_.directoryHost, opt_.directoryPort, opt_.directorySeconds,
@@ -1883,6 +2040,8 @@ int Server::run()
                 }
             }
             totalTxMbps_ = totalMbps;
+            keepDay();
+            if (now - lastUsageSave_ >= 60) { lastUsageSave_ = now; saveUsage(); }
             updateListing(false);
         }
         if (now - lastSse >= 0.5) {
@@ -1901,6 +2060,7 @@ int Server::run()
         dropDead();
     }
     logLine("info", "stopping");
+    saveUsage();
     announcer_.reset();
     stopRadio();
     dev_->close();

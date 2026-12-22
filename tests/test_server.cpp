@@ -796,6 +796,30 @@ static std::string getDirectory(uint16_t port) { return httpExchange(port, "GET 
 /// ClientSync, -1 when it was turned away.
 struct SpyFrom {
     int fd = -1, control = -1;
+    uint32_t minStage = 99;              // the narrowing the server asks for at least
+    void set(uint32_t setting, uint32_t value)
+    {
+        uint8_t m[16];
+        put32Le(m, 2); put32Le(m + 4, 8); put32Le(m + 8, setting); put32Le(m + 12, value);
+        sendAll(fd, m, sizeof m);
+    }
+    /// Reads for so long: the bytes of samples that came, and whether the server hung up.
+    std::pair<size_t, bool> listen(double seconds)
+    {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+        size_t got = 0;
+        std::vector<uint8_t> body;
+        while (std::chrono::steady_clock::now() < end) {
+            pollfd p{fd, POLLIN, 0};
+            if (poll(&p, 1, 100) <= 0) continue;
+            uint8_t h[20];
+            if (!recvExact(fd, h, 20, 2000)) return {got, true};
+            body.resize(get32Le(h + 16));
+            if (!body.empty() && !recvExact(fd, body.data(), body.size(), 2000)) return {got, true};
+            if (get32Le(h + 8) == 1) got += body.size();
+        }
+        return {got, false};
+    }
     SpyFrom(const char* ip, uint16_t port)
     {
         fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -817,6 +841,7 @@ struct SpyFrom {
         while (recvExact(fd, h, 20, ms)) {
             const uint32_t n = get32Le(h + 16);
             if (n > sizeof body || !recvExact(fd, body, n, ms)) return -1;
+            if ((get32Le(h + 4) & 0xFFFFu) == 0 && n >= 48) minStage = get32Le(body + 40);
             if ((get32Le(h + 4) & 0xFFFFu) == 1) return int(get32Le(body));
         }
         return -1;
@@ -974,4 +999,66 @@ TEST(aBannedAddressIsCutOffRefusedAndRemembered)
     CHECK(list(all.port()).find("403 Forbidden") != std::string::npos);
     CHECK(post(all.port(), "{\"ip\":\"8.8.8.8\",\"banned\":true}").find("403 Forbidden") != std::string::npos);
     std::remove(cfg.c_str());
+}
+
+TEST(aSpentDailyBudgetLeavesOnlyNarrowStreams)
+{
+    const std::string cfg = "/tmp/oss_test_budget_" + std::to_string(getpid()) + ".conf";
+    for (const char* end : {"", ".usage"}) std::remove((cfg + end).c_str());
+    const std::vector<std::string> args = {"--config", cfg, "--outside", "127.0.0.2", "--outside", "127.0.0.3"};
+    auto post = [](uint16_t port, const std::string& body) {
+        return httpExchange(port, "POST /api/usage HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                                  std::to_string(body.size()) + "\r\n\r\n" + body);
+    };
+    auto usage = [](uint16_t port) { return httpExchange(port, "GET /api/usage HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+    {
+        ServerProcess server(args);
+        CHECK(usage(server.port()).find("\"budget_samples\":2764800000,\"budget_free_rate\":48000") != std::string::npos);
+        CHECK(post(server.port(), "{\"budget_samples\":\"-5\"}").find("400") != std::string::npos);
+        CHECK(post(server.port(), "{\"budget_samples\":400000}").find("200 OK") != std::string::npos);
+        {
+            SpyFrom wide("127.0.0.2", server.port());
+            CHECK(wide.minStage == 0);
+            wide.set(0, 1); wide.set(100, 2); wide.set(102, 0); wide.set(1, 1);
+            const auto [got, gone] = wide.listen(8);
+            CHECK(gone);                                                // cut off when it is used up
+            CHECK_MSG(got >= 4 * 400000 && got < 4 * 900000, "%zu bytes", got);
+        }
+        {
+            SpyFrom back("127.0.0.2", server.port());
+            CHECK(back.minStage == 4);                                  // 768 kS/s / 16 is what is left
+            back.set(0, 1); back.set(100, 2); back.set(102, 4); back.set(1, 1);
+            const auto [got, gone] = back.listen(5);
+            CHECK(!gone && got > 4 * 48000 * 2);
+        }
+        {
+            SpyFrom home("127.0.0.1", server.port());                   // no limit at home
+            CHECK(home.minStage == 0);
+            home.set(0, 1); home.set(100, 2); home.set(102, 0); home.set(1, 1);
+            CHECK(!home.listen(5).second);
+        }
+        const std::string u = usage(server.port());
+        CHECK(u.find("\"ip\":\"127.0.0.2\",\"name\":\"test\"") != std::string::npos && u.find("127.0.0.1") == std::string::npos);
+    }
+    {
+        ServerProcess server(args);                                     // remembered
+        CHECK(SpyFrom("127.0.0.2", server.port()).minStage == 4);
+        CHECK(SpyFrom("127.0.0.3", server.port()).minStage == 0);       // each address has its own
+        CHECK(post(server.port(), "{\"reset\":\"127.0.0.2\"}").find("\"counted\":0") != std::string::npos);
+        CHECK(SpyFrom("127.0.0.2", server.port()).minStage == 0);
+    }
+    for (const char* end : {"", ".usage"}) std::remove((cfg + end).c_str());
+
+    // OpenShannon always sends the full band: such a client is told, and then let go
+    if (std::FILE* f = std::fopen(cfg.c_str(), "wb")) { std::fputs("budget_samples=400000\n", f); std::fclose(f); }
+    ServerProcess all({"--config", cfg, "--outside", "127.0.0.1"});
+    Session s;
+    CHECK(s.open(all.port()));
+    CHECK(s.start({}));
+    CHECK(s.until([&] { return !s.notices.empty(); }, 5));
+    CHECK(!s.notices.empty() && Session::get(s.notices.back(), "text").find("daily budget") != std::string::npos);
+    Session later;
+    CHECK(!later.open(all.port()));
+    CHECK(usage(all.port()).find("403 Forbidden") != std::string::npos);
+    for (const char* end : {"", ".usage"}) std::remove((cfg + end).c_str());
 }
