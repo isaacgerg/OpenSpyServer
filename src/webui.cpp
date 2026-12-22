@@ -229,6 +229,27 @@ std::string extractAuthToken(const HttpRequest& req)
     return {};
 }
 
+bool fromOwnPage(const HttpRequest& req, const std::vector<std::string>& names)
+{
+    const auto host = req.headers.find("host"), origin = req.headers.find("origin");
+    const std::string full = host == req.headers.end() ? "" : toLower(host->second);
+    if (origin != req.headers.end()) {
+        const std::string from = toLower(origin->second);
+        if (full.empty() || (from != "http://" + full && from != "https://" + full)) return false;
+    }
+    if (full.empty()) return true;                                       // no browser leaves it out
+    if (full.front() == '[') return true;                                // an IPv6 address
+    std::string name = full.substr(0, full.find(':'));
+    if (!name.empty() && name.back() == '.') name.pop_back();
+    if (name.find('.') == std::string::npos) return true;                // localhost, raspberrypi
+    const size_t dot = name.rfind('.');
+    if (name.find_first_not_of("0123456789", dot + 1) == std::string::npos) return true;      // no name ends in a number
+    for (const char* local : {".local", ".lan", ".home", ".internal", ".localhost", ".localdomain", ".home.arpa"})
+        if (name.size() > std::strlen(local) && name.compare(name.size() - std::strlen(local), std::string::npos, local) == 0) return true;
+    for (const auto& known : names) if (name == toLower(known)) return true;
+    return false;
+}
+
 std::string serializeStateJson(const StateSnapshot& st)
 {
     std::string j = "{";

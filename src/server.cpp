@@ -55,7 +55,14 @@ constexpr const char* Version = "0.2.0";
 constexpr size_t MaxSetBytes = 65536;          // no Set/Hello message is anywhere near this
 constexpr size_t MaxRawBlocksWaiting = 100;    // about a second, waiting to be coded
 constexpr double HandshakeTimeoutSec = 5.0;    // bounded timeout for unclassified connections
-constexpr int MaxHttpConns = 32;
+constexpr int MaxHttpConns = 32;               // from the home network
+constexpr int MaxOutsideHttpConns = 8;
+constexpr double HttpTimeoutSec = 10.0;        // for a request and its answer
+constexpr double StalledPageSec = 30.0;        // an open page that takes nothing
+constexpr int MaxWaitingConns = 64;            // connections that are no listener's: from outside, and as many from home
+constexpr int MaxWaitingPerAddress = 8;        //     and from one outside address
+constexpr size_t MaxReplyBytes = 2u << 20;     // answers waiting for a client that does not read them
+constexpr double CommandsPerSec = 200, CommandBurst = 400;     // far more than a program sends while its user drags the tuning
 constexpr uint64_t ServerCaps = CapTlv | CapPing;
 
 volatile std::sig_atomic_t quitRequested = 0;
@@ -69,6 +76,7 @@ void logLine(const char* level, const char* format, ...)
     va_start(args, format);
     std::vsnprintf(text, sizeof text, format, args);
     va_end(args);
+    for (char* p = text; *p; p++) if (uint8_t(*p) < 0x20 || *p == 0x7f) *p = '?';      // a client's text cannot begin a line of its own
     timespec now{};
     clock_gettime(CLOCK_REALTIME, &now);
     tm parts{};
@@ -104,6 +112,13 @@ std::string numberText(double v)
     return b;
 }
 
+/// A name as a client gave it, without control characters.
+std::string plainText(std::string s)
+{
+    for (char& c : s) if (uint8_t(c) < 0x20 || c == 0x7f) c = '?';
+    return s;
+}
+
 const char* codingName(Coding c) { return c == Coding::Samples ? "samples" : c == Coding::Transform ? "transform" : "auto"; }
 
 struct Options {
@@ -127,6 +142,8 @@ struct Options {
     int directoryPort = 8080;
     double directorySeconds = 15;       // as often as SpyServer does
     std::vector<std::string> outside;   // addresses in the home network that pass strangers on
+    std::vector<std::string> webHosts;  // further names the web page is reached by
+    double idleSeconds = 120;           // a client from outside that listens to nothing for so long is closed; 0: never
 };
 
 /// How the radio is set. Every change of it starts a new epoch.
@@ -241,6 +258,9 @@ struct Conn {
     std::string peer, name = "client";
     WireProtocol proto = WireProtocol::Pending;
     double acceptedAt = 0;
+    double lastSent = 0;             // when the network last took something
+    double lastListened = 0;         // when it last took a stream
+    double commands = CommandBurst, commandsAt = 0;      // how many more it may send now
     std::vector<uint8_t> in;
     ClientQueue queue{0};
     bool streaming = false, dead = false, closeAfterFlush = false;
@@ -258,6 +278,7 @@ struct Conn {
 
     // HTTP / SSE state
     bool isSse = false;
+    bool seesAddresses = true;       // its page shows who listens and the log
     bool httpOnlyPort = false;
     double overSince = 0;            // when it began to ask for a wide stream with its daily budget used up; 0 if it does not
     std::string address() const { return peer.substr(0, peer.rfind(':')); }
@@ -288,7 +309,9 @@ private:
     void readSpyServer(Conn& c);
     void readHttp(Conn& c);
     void flush(Conn& c);
-    void push(Conn& c, std::vector<uint8_t> message) { Item it; it.bytes = std::make_shared<const std::vector<uint8_t>>(std::move(message)); c.queue.push(std::move(it)); }
+    void push(Conn& c, std::vector<uint8_t> message);
+    bool mayCommand(Conn& c);
+    void closeIdle(double now);
     void pushString(Conn& c, const std::string& s) { push(c, std::vector<uint8_t>(s.begin(), s.end())); }
     void notice(Conn& c, const char* level, const std::string& text) { push(c, textMessage(Msg::Notice, {{"level", level}, {"text", text}})); }
     void sendInfo(Conn& c);
@@ -329,8 +352,8 @@ private:
     void recordEvent(const std::string& ip, const std::string& msg);
     bool canControl(const Conn& c) const { return allowControl_ && controller_ == c.id; }
     int sdrClientCount() const;
-    int httpClientCount() const;
-    web::StateSnapshot buildSnapshot() const;
+    int httpClientCount(bool home) const;
+    web::StateSnapshot buildSnapshot(bool addresses = true) const;
     uint64_t maxQueueSamples() const { return uint64_t(opt_.bufferSeconds * double(tuning_.rate)); }
     size_t maxSpyQueueBytes(const Conn& c) const;
     bool anyStreaming() const { for (auto& c : conns_) if (c->isSdrClient() && c->streaming && !c->dead) return true; return false; }
@@ -339,6 +362,9 @@ private:
 
     Options opt_;
     int listenFd_ = -1, webListenFd_ = -1;
+    double acceptAgainAt_ = 0, refusalLoggedAt_ = -1e9;
+    std::string router_;
+    double routerReadAt_ = -1e9;
     int wakePipe_[2] = {-1, -1};
     std::unique_ptr<Device> dev_;
     std::unique_ptr<Pipeline> pipeline_;
@@ -386,7 +412,62 @@ void Server::recordEvent(const std::string& ip, const std::string& msg)
     std::string cleanIp = ip;
     if (const size_t colon = cleanIp.rfind(':'); colon != std::string::npos) cleanIp.resize(colon);
     events_.push_back({ts, cleanIp, msg});
-    while (events_.size() > 100) events_.pop_front();
+    // When it is full the busiest address loses its oldest line, so that no one can push the others out.
+    while (events_.size() > 100) {
+        std::map<std::string, int> lines;
+        for (const auto& e : events_) lines[e.ip]++;
+        const auto most = std::max_element(lines.begin(), lines.end(), [](auto& a, auto& b) { return a.second < b.second; })->first;
+        events_.erase(std::find_if(events_.begin(), events_.end(), [&](auto& e) { return e.ip == most; }));
+    }
+}
+
+/// Queues a message. A client that lets its answers pile up is closed.
+void Server::push(Conn& c, std::vector<uint8_t> message)
+{
+    const size_t waiting = c.proto == WireProtocol::Oss ? c.queue.waitingOtherBytes() : c.queue.waitingBytes();
+    if (waiting + message.size() > MaxReplyBytes + (c.proto == WireProtocol::SpyServer ? maxSpyQueueBytes(c) : 0)) {
+        if (!c.dead) logLine("warning", "client %s does not read what it is sent: closing", c.peer.c_str());
+        c.dead = true;
+        return;
+    }
+    Item it;
+    it.bytes = std::make_shared<const std::vector<uint8_t>>(std::move(message));
+    c.queue.push(std::move(it));
+}
+
+/// Counts one command. false, and the client is closed, when it sends them faster than any program would.
+bool Server::mayCommand(Conn& c)
+{
+    const double now = monotonicSeconds();
+    if (c.commandsAt > 0) c.commands = std::min(CommandBurst, c.commands + (now - c.commandsAt) * CommandsPerSec);
+    c.commandsAt = now;
+    if ((c.commands -= 1) >= 0) return true;
+    logLine("warning", "client %s sends too many commands: closing", c.peer.c_str());
+    c.dead = true;
+    return false;
+}
+
+/// Closes what only holds a place: openings and web requests that do not finish, pages that take nothing, and clients
+/// from outside that do not listen.
+void Server::closeIdle(double now)
+{
+    for (auto& c : conns_) {
+        if (c->dead) continue;
+        const char* why = nullptr;
+        if (c->proto == WireProtocol::Pending) {
+            if (now - c->acceptedAt >= HandshakeTimeoutSec) why = "handshake timed out";
+        } else if (c->proto == WireProtocol::Http) {
+            if (!c->isSse && now - c->acceptedAt >= HttpTimeoutSec) why = "web request timed out";
+            if (c->isSse && !c->queue.empty() && now - c->lastSent >= StalledPageSec) why = "web page takes nothing";
+        } else {
+            const bool listens = c->streaming && (c->proto == WireProtocol::Oss || c->spy.wantsIq() || c->spy.wantsFft());
+            if (listens) c->lastListened = c->queue.empty() ? now : std::max(c->lastListened, c->lastSent);
+            if (!c->home && opt_.idleSeconds > 0 && now - c->lastListened >= opt_.idleSeconds) why = "listens to nothing";
+        }
+        if (!why) continue;
+        logLine("warning", "client %s %s: closing", c->peer.c_str(), why);
+        c->dead = true;
+    }
 }
 
 size_t Server::maxSpyQueueBytes(const Conn& c) const
@@ -408,10 +489,10 @@ int Server::sdrClientCount() const
     return n;
 }
 
-int Server::httpClientCount() const
+int Server::httpClientCount(bool home) const
 {
     int n = 0;
-    for (auto& c : conns_) if (!c->dead && c->proto == WireProtocol::Http) n++;
+    for (auto& c : conns_) if (!c->dead && c->proto == WireProtocol::Http && c->home == home) n++;
     return n;
 }
 
@@ -480,7 +561,10 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     sockaddr_in a{};
     socklen_t len = sizeof a;
     const int fd = accept(sockFd, reinterpret_cast<sockaddr*>(&a), &len);
-    if (fd < 0) return;
+    if (fd < 0) {
+        if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) acceptAgainAt_ = monotonicSeconds() + 0.2;
+        return;
+    }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     const int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -493,22 +577,41 @@ void Server::acceptClient(int sockFd, bool httpOnly)
         close(fd);
         return;
     }
-    auto c = std::make_unique<Conn>();
-    c->fd = fd;
-    c->id = nextId_++;
-    c->peer = std::string(ip) + ":" + std::to_string(ntohs(a.sin_port));
-    c->acceptedAt = monotonicSeconds();
-    c->httpOnlyPort = httpOnly;
-    {
-        std::vector<std::string> outside = opt_.outside;
+    const double now = monotonicSeconds();
+    if (now - routerReadAt_ >= 10) {
+        routerReadAt_ = now;
+        router_.clear();
         if (std::FILE* f = std::fopen("/proc/net/route", "r")) {
             char text[4096];
             const size_t n = std::fread(text, 1, sizeof text, f);
             std::fclose(f);
-            if (const std::string router = directory::defaultGateway({text, n}); !router.empty()) outside.push_back(router);
+            router_ = directory::defaultGateway({text, n});
         }
-        c->home = directory::isHomeAddress(ip, outside);
     }
+    std::vector<std::string> outside = opt_.outside;
+    if (!router_.empty()) outside.push_back(router_);
+    const bool home = directory::isHomeAddress(ip, outside);
+    int waiting = 0, same = 0;
+    Conn* oldest = nullptr;
+    for (auto& other : conns_) {
+        if (other->dead || other->isSdrClient() || other->home != home) continue;
+        waiting++;
+        if (other->address() == ip) same++;
+        if (!oldest && other->proto == WireProtocol::Pending) oldest = other.get();
+    }
+    if ((!home && same >= MaxWaitingPerAddress) || (waiting >= MaxWaitingConns && !oldest)) {
+        if (now - refusalLoggedAt_ >= 10) { refusalLoggedAt_ = now; logLine("warning", "refused %s: too many connections", ip); }
+        close(fd);
+        return;
+    }
+    if (waiting >= MaxWaitingConns) oldest->dead = true;     // whoever has said nothing longest makes room
+    auto c = std::make_unique<Conn>();
+    c->fd = fd;
+    c->id = nextId_++;
+    c->peer = std::string(ip) + ":" + std::to_string(ntohs(a.sin_port));
+    c->acceptedAt = c->lastSent = c->lastListened = now;
+    c->httpOnlyPort = httpOnly;
+    c->home = home;
     c->queue.setMaxSamples(maxQueueSamples());
     // Client-speaks-first: wait for the initial 4..12 bytes before classifying protocol.
     conns_.push_back(std::move(c));
@@ -661,7 +764,12 @@ void Server::flush(Conn& c)
             return;
         }
         const ssize_t sent = send(c.fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (sent > 0) { c.queue.consumed(size_t(sent)); c.sentBytes += uint64_t(sent); continue; }
+        if (sent > 0) {
+            c.queue.consumed(size_t(sent));
+            c.sentBytes += uint64_t(sent);
+            c.lastSent = monotonicSeconds();
+            continue;
+        }
         if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (sent < 0 && errno == EINTR) continue;
         c.dead = true;
@@ -695,6 +803,7 @@ void Server::readFrom(Conn& c)
            std::memcmp(c.in.data(), PingHeader, std::min(c.in.size(), sizeof PingHeader)) == 0) {
         constexpr size_t Whole = sizeof PingHeader + 8;
         if (c.in.size() < Whole) return;                     // the rest is on its way
+        if (!mayCommand(c)) return;
         push(c, spy::encodePong(c.in.data() + sizeof PingHeader, 8, 0));
         c.in.erase(c.in.begin(), c.in.begin() + long(Whole));
         flush(c);
@@ -757,7 +866,7 @@ void Server::readFrom(Conn& c)
             recordEvent(c.peer, std::string("connected as ") + (detected == WireProtocol::Oss ? "OpenShannon" : "SpyServer") +
                                     (canControl(c) ? " (controller)" : " (listener)"));
         } else if (detected == WireProtocol::Http) {
-            if (httpClientCount() >= MaxHttpConns) {
+            if (httpClientCount(c.home) >= (c.home ? MaxHttpConns : MaxOutsideHttpConns)) {
                 pushString(c, web::httpResponse(503, "Service Unavailable", "text/plain", "too many web connections"));
                 c.closeAfterFlush = true;
                 flush(c);
@@ -786,6 +895,7 @@ void Server::readOss(Conn& c)
         }
         if (c.in.size() - used < MsgHeaderSize + h.length) break;
 
+        if (!mayCommand(c)) return;
         const uint8_t* bodyPtr = c.in.data() + used + MsgHeaderSize;
         size_t bodyLen = h.length;
         if (h.flags & MsgFlagHasTlv) {
@@ -855,6 +965,7 @@ void Server::readSpyServer(Conn& c)
             return;
         }
         used += consumed;
+        if (!mayCommand(c)) return;
 
         if (!c.spy.helloReceived) {
             if (cmd.cmd != spy::CmdHello) { c.dead = true; return; }
@@ -869,7 +980,7 @@ void Server::readSpyServer(Conn& c)
             c.spy.clientProtocolVersion = ver;
             c.spy.iqFrequency = uint32_t(std::clamp(tuning_.centreHz, 0.0, double(UINT32_MAX)));
             c.spy.fftFrequency = c.spy.iqFrequency;
-            c.name = clientName.substr(0, 64);
+            c.name = plainText(clientName.substr(0, 64));
             logLine("info", "SpyServer client %s is '%s' (v%u.%u.%u)", c.peer.c_str(), c.name.c_str(),
                     (ver >> 24) & 0xff, (ver >> 16) & 0xff, ver & 0xffff);
             recordEvent(c.peer, "identified as '" + c.name + "'");
@@ -1029,18 +1140,26 @@ void Server::readHttp(Conn& c)
         return;
     }
     c.in.erase(c.in.begin(), c.in.begin() + long(consumed));
+    if (!web::fromOwnPage(req, opt_.webHosts)) {
+        pushString(c, web::httpResponse(403, "Forbidden", "application/json",
+                                        "{\"error\":\"asked by another site, or under a name this server does not know (see --web-host)\"}"));
+        c.closeAfterFlush = true;
+        flush(c);
+        return;
+    }
+    c.seesAddresses = c.home || (!opt_.webToken.empty() && web::extractAuthToken(req) == opt_.webToken);
 
     if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
         pushString(c, web::httpResponse(200, "OK", "text/html; charset=utf-8", web::dashboardHtml()));
         c.closeAfterFlush = true;
     } else if (req.method == "GET" && req.path == "/api/state") {
         updateWebPsd();
-        pushString(c, web::httpResponse(200, "OK", "application/json", web::serializeStateJson(buildSnapshot())));
+        pushString(c, web::httpResponse(200, "OK", "application/json", web::serializeStateJson(buildSnapshot(c.seesAddresses))));
         c.closeAfterFlush = true;
     } else if (req.method == "GET" && req.path == "/events") {
         c.isSse = true;
         pushString(c, web::sseHeaders());
-        pushString(c, web::sseEvent(web::serializeStateJson(buildSnapshot())));
+        pushString(c, web::sseEvent(web::serializeStateJson(buildSnapshot(c.seesAddresses))));
     } else if (req.method == "POST" && req.path == "/api/settings") {
         if (webAllowed(c, req, true)) {
             std::map<std::string, std::string> kv;
@@ -1158,7 +1277,7 @@ void Server::readHttp(Conn& c)
     flush(c);
 }
 
-web::StateSnapshot Server::buildSnapshot() const
+web::StateSnapshot Server::buildSnapshot(bool addresses) const
 {
     web::StateSnapshot s;
     s.serverVersion = std::string("OpenSpyServer ") + Version;
@@ -1200,7 +1319,7 @@ web::StateSnapshot Server::buildSnapshot() const
         if (c->dead || !c->isSdrClient()) continue;
         web::ClientSnapshot cs;
         cs.id = c->id;
-        cs.peer = c->peer;
+        cs.peer = addresses ? c->peer : "hidden";
         cs.protocol = c->proto == WireProtocol::SpyServer ? "SpyServer" : ("OpenShannon v" + std::to_string(c->ossProto));
         cs.name = c->name;
         if (c->proto == WireProtocol::SpyServer) {
@@ -1251,7 +1370,7 @@ web::StateSnapshot Server::buildSnapshot() const
         }
         s.clients.push_back(std::move(cs));
     }
-    s.events.assign(events_.begin(), events_.end());
+    if (addresses) s.events.assign(events_.begin(), events_.end());
     return s;
 }
 
@@ -1620,7 +1739,7 @@ uint32_t Server::newEpoch()
 
 void Server::handleSet(Conn& c, const Fields& f)
 {
-    if (auto* v = find(f, "name")) { c.name = v->substr(0, 64); budget_.seen(c.address(), c.name, !c.home, std::time(nullptr)); logLine("info", "client %s is '%s'", c.peer.c_str(), c.name.c_str()); }
+    if (auto* v = find(f, "name")) { c.name = plainText(v->substr(0, 64)); budget_.seen(c.address(), c.name, !c.home, std::time(nullptr)); logLine("info", "client %s is '%s'", c.peer.c_str(), c.name.c_str()); }
 
     Tuning t = tuning_;
     Quality q = pipeline_->quality();
@@ -1992,10 +2111,11 @@ int Server::run()
     std::vector<pollfd> fds;
     while (!quitRequested) {
         fds.clear();
-        fds.push_back({listenFd_, POLLIN, 0});
+        const short accepting = monotonicSeconds() >= acceptAgainAt_ ? short(POLLIN) : short(0);      // not while it has no files left
+        fds.push_back({listenFd_, accepting, 0});
         fds.push_back({wakePipe_[0], POLLIN, 0});
         const bool haveWeb = webListenFd_ >= 0;
-        if (haveWeb) fds.push_back({webListenFd_, POLLIN, 0});
+        if (haveWeb) fds.push_back({webListenFd_, accepting, 0});
         const size_t connBase = fds.size();
         for (auto& c : conns_) fds.push_back({c->fd, short(POLLIN | (c->queue.empty() ? 0 : POLLOUT)), 0});
         const int ready = poll(fds.data(), nfds_t(fds.size()), 100);
@@ -2017,13 +2137,7 @@ int Server::run()
             if (haveWeb && (fds[2].revents & POLLIN)) acceptClient(webListenFd_, true);
         }
         const double now = monotonicSeconds();
-        // Close unclassified connections that exceed the bounded handshake timeout
-        for (auto& c : conns_) {
-            if (!c->dead && c->proto == WireProtocol::Pending && (now - c->acceptedAt) >= HandshakeTimeoutSec) {
-                logLine("warning", "client %s handshake timed out: closing", c->peer.c_str());
-                c->dead = true;
-            }
-        }
+        closeIdle(now);
         dropDead();
         manageRadio();
         if (now - lastStatus >= 1.0) {
@@ -2051,8 +2165,10 @@ int Server::run()
             if (anySse) {
                 updateWebPsd();
                 const std::string ev = web::sseEvent(web::serializeStateJson(buildSnapshot()));
+                std::string without;                 // the same for those who may not see addresses
+                for (auto& c : conns_) if (!c->dead && c->isSse && !c->seesAddresses) { without = web::sseEvent(web::serializeStateJson(buildSnapshot(false))); break; }
                 for (auto& c : conns_) {
-                    if (!c->dead && c->isSse && c->queue.waitingBytes() < (1u << 20)) pushString(*c, ev);
+                    if (!c->dead && c->isSse && c->queue.waitingBytes() < (1u << 20)) pushString(*c, c->seesAddresses ? ev : without);
                 }
             }
         }
@@ -2093,6 +2209,8 @@ void usage()
         "  --web-bind ADDRESS   IPv4 address for --web-port (default 0.0.0.0)\n"
         "  --web-token TOKEN    require Bearer / X-Auth-Token for POST /api/settings\n"
         "  --web-readonly       disable live settings mutations via the web UI\n"
+        "  --web-host NAME      a further name the web page is reached by, such as radio.example.org (may be repeated)\n"
+        "  --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)\n"
         "  --config PATH        load/save Web UI settings across restarts\n"
         "  --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    station details passed on to clients\n"
         "  --outside ADDRESS    an address in the home network that passes strangers on, such as a relay (may be repeated;\n"
@@ -2129,6 +2247,8 @@ int main(int argc, char** argv)
         else if (a == "--web-bind") o.webBind = value();
         else if (a == "--web-token") o.webToken = value();
         else if (a == "--web-readonly") o.webReadOnly = true;
+        else if (a == "--web-host") o.webHosts.push_back(value());
+        else if (a == "--idle-seconds") o.idleSeconds = std::atof(value().c_str());
         else if (a == "--config") o.configPath = value();
         else if (a == "--outside") o.outside.push_back(value());
         else if (a == "--directory-seconds") o.directorySeconds = std::atof(value().c_str());
@@ -2150,7 +2270,7 @@ int main(int argc, char** argv)
         } else { std::fprintf(stderr, "unknown option %s (see --help)\n", a.c_str()); return 2; }
     }
     if (o.port < 0 || o.port > 65535 || o.maxClients < 1 || o.bufferSeconds <= 0 || o.settleMs < 0 || o.rate == 0 ||
-        o.directoryHost.empty() || o.directoryPort < 1 || o.directoryPort > 65535 || !(o.directorySeconds >= 0.1)) {
+        o.directoryHost.empty() || o.directoryPort < 1 || o.directoryPort > 65535 || !(o.directorySeconds >= 0.1) || !(o.idleSeconds >= 0)) {
         std::fprintf(stderr, "an option has a value that cannot be (see --help)\n");
         return 2;
     }

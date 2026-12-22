@@ -45,6 +45,10 @@ bool parseFlatJsonObject(std::string_view json, std::map<std::string, std::strin
 
 /// Extracts Bearer or X-Auth-Token value from request headers (empty if absent).
 std::string extractAuthToken(const HttpRequest& req);
+/// Whether a request may come from the server's own page or a plain program. A browser says which site asks (Origin),
+/// and by which name it reached the server (Host): another site's page has another Origin, and one that has pointed its
+/// own name at this address has a name that is neither an address, nor local, nor one of `names`.
+bool fromOwnPage(const HttpRequest& req, const std::vector<std::string>& names);
 
 /// Returns the self-contained HTML/CSS/JS dashboard page.
 std::string_view dashboardHtml();

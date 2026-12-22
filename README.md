@@ -269,6 +269,8 @@ on a different `--port`.
     --settle-ms N        samples discarded after a retune while the radio settles (default 100)
     --web-token TOKEN    require Bearer or X-Auth-Token for web control mutations
     --web-readonly       disable live settings changes and disconnects from the web page
+    --web-host NAME      a further name the web page is reached by, such as radio.example.org
+    --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)
     --config PATH        save and reload web UI settings, bans and the day's usage (PATH.usage) across restarts
     --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
     --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on

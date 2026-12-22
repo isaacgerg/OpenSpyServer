@@ -964,6 +964,12 @@ void Bridge::readLocalHttp(LocalConn& c)
         return;
     }
     c.in.erase(c.in.begin(), c.in.begin() + long(consumed));
+    if (!web::fromOwnPage(req, {})) {
+        pushLocalStr(c, web::httpResponse(403, "Forbidden", "application/json", "{\"error\":\"asked by another site\"}"));
+        c.closeAfterFlush = true;
+        flushLocal(c);
+        return;
+    }
 
     if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
         pushLocalStr(c, web::httpResponse(200, "OK", "text/html; charset=utf-8", bridgeDashboardHtml()));

@@ -358,6 +358,8 @@ TEST(bridgeFullPipelinePreservesSimulatedCarrierAndSupportsGuiQuit)
     }
 
     // Verify POST /api/quit cleanly stops oss-bridge with exit code 0
+    const std::string other = httpExchange(bridge.port, "POST /api/quit HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\nContent-Length: 2\r\n\r\n{}");
+    CHECK(other.find("403 Forbidden") != std::string::npos);          // another site cannot stop it
     const std::string qResp = httpExchange(bridge.port, "POST /api/quit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}");
     CHECK(qResp.find("200 OK") != std::string::npos);
     int status = 0;

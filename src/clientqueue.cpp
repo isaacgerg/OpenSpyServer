@@ -18,6 +18,7 @@ void ClientQueue::push(Item item)
             d.count += it.count;
             waitingSamples_ -= it.count;
             waitingBytes_ -= it.bytes->size();
+            waitingIqBytes_ -= it.bytes->size();
         }
         if (any) {
             items_ = std::move(kept);
@@ -32,7 +33,7 @@ void ClientQueue::push(Item item)
         }
     }
     waitingBytes_ += item.bytes->size();
-    if (item.iq) waitingSamples_ += item.count;
+    if (item.iq) { waitingSamples_ += item.count; waitingIqBytes_ += item.bytes->size(); }
     items_.push_back(std::move(item));
 }
 
@@ -48,6 +49,7 @@ void ClientQueue::consumed(size_t bytes)
     if (items_.empty()) return;
     sentOfFront_ += bytes;
     waitingBytes_ -= bytes;
+    if (items_.front().iq) waitingIqBytes_ -= bytes;
     if (sentOfFront_ >= items_.front().bytes->size()) {
         if (items_.front().iq) waitingSamples_ -= items_.front().count;
         items_.pop_front();

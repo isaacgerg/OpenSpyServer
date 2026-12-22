@@ -32,6 +32,7 @@ public:
     bool empty() const { return items_.empty(); }
     uint64_t waitingSamples() const { return waitingSamples_; }
     size_t waitingBytes() const { return waitingBytes_; }
+    size_t waitingOtherBytes() const { return waitingBytes_ - waitingIqBytes_; }      // all but the IQ
     uint64_t droppedSamples() const { return droppedSamples_; }
     uint64_t dropEvents() const { return dropEvents_; }
 
@@ -40,7 +41,7 @@ private:
     size_t sentOfFront_ = 0;
     uint64_t maxSamples_;
     uint64_t waitingSamples_ = 0;
-    size_t waitingBytes_ = 0;
+    size_t waitingBytes_ = 0, waitingIqBytes_ = 0;
     uint64_t droppedSamples_ = 0, dropEvents_ = 0;
 };
 

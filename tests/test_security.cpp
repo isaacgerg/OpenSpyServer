@@ -124,11 +124,12 @@ TEST(repliesThatAreNeverReadDoNotFillTheMemory)
         const double before = server.memory();
         Peer oss(server.port(), "127.0.0.3", 4096);
         oss.send(ossMessage(OssHello, "name=x\nproto_min=1\nproto_max=2\ncaps=0x3\n"));
-        const std::string ping = ossMessage(OssPing, std::string(60000, 'x'));
+        const std::string ping = ossMessage(OssPing, std::string(30000, 'x'));
         int sent = 0;                                                    // slowly enough to stay under the input limit
-        while (sent < 1500 && server.memory() - before < 60 && oss.send(ping)) { sent++; std::this_thread::sleep_for(8ms); }
-        std::printf("    %d pings of 60 kB sent, %.0f MB more in use\n", sent, server.memory() - before);
+        while (sent < 1500 && server.memory() - before < 60 && oss.send(ping)) { sent++; std::this_thread::sleep_for(15ms); }
+        std::printf("    %d pings of 30 kB sent, %.0f MB more in use\n", sent, server.memory() - before);
         CHECK_MSG(server.memory() - before < 40, "%.0f MB more", server.memory() - before);
+        CHECK(has(server.log(), "does not read what it is sent"));
         CHECK(serves(server));
     }
 }
@@ -207,6 +208,29 @@ TEST(unfinishedWebRequestsDoNotHoldThePage)
     CHECK(has(http(server.port(), get("/api/state")), "200 OK"));        // and even at home it is only for a while
 }
 
+TEST(strangersWhoDoNotListenLoseTheirPlace)
+{
+    ServerProcess server(with(Strangers, {"--idle-seconds", "2"}));
+    Peer idle(server.port(), "127.0.0.2");
+    idle.send(hello());
+    bool closed = false;
+    idle.read(5, SIZE_MAX, &closed);
+    CHECK(closed);
+    Peer listening(server.port(), "127.0.0.2");
+    listening.send(hello() + set(0, 1) + set(102, 6) + set(1, 1));
+    listening.read(5, SIZE_MAX, &closed);
+    CHECK(!closed);
+    Peer deaf(server.port(), "127.0.0.3", 4096);                          // asks for a stream and never reads it
+    deaf.send(hello() + set(0, 1) + set(102, 4) + set(1, 1));
+    bool gone = false;
+    for (int i = 0; i < 150 && !gone; i++) { std::this_thread::sleep_for(200ms); gone = has(server.log(), "listens to nothing: closing") && has(server.log().substr(server.log().rfind("listens to nothing") - 40), "127.0.0.3"); }
+    CHECK(gone);
+    Peer home(server.port());
+    home.send(hello());
+    home.read(4, SIZE_MAX, &closed);
+    CHECK(!closed);
+}
+
 // ------------------------------------------------------------------------------------------------ the web page
 
 TEST(anotherSiteCannotUseTheOwnersBrowser)
@@ -225,6 +249,8 @@ TEST(anotherSiteCannotUseTheOwnersBrowser)
     for (const std::string host : {"192.168.1.50", "192.168.1.50:8080", "raspberrypi", "raspberrypi.local", "radio.lan", "localhost:5555", "[::1]:80"})
         CHECK_MSG(has(http(server.port(), post("/api/settings", body, "Host: " + host + "\r\nOrigin: http://" + host + "\r\nContent-Type: application/json\r\n")), "200 OK"), "%s", host.c_str());
     CHECK(has(http(server.port(), post("/api/settings", body, "Host: localhost\r\n")), "200 OK"));                    // curl sends no Origin
+    ServerProcess named({"--web-host", "radio.example.org"});
+    CHECK(has(http(named.port(), get("/api/state", "Host: radio.example.org\r\n")), "200 OK"));
 }
 
 TEST(strangersDoNotSeeWhoListens)
