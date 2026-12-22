@@ -27,7 +27,18 @@ may be errors in it.
 * The server can be listed in Airspy's public directory, as with SpyServer's `list_in_directory`. The listing is off by
   default and is set on the status page.
 * Listeners from outside the home network have their own limit, one at a time by default, and cannot tune the radio
-  unless the owner allows it. One place is always kept for a client at home.
+  unless the owner allows it. One place is always kept for a client at home, and one outside address can hold at most
+  two places.
+* When outside listeners may tune, they can retune the radio at most 5 times a second by default. The limit is set on
+  the status page.
+* An outside client that connects and takes no stream is disconnected after two minutes (`--idle-seconds`).
+* The server disconnects clients that send commands too fast or do not read its replies, and limits how many
+  connections an outside address can hold open.
+* The status page refuses requests that come from other websites. A browser outside the home network does not see the
+  addresses of the listeners or the activity log, and cannot change anything unless it has the token set with
+  `--web-token`.
+* OpenShannon clients are sent the health of the server once a second: CPU temperature, Pi under-voltage and
+  throttling, Wi-Fi signal, clock sync and queue depth.
 * Each address outside the home network has a daily budget of samples, by default one hour of the full band at 768
   kS/s. Streams up to 48 kS/s, which is enough for listening, and the waterfall do not count. An address that has used
   its budget can still have the narrow streams. The status page shows what each address has used and sets both limits.
@@ -40,9 +51,10 @@ may be errors in it.
 The status page is served on the same port as the IQ streams (`http://HOST:5555/`) or on a dedicated `--web-port`
 such as port 80. The pictures here show it with the simulated radio, four example clients and made-up addresses.
 
-The top of the page, shown above, has the spectrum of the band, the connected clients, and the traffic of each client
-over the last 10 minutes. For each client it gives the format, the sample rate, the bitrate, the queue depth, the
-samples its address was sent today, and how much of the daily budget is used.
+The top of the page, shown above, has the center frequency and sample rate, the total outgoing traffic, and counts of
+the samples the radio lost or clipped. Below these are the spectrum of the band, the connected clients, and the traffic
+of each client over the last 10 minutes. For each client it gives the format, the sample rate, the bitrate, the queue
+depth, the samples its address was sent today, and how much of the daily budget is used.
 
 ### Daily budgets
 
@@ -216,6 +228,9 @@ A build needs Linux, a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](ht
     cmake --build build -j
     ctest --test-dir build        # runs the server against a simulated radio; never touches a real one
 
+`tests/run_all.sh` runs the same tests twice, on a normal build and on one that stops at any memory error. They include
+attacks on the server from outside, such as floods of commands and damaged messages.
+
 The server is started on the machine with the radio:
 
     build/openspyserver
@@ -244,7 +259,7 @@ IQ stream locally, and serves a SpyServer endpoint alongside its own status page
 to `sdr://localhost:5555` and receives uncompressed Float32, Int24, Int16, or Uint8 IQ over loopback while only the
 compressed stream crosses Wi-Fi.
 
-<img src="docs/img/bridge.png" alt="OpenSpyServer Bridge web GUI showing 7.80 Mbps Wi-Fi input translated to 49.22 Mbps Float32 Full IQ for SDR# on localhost with zero drops" width="800">
+<img src="docs/img/bridge.png" alt="OpenSpyServer Bridge web GUI showing 7.77 Mbps Wi-Fi input translated to 49.34 Mbps Float32 Full IQ for SDR# on localhost with zero drops" width="800">
 
 To run the server as a service on a Raspberry Pi, the install script is run from the build folder. If the user is not
 `pi`, `deploy/openspyserver.service` has to be edited first. The provided unit file puts the SDR listener on port
