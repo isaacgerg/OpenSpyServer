@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # The one place the version is written. The last number goes up by one with every push to GitHub.
-project(OpenSpyServer VERSION 0.2.1 LANGUAGES CXX)
+project(OpenSpyServer VERSION 0.2.2 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)

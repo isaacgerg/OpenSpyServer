@@ -13,17 +13,19 @@ OpenSpyServer is an independent project and is not affiliated with Airspy. The S
 clean-room implementation of the protocol; no source code from any other project was used to construct it, and there
 may be errors in it.
 
-<img src="docs/img/webui.png" alt="Top of the OpenSpyServer status page: the band's spectrum, one OpenShannon client at home and three SpyServer clients from outside with their samples and daily budgets, and a 10-minute traffic graph" width="800">
+<img src="docs/img/webui.png" alt="Top of the OpenSpyServer status page: the band's spectrum with the part each client listens to marked in its color, one OpenShannon client at home and three SpyServer clients from outside with their locations, frequencies and daily budgets, and a 10-minute traffic graph" width="800">
 
 ## Features
 
 * OpenShannon sends the full band of the radio in 5 to 7 bits per IQ sample on a typical HF band and keeps its full
   dynamic range. Every block of samples carries its UTC time and the radio settings it was received with.
 * SDR# and other SpyServer clients connect to the same port as OpenShannon clients.
-* A [status page](#status-page) in the browser shows the band and who is connected, changes the radio settings, and
-  disconnects clients.
-* Clicking an address in the activity log bans it. Its connections are closed and new ones are refused until the ban
-  is removed on the same page. Addresses in the home network cannot be banned.
+* A [status page](#status-page) in the browser shows the band, who is connected, where they are and what they listen to.
+  It also changes the radio settings and disconnects clients.
+* The status page has a [chart of listening time](#listening-by-hour-and-frequency) by hour of the day and frequency
+  band, and a [world map](#map-of-visitors) of the outside addresses that connected in the last 24 hours.
+* An outside address can be banned on the status page. Its connections are closed and new ones are refused until the
+  ban is removed on the same page. Addresses in the home network cannot be banned.
 * The server can be listed in Airspy's public directory, as with SpyServer's `list_in_directory`. The listing is off by
   default and is set on the status page.
 * Listeners from outside the home network have their own limit, one at a time by default, and cannot tune the radio
@@ -42,8 +44,8 @@ may be errors in it.
 * Each address outside the home network has a daily budget of samples, by default one hour of the full band at 768
   kS/s. Streams up to 48 kS/s, which is enough for listening, and the waterfall do not count. An address that has used
   its budget can still have the narrow streams. The status page shows what each address has used and sets both limits.
-* Bans, the daily budgets, the directory listing and the radio settings are kept across restarts when `--config` is
-  given.
+* Bans, the daily budgets, the listening times, the visitors, the directory listing and the radio settings are kept
+  across restarts when `--config` is given.
 * `oss-bridge` receives the compressed stream on a PC and passes it to SDR# there as ordinary SpyServer samples.
 
 ## Status page
@@ -54,12 +56,12 @@ such as port 80. The pictures here show it with the simulated radio, four exampl
 The top of the page, shown above, has the center frequency and sample rate, the total outgoing traffic, and counts of
 the samples the radio lost or clipped. Below these are the spectrum of the band, the connected clients, and the traffic
 of each client over the last 10 minutes. Each client has a color, which also marks the part of the spectrum it listens
-to. The list gives its location, the frequency, the format, the sample rate, the bitrate, the queue depth, the samples
-its address was sent today, and how much of the daily budget is used.
+to. The list gives its location, how long it has been connected, the frequency, the format, the sample rate, the
+bitrate, the queue depth, the samples its address was sent today, and how much of the daily budget is used.
 
 ### Daily budgets
 
-<img src="docs/img/webui-usage.png" alt="Used Today panel: four outside addresses with their samples and budget bars, one of them used up, and the two settings for the free rate and the daily budget" width="800">
+<img src="docs/img/webui-usage.png" alt="Used Today panel: four outside addresses with their samples and budget bars, one of them used up, Reset and Ban buttons, and the two settings for the free rate and the daily budget" width="800">
 
 Every address outside the home network that connected since midnight is listed with the samples it was sent. The bar
 fills as wide streams use up the budget, and the Reset button gives an address its whole budget back. The two fields
@@ -82,6 +84,8 @@ These settings take effect while clients are listening. Client Control decides w
 
 ### Listening by hour and frequency
 
+<img src="docs/img/webui-listening.png" alt="Grid of squares with a row for each band and a column for each hour, brighter where there was more listening, beside the top frequencies and the time at each stream width" width="800">
+
 A grid of squares shows when each band is listened to: one column for each hour of the day and one row for each band
 that was used. A brighter square means more listening time. Pointing at a square gives its frequencies and stream
 widths. Beside the grid are the most used frequencies and the time spent at each width. The buttons above it choose the
@@ -91,6 +95,8 @@ A frequency counts once a client has received samples on it for 10 seconds. The 
 full-band stream counts at its center. No addresses are stored with these times.
 
 ### Map of visitors
+
+<img src="docs/img/webui-visitors.png" alt="World map with dots for ten made-up visitors, blue for SDR clients and orange for others, above a table with the address, location, client, connections and times of each" width="800">
 
 At the bottom of the page is a world map of every outside address that connected in the last 24 hours, with a table of
 the same addresses. It includes those that were turned away or sent something the server does not know. The mouse wheel
@@ -106,7 +112,8 @@ table still works. `deploy/get-locations.sh` fetches the free city database of [
 <img src="docs/img/webui-directory.png" alt="Airspy Directory panel with the listing switched on, an antenna, a location, a description and the limits for outside listeners" width="800">
 
 This panel puts the server in Airspy's public directory and sets how many listeners from outside may connect at a time,
-whether they may tune, and how many times a second they may retune (default 5; 0 = no limit). One outside address may
+whether they may tune, and how many times a second they may retune (default 5; 0 = no limit). The location is latitude
+and longitude in degrees, with south and west negative, and the panel shows how it reads it. One outside address may
 hold at most two places. The line below the fields gives the directory's last answer.
 
 ## The OpenShannon protocol

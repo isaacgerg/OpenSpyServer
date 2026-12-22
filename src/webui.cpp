@@ -434,11 +434,11 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <svg id="psd-svg" viewBox="0 0 920 155" preserveAspectRatio="none"></svg>
   </div>
 </section>
-<section>
+<section style="overflow-x:auto">
   <h2>Connected Clients</h2>
   <table>
-    <thead><tr><th>Peer and location</th><th>Protocol</th><th>Name</th><th>Listening to</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Samples today</th><th>Daily budget</th><th>Action</th></tr></thead>
-    <tbody id="clients"><tr><td colspan="13" style="color:var(--muted)">No clients connected</td></tr></tbody>
+    <thead><tr><th>Peer and location</th><th>Name</th><th>Listening to</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Samples today</th><th>Daily budget</th><th>Action</th></tr></thead>
+    <tbody id="clients"><tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr></tbody>
   </table>
 </section>
 <section>
@@ -472,7 +472,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <form id="directory" class="form">
     <label>List this server publicly<select name="directory_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
     <label>Antenna<input name="directory_antenna" type="text" maxlength="200"></label>
-    <label>Location (lat, long)<input name="directory_location" type="text" placeholder="48.858, 2.294"></label>
+    <label>Location (lat °N, long °E)<input name="directory_location" type="text" placeholder="48.858, 2.294"></label>
     <label>Description<input name="directory_description" type="text" maxlength="200"></label>
     <label>Owner name (optional)<input name="directory_owner_name" type="text" maxlength="200" autocomplete="off"></label>
     <label>Owner e-mail (optional)<input name="directory_owner_email" type="text" maxlength="200" autocomplete="off"></label>
@@ -482,6 +482,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <button type="submit">Apply</button>
   </form>
   <div class="msg" id="dir-status"></div>
+  <div class="msg" id="dir-place"></div>
   <div class="msg">Everything typed here is public, and so is this network's internet address. An approximate location is enough.</div>
 </section>
 <section>
@@ -615,8 +616,8 @@ function render(s){
   }
   const fmtRate=mbps=>mbps>=1?mbps.toFixed(2)+' Mbps':(mbps*1000).toFixed(0)+' kbps';
   const tb=$('clients');
-  if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="13" style="color:var(--muted)">No clients connected</td></tr>');}
-  else{setList(tb,s.clients.map(c=>'<tr><td><span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small></td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small></td><td>'+tunedText(c)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
+  if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr>');}
+  else{setList(tb,s.clients.map(c=>'<tr><td><span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small></td><td>'+esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small></td><td>'+tunedText(c)+'</td><td>'+esc(c.format||'-')+'<br><small>'+esc(c.protocol)+'</small></td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
   renderTrafficChart(s.clients||[]);
   const lg=$('log');
   if(s.events&&s.events.length){
@@ -633,7 +634,7 @@ function colorClients(clients){
 }
 function tunedText(c){
   if(!c.tuned_hz)return c.fft_only?'Waterfall only':'<small>Nothing yet</small>';
-  return (c.tuned_hz/1e6).toFixed(3)+' MHz<br><small>'+(!c.in_band?'Outside the radio\'s band':c.decimation?bandOf(c.tuned_hz/1e3).name:'Full band')+'</small>';
+  return '<span style="white-space:nowrap">'+(c.tuned_hz/1e6).toFixed(3)+' MHz</span><br><small>'+(!c.in_band?'Outside the radio\'s band':c.decimation?bandOf(c.tuned_hz/1e3).name:'Full band')+'</small>';
 }
 const COLORS=['#22c55e','#3b82f6','#f59e0b','#a855f7','#ec4899','#14b8a6'];
 function renderPsd(bins,fc,rate,running,clients){
@@ -762,7 +763,14 @@ form.addEventListener('submit',async e=>{
 });
 const dform=$('directory');
 let ddirty=false;
-dform.addEventListener('input',()=>ddirty=true);
+// Says which way the numbers point, since a forgotten minus puts the station on the other side of the world.
+function readLocation(){
+  const text=dform.elements.directory_location.value.trim(), m=/^([+-]?\d+(?:\.\d*)?)\s*,\s*([+-]?\d+(?:\.\d*)?)$/.exec(text);
+  const good=m&&Math.abs(m[1])<=90&&Math.abs(m[2])<=180, side=(s,plus,minus)=>s.replace(/^[+-]/,'')+'° '+(s[0]==='-'?minus:plus);
+  $('dir-place').textContent=(!text?'':good?'This location is '+side(m[1],'N','S')+', '+side(m[2],'E','W')+'. ':'This location cannot be read. ')+
+    'Location is latitude, longitude in degrees. North and east are positive; south and west are negative, such as 40.713, -74.006 for New York.';
+}
+dform.addEventListener('input',()=>{ddirty=true;readLocation();});
 function dirHeaders(){
   const h={'Content-Type':'application/json'}, tok=$('token').value.trim();
   if(tok)h['Authorization']='Bearer '+tok;
@@ -771,6 +779,7 @@ function dirHeaders(){
 function renderDirectory(d){
   $('dir-panel').style.display='';
   if(!ddirty)for(const el of dform.elements)if(el.name)el.value=String(d[el.name]);
+  readLocation();
   dform.elements.directory_outside_max.max=d.max_clients-1;
   $('dir-status').textContent=!d.directory_enabled?'Not listed.':!d.status?'Sending the listing...':'At '+new Date(d.time*1000).toLocaleTimeString()+': '+d.status+'.';
 }
