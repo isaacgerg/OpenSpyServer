@@ -12,6 +12,7 @@ namespace oss {
 
 struct DeviceInfo {
     std::string name, serial, firmware, library;
+    std::string listedSerial;           ///< the one stock SpyServer gives the directory: the last word of the chip's ID
     std::vector<uint32_t> rates;        ///< samples a second it can deliver
     double minHz = 0, maxHz = 0;        ///< centre frequencies it can be tuned to
     std::vector<float> attSteps;        ///< attenuator settings, dB

@@ -25,6 +25,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/utsname.h>
 #include <thread>
 #include <unistd.h>
 
@@ -33,9 +34,11 @@
 #endif
 
 #include <oss/protocol.h>
+#include "announcer.h"
 #include "blocker.h"
 #include "clientqueue.h"
 #include "device.h"
+#include "directory.h"
 #include "floor.h"
 #include "health.h"
 #include "mux.h"
@@ -119,6 +122,10 @@ struct Options {
     std::string webBind = "0.0.0.0";
     int webPort = -1; // -1 = multiplex HTTP on main port; 0 = disable HTTP; >0 = separate HTTP-only port
     std::string configPath;
+    std::string directoryHost = "directory.api.airspy.com";
+    int directoryPort = 8080;
+    double directorySeconds = 15;       // as often as SpyServer does
+    std::vector<std::string> outside;   // addresses in the home network that pass strangers on
 };
 
 /// How the radio is set. Every change of it starts a new epoch.
@@ -251,6 +258,7 @@ struct Conn {
     // HTTP / SSE state
     bool isSse = false;
     bool httpOnlyPort = false;
+    bool home = true;                // from the home network (directory::isHomeAddress)
 
     // Telemetry
     uint64_t sentBytes = 0, sentBytesAtStatus = 0;
@@ -292,6 +300,14 @@ private:
     bool applySettingsMap(const std::map<std::string, std::string>& kv, std::string& error);
     void loadConfig();
     bool saveConfig();
+    bool applyDirectoryMap(const std::map<std::string, std::string>& kv, std::string& error);
+    std::string directoryJson() const;
+    void updateListing(bool now);
+    bool webAllowed(Conn& c, const web::HttpRequest& req, bool changes);
+    bool mayControl(const Conn& c) const { return c.isSdrClient() && !c.dead && (c.home || listing_.outsideTune); }
+    void chooseController();
+    int outsideCount() const;
+    int outsideLimit() const { return std::min(listing_.outsideMax, opt_.maxClients - 1); }   // one place is kept for home
     void apply(const Tuning& t, const Quality& q);
     uint32_t newEpoch();
     bool startRadio();
@@ -340,6 +356,8 @@ private:
     uint64_t codedBytesWindow_ = 0, samplesWindow_ = 0;
     double bitsPerSample_ = 0, streamBps_ = 0, totalTxMbps_ = 0, encodeMs_ = 0;
     std::deque<web::LogEntry> events_;
+    directory::Settings listing_;
+    std::unique_ptr<directory::Announcer> announcer_;
 };
 
 void Server::recordEvent(const std::string& ip, const std::string& msg)
@@ -461,6 +479,16 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     c->peer = std::string(ip) + ":" + std::to_string(ntohs(a.sin_port));
     c->acceptedAt = monotonicSeconds();
     c->httpOnlyPort = httpOnly;
+    {
+        std::vector<std::string> outside = opt_.outside;
+        if (std::FILE* f = std::fopen("/proc/net/route", "r")) {
+            char text[4096];
+            const size_t n = std::fread(text, 1, sizeof text, f);
+            std::fclose(f);
+            if (const std::string router = directory::defaultGateway({text, n}); !router.empty()) outside.push_back(router);
+        }
+        c->home = directory::isHomeAddress(ip, outside);
+    }
     c->queue.setMaxSamples(maxQueueSamples());
     // Client-speaks-first: wait for the initial 4..12 bytes before classifying protocol.
     conns_.push_back(std::move(c));
@@ -639,6 +667,18 @@ void Server::readFrom(Conn& c)
         return;
     }
 
+    // A SpyServer ping with no Hello before it: how Airspy's directory checks that a server can be reached. It is
+    // answered, and takes no listener's place.
+    static constexpr uint8_t PingHeader[spy::CommandHeaderSize] = {spy::CmdPing, 0, 0, 0, 8, 0, 0, 0};
+    while (c.proto == WireProtocol::Pending && !c.httpOnlyPort && !c.in.empty() &&
+           std::memcmp(c.in.data(), PingHeader, std::min(c.in.size(), sizeof PingHeader)) == 0) {
+        constexpr size_t Whole = sizeof PingHeader + 8;
+        if (c.in.size() < Whole) return;                     // the rest is on its way
+        push(c, spy::encodePong(c.in.data() + sizeof PingHeader, 8, 0));
+        c.in.erase(c.in.begin(), c.in.begin() + long(Whole));
+        flush(c);
+    }
+
     if (c.proto == WireProtocol::Pending) {
         const WireProtocol detected = classifyPrefix(c.in.data(), c.in.size());
         if (detected == WireProtocol::Pending) return;
@@ -669,8 +709,19 @@ void Server::readFrom(Conn& c)
                 logLine("warning", "refused %s: already %d clients", c.peer.c_str(), opt_.maxClients);
                 return;
             }
+            if (!c.home && outsideCount() >= outsideLimit()) {
+                if (detected == WireProtocol::Oss) {
+                    notice(c, "error", "this server has no more places for listeners from outside");
+                    c.closeAfterFlush = true;
+                    flush(c);
+                } else {
+                    c.dead = true;
+                }
+                logLine("warning", "refused %s: already %d clients from outside", c.peer.c_str(), outsideCount());
+                return;
+            }
             c.proto = detected;
-            if (controller_ == 0) controller_ = c.id;
+            if (controller_ == 0 && mayControl(c)) controller_ = c.id;
             logLine("info", "client %s classified as %s%s", c.peer.c_str(),
                     detected == WireProtocol::Oss ? "OpenShannon" : "SpyServer",
                     canControl(c) ? " (controls the radio)" : " (listens only)");
@@ -961,14 +1012,7 @@ void Server::readHttp(Conn& c)
         pushString(c, web::sseHeaders());
         pushString(c, web::sseEvent(web::serializeStateJson(buildSnapshot())));
     } else if (req.method == "POST" && req.path == "/api/settings") {
-        if (opt_.webReadOnly) {
-            pushString(c, web::httpResponse(403, "Forbidden", "application/json", "{\"error\":\"read-only mode\"}"));
-            c.closeAfterFlush = true;
-        } else if (!opt_.webToken.empty() && web::extractAuthToken(req) != opt_.webToken) {
-            pushString(c, web::httpResponse(401, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}",
-                                            "WWW-Authenticate: Bearer\r\n"));
-            c.closeAfterFlush = true;
-        } else {
+        if (webAllowed(c, req, true)) {
             std::map<std::string, std::string> kv;
             std::string err;
             if (!web::parseFlatJsonObject(req.body, kv)) {
@@ -983,15 +1027,26 @@ void Server::readHttp(Conn& c)
             }
             c.closeAfterFlush = true;
         }
-    } else if (req.method == "POST" && req.path == "/api/disconnect") {
-        if (opt_.webReadOnly) {
-            pushString(c, web::httpResponse(403, "Forbidden", "application/json", "{\"error\":\"read-only mode\"}"));
-            c.closeAfterFlush = true;
-        } else if (!opt_.webToken.empty() && web::extractAuthToken(req) != opt_.webToken) {
-            pushString(c, web::httpResponse(401, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}",
-                                            "WWW-Authenticate: Bearer\r\n"));
-            c.closeAfterFlush = true;
+    } else if (req.method == "GET" && req.path == "/api/directory") {
+        if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", directoryJson()));
+        c.closeAfterFlush = true;
+    } else if (req.method == "POST" && req.path == "/api/directory") {
+        const auto type = req.headers.find("content-type");      // a page of another site cannot send JSON here unasked
+        std::map<std::string, std::string> kv;
+        std::string err;
+        if (!webAllowed(c, req, true)) {
+        } else if (type == req.headers.end() || type->second.rfind("application/json", 0) != 0 || !web::parseFlatJsonObject(req.body, kv)) {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"invalid JSON\"}"));
+        } else if (!applyDirectoryMap(kv, err)) {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"" + web::jsonEscape(err) + "\"}"));
         } else {
+            const bool saved = saveConfig();
+            recordEvent(c.peer, std::string("directory listing ") + (listing_.enabled ? "on" : "off") + (saved ? "" : " (save failed)"));
+            pushString(c, web::httpResponse(200, "OK", "application/json", directoryJson()));
+        }
+        c.closeAfterFlush = true;
+    } else if (req.method == "POST" && req.path == "/api/disconnect") {
+        if (webAllowed(c, req, true)) {
             std::map<std::string, std::string> kv;
             uint64_t targetId = 0;
             bool found = false;
@@ -1229,6 +1284,7 @@ void Server::loadConfig()
     std::map<std::string, std::string> kv;
     for (const auto& [k, v] : parseFields(text)) kv[k] = v;
     std::string err;
+    if (std::string why; !applyDirectoryMap(kv, why)) logLine("warning", "could not apply the saved directory listing: %s", why.c_str());
     if (applySettingsMap(kv, err)) {
         logLine("info", "loaded saved settings from %s", opt_.configPath.c_str());
     } else {
@@ -1251,6 +1307,14 @@ bool Server::saveConfig()
         {"fft_size", std::to_string(fftSize_)},
         {"fft_fps", std::to_string(fftFps_)},
         {"allow_control", allowControl_ ? "1" : "0"},
+        {"directory_enabled", listing_.enabled ? "1" : "0"},
+        {"directory_antenna", listing_.antenna},
+        {"directory_location", listing_.location},
+        {"directory_description", listing_.description},
+        {"directory_owner_name", listing_.ownerName},
+        {"directory_owner_email", listing_.ownerEmail},
+        {"directory_outside_max", std::to_string(listing_.outsideMax)},
+        {"directory_outside_tune", listing_.outsideTune ? "1" : "0"},
     };
     const std::string text = encodeFields(f);
     const std::string tmpPath = opt_.configPath + ".tmp";
@@ -1268,6 +1332,94 @@ bool Server::saveConfig()
     }
     logLine("info", "saved settings to %s", opt_.configPath.c_str());
     return true;
+}
+
+/// Takes the directory_* keys that are there; nothing is changed when one of them is wrong.
+bool Server::applyDirectoryMap(const std::map<std::string, std::string>& kv, std::string& error)
+{
+    directory::Settings s = listing_;
+    auto flag = [&](const char* key, bool& out) {
+        const auto it = kv.find(key);
+        if (it == kv.end()) return true;
+        if (it->second == "1" || it->second == "true") out = true;
+        else if (it->second == "0" || it->second == "false") out = false;
+        else { error = std::string("invalid ") + key; return false; }
+        return true;
+    };
+    auto text = [&](const char* key, std::string& out) { if (const auto it = kv.find(key); it != kv.end()) out = directory::cleanText(it->second); };
+    if (!flag("directory_enabled", s.enabled) || !flag("directory_outside_tune", s.outsideTune)) return false;
+    text("directory_antenna", s.antenna);
+    text("directory_location", s.location);
+    text("directory_description", s.description);
+    text("directory_owner_name", s.ownerName);
+    text("directory_owner_email", s.ownerEmail);
+    if (!directory::validLocation(s.location)) { error = "the location must be latitude, longitude in degrees, or empty"; return false; }
+    if (const auto it = kv.find("directory_outside_max"); it != kv.end()) {
+        char* end = nullptr;
+        const long n = std::strtol(it->second.c_str(), &end, 10);
+        if (it->second.empty() || *end || n < 0 || n > 100) { error = "invalid directory_outside_max"; return false; }
+        s.outsideMax = int(n);
+    }
+    if (s == listing_) return true;
+    listing_ = s;
+    bool lost = false;
+    for (auto& c : conns_) if (c->id == controller_ && !mayControl(*c)) lost = true;
+    if (lost) controller_ = 0;
+    chooseController();
+    if (lost) broadcastControlChange();
+    updateListing(true);
+    return true;
+}
+
+void Server::updateListing(bool now)
+{
+    if (!announcer_) return;
+    if (!listing_.enabled) { announcer_->set({}, false); return; }
+    directory::Server v;
+    utsname u{};
+    if (uname(&u) == 0) v.operatingSystem = std::string(u.sysname) + " " + u.release + " " + u.machine;
+    v.deviceSerial = info_.listedSerial;
+    v.maxClients = std::max(0, outsideLimit());
+    v.clients = outsideCount();
+    v.port = opt_.port;
+    v.fullControl = allowControl_ && listing_.outsideTune;
+    v.centreHz = uint32_t(std::clamp(tuning_.centreHz, 0.0, double(UINT32_MAX)));
+    v.minHz = infoKnown_ ? uint32_t(std::max(0.0, info_.minHz)) : 500u;
+    v.maxHz = infoKnown_ ? uint32_t(std::min(double(UINT32_MAX), info_.maxHz)) : 260000000u;
+    v.rate = tuning_.rate;
+    v.bandwidth = uint32_t(double(tuning_.rate) * 0.86);
+    v.fftFps = int(fftFps_);
+    announcer_->set(directory::request(listing_, v, opt_.directoryHost, opt_.directoryPort), now);
+}
+
+std::string Server::directoryJson() const
+{
+    const auto st = announcer_ ? announcer_->status() : directory::Announcer::Status{};
+    auto str = [](const char* key, const std::string& v) { return "\"" + std::string(key) + "\":\"" + web::jsonEscape(v) + "\","; };
+    return "{" + str("directory_antenna", listing_.antenna) + str("directory_location", listing_.location) +
+           str("directory_description", listing_.description) + str("directory_owner_name", listing_.ownerName) +
+           str("directory_owner_email", listing_.ownerEmail) + str("status", st.text) +
+           "\"directory_enabled\":" + (listing_.enabled ? "true" : "false") +
+           ",\"directory_outside_tune\":" + (listing_.outsideTune ? "true" : "false") +
+           ",\"directory_outside_max\":" + std::to_string(listing_.outsideMax) + ",\"max_clients\":" + std::to_string(opt_.maxClients) +
+           ",\"ok\":" + (st.ok ? "true" : "false") + ",\"time\":" + std::to_string(st.unixTime) + ",\"sent\":" + std::to_string(st.sent) + "}";
+}
+
+/// Whether this web request may go on; if not, it has been answered. From outside the home network nothing can be
+/// changed without the token, and the listing's details are not shown.
+bool Server::webAllowed(Conn& c, const web::HttpRequest& req, bool changes)
+{
+    if (changes && opt_.webReadOnly) {
+        pushString(c, web::httpResponse(403, "Forbidden", "application/json", "{\"error\":\"read-only mode\"}"));
+    } else if (!opt_.webToken.empty() && (changes || !c.home) && web::extractAuthToken(req) != opt_.webToken) {
+        pushString(c, web::httpResponse(401, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}", "WWW-Authenticate: Bearer\r\n"));
+    } else if (opt_.webToken.empty() && !c.home) {
+        pushString(c, web::httpResponse(403, "Forbidden", "application/json", "{\"error\":\"only from the home network\"}"));
+    } else {
+        return true;
+    }
+    c.closeAfterFlush = true;
+    return false;
 }
 
 uint32_t Server::newEpoch()
@@ -1570,9 +1722,22 @@ void Server::dropDead()
         it = conns_.erase(it);
         changed = true;
     }
-    if (changed && controller_ == 0) {
+    if (changed) chooseController();
+}
+
+int Server::outsideCount() const
+{
+    int n = 0;
+    for (auto& c : conns_) if (!c->dead && c->isSdrClient() && !c->home) n++;
+    return n;
+}
+
+/// With nobody in control: the client connected longest of those that may have it.
+void Server::chooseController()
+{
+    if (controller_ == 0) {
         for (auto& c : conns_) {
-            if (c->isSdrClient()) {
+            if (mayControl(*c)) {
                 controller_ = c->id;
                 logLine("info", "client %s now controls the radio", c->peer.c_str());
                 if (c->proto == WireProtocol::Oss && c->ossHandshakeDone) sendStateNow(*c);
@@ -1599,6 +1764,9 @@ int Server::run()
     loadConfig();
     newEpoch();
     if (!listenOn()) return 1;
+    announcer_ = std::make_unique<directory::Announcer>(opt_.directoryHost, opt_.directoryPort, opt_.directorySeconds,
+        [](bool ok, const std::string& text) { logLine(ok ? "info" : "warning", "directory listing: %s", text.c_str()); });
+    updateListing(true);
 
     double lastStatus = monotonicSeconds();
     double lastSse = lastStatus;
@@ -1653,6 +1821,7 @@ int Server::run()
                 }
             }
             totalTxMbps_ = totalMbps;
+            updateListing(false);
         }
         if (now - lastSse >= 0.5) {
             lastSse = now;
@@ -1670,6 +1839,7 @@ int Server::run()
         dropDead();
     }
     logLine("info", "stopping");
+    announcer_.reset();
     stopRadio();
     dev_->close();
     for (auto& c : conns_) close(c->fd);
@@ -1703,6 +1873,10 @@ void usage()
         "  --web-readonly       disable live settings mutations via the web UI\n"
         "  --config PATH        load/save Web UI settings across restarts\n"
         "  --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    station details passed on to clients\n"
+        "  --outside ADDRESS    an address in the home network that passes strangers on, such as a relay (may be repeated;\n"
+        "                       the router is known)\n"
+        "  --directory HOST:PORT  --directory-seconds S    where and how often the listing is sent, when it is on\n"
+        "                       (default directory.api.airspy.com:8080, 15); it is turned on in the web page\n"
         "  --version  --help\n",
         Version, DefaultPort);
 }
@@ -1734,6 +1908,14 @@ int main(int argc, char** argv)
         else if (a == "--web-token") o.webToken = value();
         else if (a == "--web-readonly") o.webReadOnly = true;
         else if (a == "--config") o.configPath = value();
+        else if (a == "--outside") o.outside.push_back(value());
+        else if (a == "--directory-seconds") o.directorySeconds = std::atof(value().c_str());
+        else if (a == "--directory") {
+            const std::string v = value();
+            const size_t colon = v.rfind(':');
+            o.directoryHost = v.substr(0, colon);
+            if (colon != std::string::npos) o.directoryPort = std::atoi(v.c_str() + colon + 1);
+        }
         else if (a == "--station") o.station = value();
         else if (a == "--antenna") o.antenna = value();
         else if (a == "--latitude") o.latitude = value();
@@ -1745,7 +1927,8 @@ int main(int argc, char** argv)
             o.quality = *q;
         } else { std::fprintf(stderr, "unknown option %s (see --help)\n", a.c_str()); return 2; }
     }
-    if (o.port < 0 || o.port > 65535 || o.maxClients < 1 || o.bufferSeconds <= 0 || o.settleMs < 0 || o.rate == 0) {
+    if (o.port < 0 || o.port > 65535 || o.maxClients < 1 || o.bufferSeconds <= 0 || o.settleMs < 0 || o.rate == 0 ||
+        o.directoryHost.empty() || o.directoryPort < 1 || o.directoryPort > 65535 || !(o.directorySeconds >= 0.1)) {
         std::fprintf(stderr, "an option has a value that cannot be (see --help)\n");
         return 2;
     }

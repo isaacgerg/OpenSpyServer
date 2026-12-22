@@ -34,6 +34,8 @@ public:
             char s[40];
             std::snprintf(s, sizeof s, "%08X%08X", id.serial_no[0], id.serial_no[1]);
             info_.serial = s;
+            std::snprintf(s, sizeof s, "%08X", id.serial_no[3]);
+            info_.listedSerial = s;
         }
         airspyhf_lib_version_t lib{};
         airspyhf_lib_version(&lib);

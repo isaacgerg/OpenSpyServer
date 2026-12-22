@@ -5,6 +5,7 @@
 #include <random>
 #include "../src/blocker.h"
 #include "../src/clientqueue.h"
+#include "../src/directory.h"
 #include "../src/floor.h"
 #include "../src/mux.h"
 #include "../src/quality.h"
@@ -540,4 +541,49 @@ TEST(webHttpAndJsonParsingWork)
     std::map<std::string, std::string> kv;
     CHECK(oss::web::parseFlatJsonObject(req.body, kv));
     CHECK(kv["centre_hz"] == "7150000" && kv["agc"] == "false" && kv["lna"] == "1");
+}
+
+// ---------------------------------------------------------------- the directory listing
+TEST(directoryRequestIsWhatSpyServerSends)
+{
+    // As captured from spyserver 2.0.1922 with a listener on, but for CurrentClients: addresses are not passed on.
+    oss::directory::Settings s;
+    s.antenna = "Test Antenna"; s.location = "48.858332, 2.294560";
+    oss::directory::Server v;
+    v.operatingSystem = "Linux 6.18.60+rpt-rpi-v8 aarch64"; v.deviceSerial = "30303031";
+    v.maxClients = 2; v.clients = 1; v.fullControl = true;
+    v.centreHz = 100000000; v.maxHz = 1700000000; v.bandwidth = 1270000; v.rate = 1475000;
+    const std::string body =
+        "ServerVersion=2.0.1922\r\nOperatingSystem=Linux 6.18.60+rpt-rpi-v8 aarch64\r\nMaxClients=2\r\nCurrentClientCount=1\r\n"
+        "CurrentClients=\r\nMaxSessionDuration=0\r\nStreamingPort=5555\r\nOwnerName=\r\nOwnerEmail=\r\nAntennaType=Test Antenna\r\n"
+        "AntennaLocation=48.858332, 2.294560\r\nGeneralDescription=\r\nDeviceType=AirspyHF+\r\nDeviceSerial=30303031\r\n"
+        "DeviceResolution=16\r\nFullControlAllowed=Yes\r\nCurrentCenterFrequency=100000000\r\nMinimumFrequency=0\r\n"
+        "MaximumFrequency=1700000000\r\nMaximumDisplayedBandwidth=1270000\r\nDisplayFPS=15\r\nMaximumStreamedBandwidth=1270000\r\n"
+        "MaximumIQSampleRate=1475000\r\n";
+    CHECK(oss::directory::request(s, v, "directory.api.airspy.com", 8080) ==
+          "POST /register HTTP/1.1\r\nHost: directory.api.airspy.com:8080\r\nUser-Agent: SpyServer/2.0\r\n"
+          "Content-Type: application/x-sdr-server-status\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+}
+
+TEST(directoryTextCannotStartANewField)
+{
+    using oss::directory::cleanText;
+    CHECK(cleanText("  Loop\r\nOwnerEmail=x\t ") == "Loop  OwnerEmail=x");
+    CHECK(cleanText(" \n ").empty());
+    CHECK(cleanText(std::string(300, 'a')).size() == 200);
+    CHECK(cleanText(std::string(199, 'a') + "\xC3\xA9") == std::string(199, 'a'));       // a character is not cut in two
+    using oss::directory::validLocation;
+    CHECK(validLocation("") && validLocation("48.858332, 2.294560") && validLocation("-33.9,151.2"));
+    CHECK(!validLocation("91, 0") && !validLocation("0, 181") && !validLocation("Paris") && !validLocation("48.8") && !validLocation("1, 2, 3") && !validLocation("nan, 1"));
+    CHECK(oss::directory::replyStatus("HTTP/1.1 200 OK\r\n") == 200 && oss::directory::replyStatus("hello") == 0);
+}
+
+TEST(homeIsThePrivateNetworkWithoutItsRouter)
+{
+    using oss::directory::isHomeAddress;
+    for (const char* ip : {"127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.20", "169.254.3.4"}) CHECK_MSG(isHomeAddress(ip, {}), "%s", ip);
+    for (const char* ip : {"8.8.8.8", "172.32.0.1", "192.169.1.1", "100.64.0.1", "100.100.1.1", "", "192.168.1", "192.168.1.300"}) CHECK_MSG(!isHomeAddress(ip, {}), "%s", ip);
+    CHECK(!isHomeAddress("192.168.1.1", {"192.168.1.1"}));
+    CHECK(oss::directory::defaultGateway("Iface\tDestination\tGateway \tFlags\nwlan0\t0001A8C0\t00000000\t0001\nwlan0\t00000000\t0101A8C0\t0003\n") == "192.168.1.1");
+    CHECK(oss::directory::defaultGateway("Iface\tDestination\tGateway\n").empty());
 }

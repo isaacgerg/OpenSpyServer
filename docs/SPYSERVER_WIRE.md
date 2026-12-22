@@ -49,3 +49,25 @@ high 16 bits carry the applied digital gain in dB (`gain_db`).
 | `1` | `102` | `6 × N` | Packed 24-bit signed LE IQ pairs |
 | `1` | `103` | `8 × N` | IEEE 754 Float32 IQ pairs |
 | `4` | `301` | `display_pixels` | Uint8 FFT spectrum bins |
+
+## Directory listing (`list_in_directory = 1`)
+
+Observed on 2026-12-22 from stock `spyserver` v2.0.1922 in a network namespace with no way out, with a stand-in for
+the directory's server, and from a real listing by OpenSpyServer on the same day.
+
+* It connects to `directory.api.airspy.com`, TCP port 8080, 2 to 3 seconds after it starts and every 15 seconds from then
+  on, and sends one unencrypted `POST /register` with `User-Agent: SpyServer/2.0` and
+  `Content-Type: application/x-sdr-server-status`. It closes the connection without waiting for the end of the reply.
+* The body is one `Key=value` per line, each ending in CR LF, in this order: `ServerVersion`, `OperatingSystem`,
+  `MaxClients`, `CurrentClientCount`, `CurrentClients`, `MaxSessionDuration`, `StreamingPort`, `OwnerName`,
+  `OwnerEmail`, `AntennaType`, `AntennaLocation`, `GeneralDescription`, `DeviceType`, `DeviceSerial`,
+  `DeviceResolution`, `FullControlAllowed`, `CurrentCenterFrequency`, `MinimumFrequency`, `MaximumFrequency`,
+  `MaximumDisplayedBandwidth`, `DisplayFPS`, `MaximumStreamedBandwidth`, `MaximumIQSampleRate`.
+* The owner, antenna, location and description can all be empty.
+* `CurrentClients` is the listeners' IP addresses, separated by commas. OpenSpyServer always sends it empty.
+* `DeviceSerial` is the last of the four words of the HF+'s chip ID, in hex.
+* `FullControlAllowed` is `Yes` or `No`. `spyserver` was seen to send `Yes`, and the directory reads `No` as false.
+* When a server appears in the list, the directory's server connects to its port and sends a `Ping` (`cmd` 3, 8-byte body)
+  with no `Hello` before it. `spyserver` answers each with a `Pong` whose `sequence` is 0. A server that hangs up instead
+  is tried five times, a second apart, and then listed as unreachable (`"registered": false`).
+* No address of the server is sent. The directory lists the IPv4 address that the request comes from.

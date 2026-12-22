@@ -33,7 +33,7 @@ target_link_libraries(oss PRIVATE oss_warnings)
 set_target_properties(oss PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The server's parts that need no sockets and no radio (tested on their own).
-add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp)
+add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp)
 target_link_libraries(oss_parts PUBLIC oss PRIVATE oss_warnings)
 
 # Cross-platform SpyServer-to-OpenSpyServer bridge (works on Linux, WSL, and Windows).
@@ -50,7 +50,7 @@ if(OSS_BUILD_SERVER)
     find_library(AIRSPYHF_LIBRARY airspyhf)
     add_library(oss_client STATIC src/client.cpp)
     target_link_libraries(oss_client PUBLIC oss PRIVATE oss_warnings)
-    add_executable(openspyserver src/server.cpp src/device_sim.cpp src/health.cpp)
+    add_executable(openspyserver src/server.cpp src/announcer.cpp src/device_sim.cpp src/health.cpp)
     target_link_libraries(openspyserver PRIVATE oss_parts oss oss_warnings Threads::Threads)
     if(AIRSPYHF_INCLUDE_DIR AND AIRSPYHF_LIBRARY)
         message(STATUS "libairspyhf: ${AIRSPYHF_LIBRARY}")

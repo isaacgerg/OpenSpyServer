@@ -4,9 +4,12 @@
 // 0.003 at 7 130 000 Hz, all reduced by the attenuator's setting.
 #include "check.h"
 #include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -724,4 +727,214 @@ TEST(bridgeTranslatesCompressedOssToLocalSpyServerFloat32AndFft)
 
     kill(pid, SIGTERM);
     waitpid(pid, nullptr, 0);
+}
+
+// ---------------------------------------------------------------- the directory listing and listeners from outside
+/// Stands in for Airspy's directory on 127.0.0.1: keeps what it is sent and answers with `status`.
+class StandInDirectory {
+public:
+    explicit StandInDirectory(int status = 200) : status_(status)
+    {
+        fd_ = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t n = sizeof a;
+        if (bind(fd_, reinterpret_cast<sockaddr*>(&a), n) != 0 || listen(fd_, 8) != 0) std::printf("    no stand-in directory\n");
+        getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &n);
+        port_ = ntohs(a.sin_port);
+        thread_ = std::thread([this] { run(); });
+    }
+    ~StandInDirectory() { stop_ = true; thread_.join(); close(fd_); }
+    std::string address() const { return "127.0.0.1:" + std::to_string(port_); }
+    std::vector<std::string> got() { std::lock_guard l(mu_); return got_; }
+    bool waitFor(size_t n, double seconds)
+    {
+        const auto end = steady_clock::now() + duration<double>(seconds);
+        while (got().size() < n) { if (steady_clock::now() > end) return false; std::this_thread::sleep_for(20ms); }
+        return true;
+    }
+
+private:
+    void run()
+    {
+        while (!stop_) {
+            pollfd p{fd_, POLLIN, 0};
+            if (poll(&p, 1, 50) != 1) continue;
+            const int c = accept(fd_, nullptr, nullptr);
+            std::string in;
+            char b[2048];
+            while (in.find("MaximumIQSampleRate=") == std::string::npos || in.substr(in.size() - 2) != "\r\n") {
+                pollfd q{c, POLLIN, 0};
+                if (poll(&q, 1, 1000) != 1) break;
+                const ssize_t n = recv(c, b, sizeof b, 0);
+                if (n <= 0) break;
+                in.append(b, size_t(n));
+            }
+            const std::string reply = "HTTP/1.1 " + std::to_string(status_) + " X\r\nContent-Length: 0\r\n\r\n";
+            if (send(c, reply.data(), reply.size(), MSG_NOSIGNAL) < 0) {}
+            close(c);
+            std::lock_guard l(mu_);
+            got_.push_back(in);
+        }
+    }
+    int status_, fd_ = -1, port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::mutex mu_;
+    std::vector<std::string> got_;
+    std::thread thread_;
+};
+
+static std::string postDirectory(uint16_t port, const std::string& body)
+{
+    return httpExchange(port, "POST /api/directory HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                                  std::to_string(body.size()) + "\r\n\r\n" + body);
+}
+static std::string getDirectory(uint16_t port) { return httpExchange(port, "GET /api/directory HTTP/1.1\r\nHost: localhost\r\n\r\n"); }
+
+/// A SpyServer client coming from `ip` (any 127.x address works on Linux). control: 1 or 0 from its first
+/// ClientSync, -1 when it was turned away.
+struct SpyFrom {
+    int fd = -1, control = -1;
+    SpyFrom(const char* ip, uint16_t port)
+    {
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        inet_pton(AF_INET, ip, &a.sin_addr);
+        if (bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons(port);
+        if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return;
+        uint8_t hello[16];
+        put32Le(hello, 0); put32Le(hello + 4, 8); put32Le(hello + 8, (2u << 24) | 1700u); std::memcpy(hello + 12, "test", 4);
+        if (sendAll(fd, hello, sizeof hello)) control = nextControl();
+    }
+    ~SpyFrom() { if (fd >= 0) close(fd); }
+    int nextControl(int ms = 2000)
+    {
+        uint8_t h[20], body[4096];
+        while (recvExact(fd, h, 20, ms)) {
+            const uint32_t n = get32Le(h + 16);
+            if (n > sizeof body || !recvExact(fd, body, n, ms)) return -1;
+            if ((get32Le(h + 4) & 0xFFFFu) == 1) return int(get32Le(body));
+        }
+        return -1;
+    }
+};
+
+TEST(listingIsOffUntilAskedForThenRepeatsAndIsRemembered)
+{
+    StandInDirectory dir;
+    const std::string cfg = "/tmp/oss_test_directory_" + std::to_string(getpid()) + ".conf";
+    std::remove(cfg.c_str());
+    const std::vector<std::string> args = {"--directory", dir.address(), "--directory-seconds", "0.3", "--config", cfg, "--station", "Secret place", "--antenna", "Not this"};
+    {
+        ServerProcess server(args);
+        std::this_thread::sleep_for(1200ms);
+        CHECK(dir.got().empty());                                       // nothing without being asked
+        CHECK(postDirectory(server.port(), "{\"directory_enabled\":true,\"directory_location\":\"somewhere\"}").find("400") != std::string::npos);
+        CHECK(postDirectory(server.port(), "{\"directory_enabled\":\"true\",\"directory_antenna\":\"Loop\",\"directory_location\":\"48.858, 2.294\"}").find("200 OK") != std::string::npos);
+        CHECK(dir.waitFor(3, 4));
+        const auto got = dir.got();
+        if (!got.empty()) {
+            const std::string& r = got[0];
+            CHECK(r.rfind("POST /register HTTP/1.1\r\n", 0) == 0);
+            CHECK(r.find("\r\nAntennaType=Loop\r\n") != std::string::npos && r.find("\r\nAntennaLocation=48.858, 2.294\r\n") != std::string::npos);
+            CHECK(r.find("\r\nOwnerName=\r\nOwnerEmail=\r\n") != std::string::npos);
+            CHECK(r.find("Secret place") == std::string::npos && r.find("Not this") == std::string::npos);
+            CHECK(r.find("OpenSpyServer") == std::string::npos);
+            CHECK(r.find("\r\nStreamingPort=" + std::to_string(server.port()) + "\r\n") != std::string::npos);
+            CHECK(r.find("\r\nMaxClients=1\r\n") != std::string::npos && r.find("\r\nFullControlAllowed=No\r\n") != std::string::npos);
+        }
+        CHECK(getDirectory(server.port()).find("took the listing (200)") != std::string::npos);
+    }
+    {
+        ServerProcess server(args);                                     // remembered
+        const size_t before = dir.got().size();
+        CHECK(dir.waitFor(before + 1, 4));
+        CHECK(postDirectory(server.port(), "{\"directory_enabled\":false}").find("200 OK") != std::string::npos);
+        std::this_thread::sleep_for(400ms);
+        const size_t after = dir.got().size();
+        std::this_thread::sleep_for(1200ms);
+        CHECK(dir.got().size() == after);                               // off is off
+        CHECK(getDirectory(server.port()).find("\"directory_antenna\":\"Loop\"") != std::string::npos);
+    }
+    std::remove(cfg.c_str());
+}
+
+TEST(aDeadOrUnwillingDirectoryIsReportedAndTheStreamGoesOn)
+{
+    ServerProcess server({"--directory", "127.0.0.1:1", "--directory-seconds", "0.3", "--rate", "192000"});
+    Session s;
+    CHECK(s.open(server.port()));
+    CHECK(s.start({}));
+    CHECK(postDirectory(server.port(), "{\"directory_enabled\":true}").find("200 OK") != std::string::npos);
+    CHECK(s.until([&] { return s.blocks.size() >= 150; }, 6));
+    bool whole = true;
+    for (size_t i = 1; i < s.blocks.size(); i++) if (s.blocks[i].h.flags) whole = false;
+    CHECK(whole);
+    CHECK(getDirectory(server.port()).find("could not be reached") != std::string::npos);
+
+    StandInDirectory unwilling(403);
+    ServerProcess other({"--directory", unwilling.address()});
+    CHECK(postDirectory(other.port(), "{\"directory_enabled\":true}").find("200 OK") != std::string::npos);
+    CHECK(unwilling.waitFor(1, 3));
+    std::this_thread::sleep_for(200ms);
+    CHECK(getDirectory(other.port()).find("turned the listing down (403)") != std::string::npos);
+}
+
+TEST(listenersFromOutsideCannotTuneOrTakeEveryPlace)
+{
+    ServerProcess server({"--outside", "127.0.0.2", "--outside", "127.0.0.3"});
+    SpyFrom stranger("127.0.0.2", server.port());
+    CHECK(stranger.control == 0);                                       // first to come, and still not in control
+    SpyFrom second("127.0.0.3", server.port());
+    CHECK(second.control == -1);                                        // one at a time from outside
+    SpyFrom home("127.0.0.1", server.port());
+    CHECK(home.control == 1);
+    CHECK(postDirectory(server.port(), "{\"directory_outside_max\":100}").find("200 OK") != std::string::npos);
+    SpyFrom third("127.0.0.3", server.port());
+    CHECK(third.control == 0);
+    CHECK(postDirectory(server.port(), "{\"directory_outside_tune\":true}").find("200 OK") != std::string::npos);
+    { SpyFrom fourth("127.0.0.1", server.port()); CHECK(fourth.control == 0); }   // home still has it
+}
+
+TEST(aPlaceIsKeptForHomeAndTheWebPageIsClosedToStrangers)
+{
+    ServerProcess server({"--max-clients", "2", "--outside", "127.0.0.2"});
+    CHECK(postDirectory(server.port(), "{\"directory_outside_max\":50,\"directory_owner_email\":\"a@example.com\"}").find("200 OK") != std::string::npos);
+    SpyFrom one("127.0.0.2", server.port()), two("127.0.0.2", server.port());
+    CHECK(one.control == 0 && two.control == -1);
+    SpyFrom home("127.0.0.1", server.port());
+    CHECK(home.control == 1);
+
+    ServerProcess all({"--outside", "127.0.0.1"});                      // here the web requests themselves are from outside
+    CHECK(getDirectory(all.port()).find("403 Forbidden") != std::string::npos);
+    CHECK(postDirectory(all.port(), "{\"directory_enabled\":true}").find("403 Forbidden") != std::string::npos);
+    const std::string body = "{\"centre_hz\":7150000}";
+    CHECK(httpExchange(all.port(), "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body).find("403 Forbidden") != std::string::npos);
+    // a page of another site can only send plain text without asking first
+    ServerProcess home2;
+    CHECK(httpExchange(home2.port(), "POST /api/directory HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 26\r\n\r\n{\"directory_enabled\":true}").find("400 Bad Request") != std::string::npos);
+}
+
+TEST(aPingWithoutHelloIsAnsweredAndTakesNoPlace)
+{
+    // What Airspy's directory sends to see whether a listed server can be reached, as captured.
+    ServerProcess server({"--outside", "127.0.0.2", "--outside", "127.0.0.3"});
+    const int fd = connectLoopback(server.port());
+    const uint8_t ping[16] = {3, 0, 0, 0, 8, 0, 0, 0, 0x20, 0x8b, 0x75, 0xf8, 0x3a, 0x63, 6, 0};
+    for (uint32_t i = 0; i < 2; i++) {
+        if (i) { CHECK(sendAll(fd, ping, 5)); std::this_thread::sleep_for(50ms); CHECK(sendAll(fd, ping + 5, 11)); }   // in pieces
+        else CHECK(sendAll(fd, ping, sizeof ping));
+        uint8_t reply[28] = {};
+        CHECK(recvExact(fd, reply, sizeof reply));
+        const uint8_t stock[28] = {0x82, 0x07, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0x20, 0x8b, 0x75, 0xf8, 0x3a, 0x63, 6, 0};
+        CHECK(std::memcmp(reply, stock, sizeof stock) == 0);            // the bytes spyserver 2.0.1922 answers with, each time
+    }
+    SpyFrom stranger("127.0.0.2", server.port());                       // the one outside place is still free
+    CHECK(stranger.control == 0);
+    CHECK(httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n").find("200 OK") != std::string::npos);
+    close(fd);
 }

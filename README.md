@@ -216,6 +216,8 @@ on a different `--port`.
     --web-token TOKEN    require Bearer or X-Auth-Token for web control mutations
     --web-readonly       disable live settings changes and disconnects from the web page
     --config PATH        save and reload web UI settings across restarts
+    --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
+    --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on
     --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients
     --device sim         a simulated radio, for testing without hardware
 

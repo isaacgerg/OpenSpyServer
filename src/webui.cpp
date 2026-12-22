@@ -407,6 +407,22 @@ button:disabled{opacity:.5;cursor:not-allowed}
   </form>
   <div class="msg" id="msg"></div>
 </section>
+<section id="dir-panel" style="display:none">
+  <h2>Airspy Directory</h2>
+  <form id="directory" class="form">
+    <label>List this server publicly<select name="directory_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
+    <label>Antenna<input name="directory_antenna" type="text" maxlength="200"></label>
+    <label>Location (lat, long)<input name="directory_location" type="text" placeholder="48.858, 2.294"></label>
+    <label>Description<input name="directory_description" type="text" maxlength="200"></label>
+    <label>Owner name (optional)<input name="directory_owner_name" type="text" maxlength="200" autocomplete="off"></label>
+    <label>Owner e-mail (optional)<input name="directory_owner_email" type="text" maxlength="200" autocomplete="off"></label>
+    <label>Outside listeners at a time<input name="directory_outside_max" type="number" min="0" step="1"></label>
+    <label>Outside listeners may tune<select name="directory_outside_tune"><option value="false">No</option><option value="true">Yes</option></select></label>
+    <button type="submit">Apply</button>
+  </form>
+  <div class="msg" id="dir-status"></div>
+  <div class="msg">Everything typed here is public, and so is this network's internet address. An approximate location is enough.</div>
+</section>
 <section>
   <h2>Activity Log (UTC)</h2>
   <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
@@ -580,6 +596,34 @@ form.addEventListener('submit',async e=>{
     if(r.ok)dirty=false;
   }catch(err){$('msg').textContent='Request failed: '+err;}
 });
+const dform=$('directory');
+let ddirty=false;
+dform.addEventListener('input',()=>ddirty=true);
+function dirHeaders(){
+  const h={'Content-Type':'application/json'}, tok=$('token').value.trim();
+  if(tok)h['Authorization']='Bearer '+tok;
+  return h;
+}
+function renderDirectory(d){
+  $('dir-panel').style.display='';
+  if(!ddirty)for(const el of dform.elements)if(el.name)el.value=String(d[el.name]);
+  dform.elements.directory_outside_max.max=d.max_clients-1;
+  $('dir-status').textContent=!d.directory_enabled?'Not listed.':!d.status?'Sending the listing...':'At '+new Date(d.time*1000).toLocaleTimeString()+': '+d.status+'.';
+}
+async function pollDirectory(){
+  try{const r=await fetch('/api/directory',{headers:dirHeaders()});if(r.ok)renderDirectory(await r.json());}catch(_){}
+}
+dform.addEventListener('submit',async e=>{
+  e.preventDefault();
+  const payload={};
+  for(const el of dform.elements)if(el.name)payload[el.name]=el.value;
+  try{
+    const r=await fetch('/api/directory',{method:'POST',headers:dirHeaders(),body:JSON.stringify(payload)});
+    const d=await r.json();
+    if(r.ok){ddirty=false;renderDirectory(d);}else $('dir-status').textContent='Not applied: '+d.error;
+  }catch(err){$('dir-status').textContent='Request failed: '+err;}
+});
+pollDirectory();setInterval(pollDirectory,3000);
 const es=new EventSource('/events');
 es.onmessage=e=>{try{render(JSON.parse(e.data));}catch(_){}};
 es.onerror=()=>{$('status').textContent='Reconnecting...';$('status').className='badge';};
