@@ -20,6 +20,23 @@ such as port 80. It lists connected OpenShannon and SpyServer clients with their
 and queue depth, plots a 10-minute per-client traffic graph, exposes live radio and FFT controls, and keeps a rolling
 UTC activity log.
 
+## Features
+
+* OpenShannon sends the full band of the radio in 5 to 7 bits per IQ sample on a typical HF band and keeps its full
+  dynamic range. Every block of samples carries its UTC time and the radio settings it was received with.
+* When the network stalls, up to 5 seconds of samples are held for an OpenShannon client (`--buffer-seconds`). If
+  samples are still lost, the client is told which ones.
+* SDR# and other SpyServer clients connect to the same port as OpenShannon clients.
+* The status page shows who is connected, changes the radio settings, and disconnects clients.
+* Clicking an address in the activity log bans it. Its connections are closed and new ones are refused until the ban
+  is removed on the same page. Addresses in the home network cannot be banned.
+* The server can be listed in Airspy's public directory, as with SpyServer's `list_in_directory`. The listing is off by
+  default and is set on the status page.
+* Listeners from outside the home network have their own limit, one at a time by default, and cannot tune the radio
+  unless the owner allows it. One place is always kept for a client at home.
+* Bans, the directory listing and the radio settings are kept across restarts when `--config` is given.
+* `oss-bridge` receives the compressed stream on a PC and passes it to SDR# there as ordinary SpyServer samples.
+
 ## The OpenShannon protocol
 
 Streaming raw complex baseband over Wi-Fi spends most of the link on quantization noise below the RF noise floor of
@@ -211,11 +228,11 @@ on a different `--port`.
     --centre HZ          centre frequency until a client picks one (default 7200000)
     --quality Q          floor:N or bits:N (default floor:6)
     --buffer-seconds S   how much to hold for a slow client before dropping (default 5)
-    --max-clients N      default 4; the first SDR client to connect controls the radio, the rest listen
+    --max-clients N      default 4; the first SDR client allowed to tune controls the radio, the rest listen
     --settle-ms N        samples discarded after a retune while the radio settles (default 100)
     --web-token TOKEN    require Bearer or X-Auth-Token for web control mutations
     --web-readonly       disable live settings changes and disconnects from the web page
-    --config PATH        save and reload web UI settings across restarts
+    --config PATH        save and reload web UI settings and bans across restarts
     --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
     --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on
     --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients
@@ -242,8 +259,9 @@ language.
 
 ## Notes
 
-* There is no password and no encryption. Anyone who can reach the port can listen, and the first client to connect
-  tunes the radio. The server should be kept on a trusted network.
+* There is no password for listening and no encryption. Anyone who can reach the port can listen unless their address
+  is banned, and the first client to connect that is allowed to tune controls the radio. If the port is opened to the
+  internet, the web page should be on its own port (`--web-port`) and that port kept closed to the outside.
 * On the Pi 3 B the server used about two thirds of one core at 768 kS/s and a little over one core at 1.475 MS/s.
 * Supporting another radio means writing one class (`src/device.h`; `src/device_airspyhf.cpp` is the example).
 
