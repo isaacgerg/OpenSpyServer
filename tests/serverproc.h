@@ -50,6 +50,27 @@ public:
         std::remove(logPath_.c_str());
     }
     uint16_t port() const { return uint16_t(port_); }
+    pid_t pid() const { return pid_; }
+    bool alive() const { int status; return pid_ > 0 && waitpid(pid_, &status, WNOHANG) == 0; }
+    /// Memory in use, in MB.
+    double memory() const
+    {
+        std::ifstream f("/proc/" + std::to_string(pid_) + "/status");
+        for (std::string line; std::getline(f, line);) if (line.rfind("VmRSS:", 0) == 0) return std::atof(line.c_str() + 6) / 1024;
+        return 0;
+    }
+    /// Processor time used so far, in seconds.
+    double cpu() const
+    {
+        std::ifstream f("/proc/" + std::to_string(pid_) + "/stat");
+        std::string text((std::istreambuf_iterator<char>(f)), {});
+        std::istringstream in(text.substr(text.rfind(')') + 2));
+        std::string skip;
+        double user = 0, system = 0;
+        for (int i = 0; i < 11; i++) in >> skip;
+        in >> user >> system;
+        return (user + system) / double(sysconf(_SC_CLK_TCK));
+    }
     std::string log() const { std::ifstream f(logPath_); std::stringstream s; s << f.rdbuf(); return s.str(); }
 
 private:

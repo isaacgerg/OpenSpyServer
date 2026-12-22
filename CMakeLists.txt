@@ -83,6 +83,10 @@ if(OSS_BUILD_TESTS)
             OSS_BRIDGE_PATH="$<TARGET_FILE:oss-bridge>")
         add_dependencies(test_server openspyserver oss-bridge)
 
+        oss_test(test_security)
+        target_compile_definitions(test_security PRIVATE OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>")
+        add_dependencies(test_security openspyserver)
+
         oss_test(test_composite oss_client)
         target_compile_definitions(test_composite PRIVATE
             OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>"
