@@ -346,6 +346,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .logrow:last-child{border-bottom:none}
 .logts{color:var(--muted)}
 .logip{color:var(--accent)}
+.canban{cursor:pointer;justify-self:start}
+.canban:hover{text-decoration:underline}
 .btn-sm{padding:3px 8px;font-size:12px;background:#dc2626;border-color:#dc2626}
 .btn-sm:hover:not(:disabled){background:#b91c1c}
 .chartbox{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
@@ -426,6 +428,11 @@ button:disabled{opacity:.5;cursor:not-allowed}
 <section>
   <h2>Activity Log (UTC)</h2>
   <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
+  <div class="msg" id="ban-status">Click an address to ban it. Drag across it to copy it.</div>
+</section>
+<section id="ban-panel" style="display:none">
+  <h2>Banned Addresses</h2>
+  <table><tbody id="bans"></tbody></table>
 </section>
 <script>
 const $=id=>document.getElementById(id);
@@ -433,6 +440,8 @@ const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>
 const form=$('settings');
 let dirty=false, ratesInit=false;
 form.addEventListener('input',()=>dirty=true);
+// The server refuses to ban these.
+const atHome=ip=>!/^\d+\.\d+\.\d+\.\d+$/.test(ip)||/^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|127\.0\.0\.1$)/.test(ip);
 // Redraws a list only when it changed, and never while text in it is selected, so that it can be copied.
 function setList(el,html){
   if(el.drawn===html)return;
@@ -482,7 +491,7 @@ function render(s){
   renderTrafficChart(s.clients||[]);
   const lg=$('log');
   if(s.events&&s.events.length){
-    setList(lg,s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
+    setList(lg,s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip'+(atHome(e.ip)?'':' canban" title="Click to ban')+'">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
   }
 }
 const COLORS=['#22c55e','#3b82f6','#f59e0b','#a855f7','#ec4899','#14b8a6'];
@@ -630,6 +639,32 @@ dform.addEventListener('submit',async e=>{
     if(r.ok){ddirty=false;renderDirectory(d);}else $('dir-status').textContent='Not applied: '+d.error;
   }catch(err){$('dir-status').textContent='Request failed: '+err;}
 });
+function renderBans(d){
+  $('ban-panel').style.display=d.banned.length?'':'none';
+  setList($('bans'),d.banned.map(ip=>'<tr><td>'+esc(ip)+'</td><td><button type="button" class="btn-sm" onclick="setBan(\''+esc(ip)+'\',false)">Remove</button></td></tr>').join(''));
+}
+async function pollBans(){
+  try{const r=await fetch('/api/bans',{headers:dirHeaders()});if(r.ok)renderBans(await r.json());}catch(_){}
+}
+async function setBan(ip,banned){
+  try{
+    const r=await fetch('/api/bans',{method:'POST',headers:dirHeaders(),body:JSON.stringify({ip,banned})});
+    const d=await r.json();
+    $('ban-status').textContent=!r.ok?'Not changed: '+d.error:banned?ip+' is banned. To undo it, use Remove in the list below.':'The ban on '+ip+' is removed.';
+    if(r.ok)renderBans(d);
+  }catch(err){$('ban-status').textContent='Request failed: '+err;}
+}
+// A single click bans. A double click or a drag selects the address to copy it, so the click waits a moment to be sure.
+let banTimer=0;
+$('log').addEventListener('click',e=>{
+  clearTimeout(banTimer);
+  const el=e.target.closest('.canban');
+  if(!el||e.detail>1||!getSelection().isCollapsed)return;
+  const ip=el.textContent;
+  banTimer=setTimeout(()=>setBan(ip,true),400);
+});
+$('log').addEventListener('dblclick',()=>clearTimeout(banTimer));
+pollBans();setInterval(pollBans,3000);
 pollDirectory();setInterval(pollDirectory,3000);
 const es=new EventSource('/events');
 es.onmessage=e=>{try{render(JSON.parse(e.data));}catch(_){}};

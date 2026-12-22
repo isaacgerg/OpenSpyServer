@@ -302,6 +302,8 @@ private:
     bool saveConfig();
     bool applyDirectoryMap(const std::map<std::string, std::string>& kv, std::string& error);
     std::string directoryJson() const;
+    bool setBanned(const std::string& ip, bool banned, std::string& error);
+    std::string bansJson() const;
     void updateListing(bool now);
     bool webAllowed(Conn& c, const web::HttpRequest& req, bool changes);
     bool mayControl(const Conn& c) const { return c.isSdrClient() && !c.dead && (c.home || listing_.outsideTune); }
@@ -357,6 +359,7 @@ private:
     double bitsPerSample_ = 0, streamBps_ = 0, totalTxMbps_ = 0, encodeMs_ = 0;
     std::deque<web::LogEntry> events_;
     directory::Settings listing_;
+    std::vector<std::string> banned_;   // addresses whose connections are closed at once
     std::unique_ptr<directory::Announcer> announcer_;
 };
 
@@ -473,6 +476,11 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof sndBuf);
     char ip[64] = "?";
     inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip);
+    if (std::find(banned_.begin(), banned_.end(), ip) != banned_.end()) {
+        logLine("info", "refused %s: banned", ip);
+        close(fd);
+        return;
+    }
     auto c = std::make_unique<Conn>();
     c->fd = fd;
     c->id = nextId_++;
@@ -1045,6 +1053,26 @@ void Server::readHttp(Conn& c)
             pushString(c, web::httpResponse(200, "OK", "application/json", directoryJson()));
         }
         c.closeAfterFlush = true;
+    } else if (req.method == "GET" && req.path == "/api/bans") {
+        if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", bansJson()));
+        c.closeAfterFlush = true;
+    } else if (req.method == "POST" && req.path == "/api/bans") {
+        const auto type = req.headers.find("content-type");
+        std::map<std::string, std::string> kv;
+        std::string err;
+        if (!webAllowed(c, req, true)) {
+        } else if (type == req.headers.end() || type->second.rfind("application/json", 0) != 0 || !web::parseFlatJsonObject(req.body, kv)) {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"invalid JSON\"}"));
+        } else if (kv["banned"] != "true" && kv["banned"] != "false") {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"banned must be true or false\"}"));
+        } else if (!setBanned(kv["ip"], kv["banned"] == "true", err)) {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"" + web::jsonEscape(err) + "\"}"));
+        } else {
+            const bool saved = saveConfig();
+            recordEvent(c.peer, (kv["banned"] == "true" ? "banned " : "removed the ban on ") + kv["ip"] + (saved ? "" : " (save failed)"));
+            pushString(c, web::httpResponse(200, "OK", "application/json", bansJson()));
+        }
+        c.closeAfterFlush = true;
     } else if (req.method == "POST" && req.path == "/api/disconnect") {
         if (webAllowed(c, req, true)) {
             std::map<std::string, std::string> kv;
@@ -1285,6 +1313,12 @@ void Server::loadConfig()
     for (const auto& [k, v] : parseFields(text)) kv[k] = v;
     std::string err;
     if (std::string why; !applyDirectoryMap(kv, why)) logLine("warning", "could not apply the saved directory listing: %s", why.c_str());
+    for (size_t at = 0; at < kv["banned"].size();) {
+        const std::string& list = kv["banned"];
+        const size_t end = std::min(list.find(',', at), list.size());
+        if (std::string why; !setBanned(list.substr(at, end - at), true, why)) logLine("warning", "could not apply a saved ban: %s", why.c_str());
+        at = end + 1;
+    }
     if (applySettingsMap(kv, err)) {
         logLine("info", "loaded saved settings from %s", opt_.configPath.c_str());
     } else {
@@ -1295,7 +1329,10 @@ void Server::loadConfig()
 bool Server::saveConfig()
 {
     if (opt_.configPath.empty()) return true;
+    std::string banned;
+    for (const auto& ip : banned_) banned += (banned.empty() ? "" : ",") + ip;
     const Fields f = {
+        {"banned", banned},
         {"centre_hz", hzText(tuning_.centreHz)},
         {"rate", std::to_string(tuning_.rate)},
         {"att_db", numberText(tuning_.attDb)},
@@ -1403,6 +1440,31 @@ std::string Server::directoryJson() const
            ",\"directory_outside_tune\":" + (listing_.outsideTune ? "true" : "false") +
            ",\"directory_outside_max\":" + std::to_string(listing_.outsideMax) + ",\"max_clients\":" + std::to_string(opt_.maxClients) +
            ",\"ok\":" + (st.ok ? "true" : "false") + ",\"time\":" + std::to_string(st.unixTime) + ",\"sent\":" + std::to_string(st.sent) + "}";
+}
+
+/// Bans an address or removes the ban. Whoever is connected from a banned address is cut off.
+bool Server::setBanned(const std::string& ip, bool banned, std::string& error)
+{
+    in_addr a{};
+    if (inet_pton(AF_INET, ip.c_str(), &a) != 1) { error = "not an IPv4 address"; return false; }
+    const auto at = std::find(banned_.begin(), banned_.end(), ip);
+    if (!banned) {
+        if (at != banned_.end()) banned_.erase(at);
+        return true;
+    }
+    if (directory::isHomeAddress(ip, opt_.outside)) { error = "an address of the home network cannot be banned"; return false; }
+    if (at != banned_.end()) return true;
+    if (banned_.size() >= 1000) { error = "the ban list is full"; return false; }
+    banned_.push_back(ip);
+    for (auto& c : conns_) if (c->peer.rfind(ip + ":", 0) == 0) c->dead = true;
+    return true;
+}
+
+std::string Server::bansJson() const
+{
+    std::string j;
+    for (const auto& ip : banned_) j += (j.empty() ? "\"" : ",\"") + ip + "\"";
+    return "{\"banned\":[" + j + "]}";
 }
 
 /// Whether this web request may go on; if not, it has been answered. From outside the home network nothing can be

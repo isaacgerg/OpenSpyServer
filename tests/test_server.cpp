@@ -938,3 +938,40 @@ TEST(aPingWithoutHelloIsAnsweredAndTakesNoPlace)
     CHECK(httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n").find("200 OK") != std::string::npos);
     close(fd);
 }
+
+TEST(aBannedAddressIsCutOffRefusedAndRemembered)
+{
+    const std::string cfg = "/tmp/oss_test_bans_" + std::to_string(getpid()) + ".conf";
+    std::remove(cfg.c_str());
+    const std::vector<std::string> args = {"--config", cfg, "--outside", "127.0.0.2", "--outside", "127.0.0.3"};
+    auto post = [](uint16_t port, const std::string& body, const char* type = "application/json") {
+        return httpExchange(port, "POST /api/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: " + std::string(type) +
+                                  "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    };
+    auto list = [](uint16_t port) { return httpExchange(port, "GET /api/bans HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+    {
+        ServerProcess server(args);
+        SpyFrom there("127.0.0.2", server.port());
+        CHECK(there.control == 0);
+        CHECK(post(server.port(), "{\"ip\":\"127.0.0.2\",\"banned\":true}").find("{\"banned\":[\"127.0.0.2\"]}") != std::string::npos);
+        CHECK(there.nextControl(1000) == -1);                           // cut off
+        CHECK(SpyFrom("127.0.0.2", server.port()).control == -1);       // and refused
+        CHECK(SpyFrom("127.0.0.3", server.port()).control == 0);        // another stranger is not
+        CHECK(post(server.port(), "{\"ip\":\"127.0.0.1\",\"banned\":true}").find("400") != std::string::npos);     // home
+        CHECK(post(server.port(), "{\"ip\":\"192.168.1.5\",\"banned\":true}").find("400") != std::string::npos);
+        CHECK(post(server.port(), "{\"ip\":\"nonsense\",\"banned\":true}").find("400") != std::string::npos);
+        CHECK(post(server.port(), "{\"ip\":\"8.8.8.8\",\"banned\":true}", "text/plain").find("400") != std::string::npos);
+        CHECK(post(server.port(), "{\"ip\":\"8.8.8.8\"}").find("400") != std::string::npos);
+    }
+    {
+        ServerProcess server(args);                                     // remembered
+        CHECK(list(server.port()).find("{\"banned\":[\"127.0.0.2\"]}") != std::string::npos);
+        CHECK(SpyFrom("127.0.0.2", server.port()).control == -1);
+        CHECK(post(server.port(), "{\"ip\":\"127.0.0.2\",\"banned\":false}").find("{\"banned\":[]}") != std::string::npos);
+        CHECK(SpyFrom("127.0.0.2", server.port()).control == 0);
+    }
+    ServerProcess all({"--outside", "127.0.0.1"});                      // strangers neither see the list nor change it
+    CHECK(list(all.port()).find("403 Forbidden") != std::string::npos);
+    CHECK(post(all.port(), "{\"ip\":\"8.8.8.8\",\"banned\":true}").find("403 Forbidden") != std::string::npos);
+    std::remove(cfg.c_str());
+}
