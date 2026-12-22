@@ -433,6 +433,13 @@ const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>
 const form=$('settings');
 let dirty=false, ratesInit=false;
 form.addEventListener('input',()=>dirty=true);
+// Redraws a list only when it changed, and never while text in it is selected, so that it can be copied.
+function setList(el,html){
+  if(el.drawn===html)return;
+  const sel=getSelection();
+  if(sel&&!sel.isCollapsed&&(el.contains(sel.anchorNode)||el.contains(sel.focusNode)))return;
+  el.innerHTML=html;el.drawn=html;
+}
 function render(s){
   $('title').textContent=s.server||'OpenSpyServer';
   $('sub').textContent=[s.device||'No device',s.serial?('SN '+s.serial):'',s.station].filter(Boolean).join(' · ');
@@ -470,12 +477,12 @@ function render(s){
   }
   const fmtRate=mbps=>mbps>=1?mbps.toFixed(2)+' Mbps':(mbps*1000).toFixed(0)+' kbps';
   const tb=$('clients');
-  if(!s.clients||!s.clients.length){tb.innerHTML='<tr><td colspan="10" style="color:var(--muted)">No clients connected</td></tr>';}
-  else{tb.innerHTML=s.clients.map(c=>'<tr><td>'+esc(c.peer)+'</td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join('');}
+  if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="10" style="color:var(--muted)">No clients connected</td></tr>');}
+  else{setList(tb,s.clients.map(c=>'<tr><td>'+esc(c.peer)+'</td><td>'+esc(c.protocol)+'</td><td>'+esc(c.name)+'</td><td>'+esc(c.format||'-')+'</td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
   renderTrafficChart(s.clients||[]);
   const lg=$('log');
   if(s.events&&s.events.length){
-    lg.innerHTML=s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join('');
+    setList(lg,s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
   }
 }
 const COLORS=['#22c55e','#3b82f6','#f59e0b','#a855f7','#ec4899','#14b8a6'];
