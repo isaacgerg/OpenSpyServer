@@ -905,7 +905,6 @@ void Server::readSpyServer(Conn& c)
                     sendSpyClientSync(c);
                 }
                 break;
-            case spy::SettingFftDecimation:
             case spy::SettingFftZoom:
                 c.spy.fftDecimation = value;
                 sendSpyClientSync(c);

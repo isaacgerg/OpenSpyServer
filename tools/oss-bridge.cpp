@@ -921,7 +921,6 @@ void Bridge::readLocalSpy(LocalConn& c)
                 if (std::abs(double(value) - up_.centreHz) > 0.5) sendUpstreamSet({{"centre_hz", std::to_string(value)}});
                 else sendSpyClientSync(c);
                 break;
-            case spy::SettingFftDecimation:
             case spy::SettingFftZoom:
                 c.spy.fftDecimation = value;
                 sendSpyClientSync(c);

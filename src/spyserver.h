@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
-// Clean-room SpyServer wire protocol implementation derived strictly from the
-// protocol specification (little-endian TCP framing, control commands, IQ and FFT frames).
+// Clean-room SpyServer wire protocol implementation derived from the observed
+// wire format in docs/SPYSERVER_WIRE.md (little-endian TCP framing, control commands, IQ and FFT frames).
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -32,7 +32,6 @@ enum MessageType : uint32_t {
     MsgInt16Iq    = 101,
     MsgInt24Iq    = 102,
     MsgFloatIq    = 103,
-    MsgDInt4Fft   = 300,
     MsgUint8Fft   = 301,
 };
 
@@ -65,7 +64,6 @@ enum SettingType : uint32_t {
     SettingIqDigitalGain    = 103,
     SettingFftFormat        = 200,
     SettingFftFrequency     = 201,
-    SettingFftDecimation    = 202,
     SettingFftDbOffset      = 203,
     SettingFftDbRange       = 204,
     SettingFftDisplayPixels = 205,
@@ -74,9 +72,7 @@ enum SettingType : uint32_t {
 };
 
 enum DeviceType : uint32_t {
-    DeviceAirspyOne = 1,
     DeviceAirspyHf  = 2,
-    DeviceRtlSdr    = 3,
 };
 
 struct DeviceInfoMsg {
