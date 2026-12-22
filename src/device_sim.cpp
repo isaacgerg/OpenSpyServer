@@ -6,6 +6,8 @@
 // all reduced by the attenuator. Options, after "sim:" and separated by commas:
 //   openfail=N  after it has been opened once (the server does that as it starts), the next N attempts to open fail
 //   overrun=N   every N-th batch of samples, 1000 samples are lost in the "radio" (and reported as lost)
+//   zeros       output all 0+0j samples (no noise, no default carriers)
+//   tone=HZ     add a single -20 dBFS (0.1) carrier at HZ (useful with 'zeros' for calibration checks)
 #include "device.h"
 
 #include <atomic>
@@ -40,6 +42,9 @@ public:
         if (at != std::string::npos) overrunEvery_ = std::atoi(options.c_str() + at + 8);
         const size_t fail = options.find("openfail=");
         if (fail != std::string::npos) openFailures_ = std::atoi(options.c_str() + fail + 9);
+        zeros_ = options.find("zeros") != std::string::npos;
+        const size_t tone = options.find("tone=");
+        if (tone != std::string::npos) { hasTone_ = true; toneHz_ = std::atof(options.c_str() + tone + 5); }
     }
     ~SimDevice() override { close(); }
     bool open(std::string& error) override
@@ -79,14 +84,25 @@ private:
         while (run_) {
             const double centre = centre_;
             const float gain = std::pow(10.0f, -att_.load() / 20);
-            for (auto& v : x) v = cfloat(noise(gen), noise(gen)) * gain;
-            for (const Carrier& c : Carriers) {
-                const double offset = c.hz - centre;
-                if (std::abs(offset) >= rate / 2.0) continue;
-                // its phase at sample n, exactly; then a turn for each sample
-                std::complex<double> p = std::polar(double(c.amplitude * gain), 2 * M_PI * std::fmod(offset * double(n) / rate, 1.0));
-                const std::complex<double> turn = std::polar(1.0, 2 * M_PI * offset / rate);
-                for (auto& v : x) { v += cfloat(float(p.real()), float(p.imag())); p *= turn; }
+            if (zeros_) {
+                std::fill(x.begin(), x.end(), cfloat(0.0f, 0.0f));
+            } else {
+                for (auto& v : x) v = cfloat(noise(gen), noise(gen)) * gain;
+                for (const Carrier& c : Carriers) {
+                    const double offset = c.hz - centre;
+                    if (std::abs(offset) >= rate / 2.0) continue;
+                    std::complex<double> p = std::polar(double(c.amplitude * gain), 2 * M_PI * std::fmod(offset * double(n) / rate, 1.0));
+                    const std::complex<double> turn = std::polar(1.0, 2 * M_PI * offset / rate);
+                    for (auto& v : x) { v += cfloat(float(p.real()), float(p.imag())); p *= turn; }
+                }
+            }
+            if (hasTone_) {
+                const double offset = toneHz_ - centre;
+                if (std::abs(offset) < rate / 2.0) {
+                    std::complex<double> p = std::polar(double(0.1f * gain), 2 * M_PI * std::fmod(offset * double(n) / rate, 1.0));
+                    const std::complex<double> turn = std::polar(1.0, 2 * M_PI * offset / rate);
+                    for (auto& v : x) { v += cfloat(float(p.real()), float(p.imag())); p *= turn; }
+                }
             }
             batches++;
             uint64_t dropped = 0;
@@ -101,6 +117,9 @@ private:
     int overrunEvery_ = 0;
     int openFailures_ = 0;
     bool openedBefore_ = false;
+    bool zeros_ = false;
+    bool hasTone_ = false;
+    double toneHz_ = 0;
     std::atomic<bool> run_{false};
     std::atomic<double> centre_{7'200'000};
     std::atomic<float> att_{0};

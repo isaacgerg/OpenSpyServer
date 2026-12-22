@@ -368,3 +368,56 @@ TEST(bridgeFullPipelinePreservesSimulatedCarrierAndSupportsGuiQuit)
     }
     CHECK(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+
+TEST(simZerosProducesExactZeroIqInOpenShannonAndSpyServer)
+{
+    ServerProcess server({"--rate", "192000", "--centre", "7200000"}, "sim:zeros");
+
+    // OpenShannon v2 client sees exact 0+0j samples
+    oss::Client c;
+    CHECK(c.connect("127.0.0.1", server.port()));
+    CHECK(c.hello({{"name", "zero-check"}, {"proto_min", "1"}, {"proto_max", "2"}, {"streaming", "1"}}));
+    bool gotOssZero = false;
+    for (int i = 0; i < 40 && !gotOssZero; i++) {
+        auto m = c.read(0.2);
+        if (m && m->type == oss::Msg::Iq) {
+            oss::IqHeader h;
+            std::vector<oss::cfloat> x;
+            CHECK(oss::decodeIq(m->payload.data(), m->payload.size(), h, x));
+            bool allZero = !x.empty();
+            for (const auto& s : x) if (s.real() != 0.0f || s.imag() != 0.0f) { allZero = false; break; }
+            CHECK(allZero);
+            gotOssZero = true;
+        }
+    }
+    CHECK(gotOssZero);
+
+    // SpyServer client in Uint8 mode sees all 128 bytes (signed 0)
+    int fd = connectLoopback(server.port());
+    CHECK(fd >= 0);
+    uint32_t devFc = 0, iqFc = 0;
+    CHECK(spyHello(fd, "ZeroSpy", devFc, iqFc));
+    CHECK(spySet(fd, 0, 1));   // IQ only
+    CHECK(spySet(fd, 100, 1)); // Uint8
+    CHECK(spySet(fd, 102, 0)); // Full IQ
+    CHECK(spySet(fd, 1, 1));   // StreamingEnabled = 1
+    bool gotSpyZero = false;
+    const auto end = steady_clock::now() + 3s;
+    while (!gotSpyZero && steady_clock::now() < end) {
+        uint8_t hdr[20];
+        if (!recvExact(fd, hdr, 20, 1000)) break;
+        const uint32_t id = get32(hdr + 4) & 0xFFFFu;
+        const uint32_t st = get32(hdr + 8);
+        const uint32_t sz = get32(hdr + 16);
+        std::vector<uint8_t> body(sz);
+        if (sz && !recvExact(fd, body.data(), sz, 1000)) break;
+        if (st == 1 && id == 100 && sz > 0) {
+            bool all128 = true;
+            for (uint8_t b : body) if (b != 128) { all128 = false; break; }
+            CHECK(all128);
+            gotSpyZero = true;
+        }
+    }
+    CHECK(gotSpyZero);
+    close(fd);
+}
