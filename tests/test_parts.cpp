@@ -419,6 +419,108 @@ TEST(spyServerEncodesDeviceInfoSyncIqAndFft)
     CHECK(fftFrame.size() == oss::spy::MessageHeaderSize + 512);
 }
 
+TEST(spyServerCalibrationIqOrderGainDbFftAndNcoSignAreExact)
+{
+    // Known signal: single +50 kHz carrier at exact -20 dBFS (amp = 0.1) at 768 kS/s
+    constexpr double Rate = 768000.0;
+    constexpr double Fc = 7'200'000.0;
+    constexpr double Offset = +50'000.0;
+    constexpr size_t N = 4096;
+    std::vector<cfloat> x(N);
+    for (size_t i = 0; i < N; i++) {
+        x[i] = std::polar(0.1f, float(2.0 * M_PI * Offset * double(i) / Rate));
+    }
+
+    auto readU32 = [](const uint8_t* p) {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    };
+    auto toneAmp = [](const std::vector<std::complex<double>>& s, double hz, double fs) {
+        std::complex<double> acc = 0;
+        for (size_t i = 0; i < s.size(); i++) {
+            acc += s[i] * std::polar(1.0, -2.0 * M_PI * hz * double(i) / fs);
+        }
+        return std::abs(acc) / double(s.size());
+    };
+
+    // 1. Verify all 4 IQ formats preserve +50 kHz (not -50 kHz!) at -20 dBFS using hi16 gainDb
+    for (uint32_t fmt : {uint32_t(oss::spy::FormatUint8), uint32_t(oss::spy::FormatInt16),
+                         uint32_t(oss::spy::FormatInt24), uint32_t(oss::spy::FormatFloat32)}) {
+        oss::spy::SessionState st;
+        st.streamingMode = oss::spy::ModeIqOnly;
+        st.iqFormat = fmt;
+        st.iqFrequency = uint32_t(Fc);
+        st.iqDecimation = 0;
+        st.iqDigitalGainDb = -1; // auto digital gain
+        // Run twice so autoGainDb settles
+        std::vector<uint8_t> frame;
+        for (int k = 0; k < 10; k++) frame = oss::spy::encodeIqFrame(st, x.data(), x.size(), Fc, uint32_t(Rate));
+        const uint32_t packed = readU32(frame.data() + 4);
+        const uint32_t gainDb = packed >> 16;
+        const double invGain = std::pow(10.0, -double(gainDb) / 20.0);
+        const uint8_t* body = frame.data() + oss::spy::MessageHeaderSize;
+        std::vector<std::complex<double>> dec(N);
+        if (fmt == oss::spy::FormatUint8) {
+            for (size_t i = 0; i < N; i++) dec[i] = {(double(body[2*i]) - 128.0) / 127.0 * invGain, (double(body[2*i+1]) - 128.0) / 127.0 * invGain};
+        } else if (fmt == oss::spy::FormatInt16) {
+            for (size_t i = 0; i < N; i++) {
+                int16_t r = int16_t(uint16_t(body[4*i]) | (uint16_t(body[4*i+1]) << 8));
+                int16_t im = int16_t(uint16_t(body[4*i+2]) | (uint16_t(body[4*i+3]) << 8));
+                dec[i] = {double(r) / 32767.0 * invGain, double(im) / 32767.0 * invGain};
+            }
+        } else if (fmt == oss::spy::FormatInt24) {
+            for (size_t i = 0; i < N; i++) {
+                auto s24 = [](const uint8_t* q) {
+                    int32_t v = int32_t(q[0]) | (int32_t(q[1]) << 8) | (int32_t(q[2]) << 16);
+                    if (v & 0x800000) v |= ~0xFFFFFF;
+                    return v;
+                };
+                dec[i] = {double(s24(body + 6*i)) / 8388607.0 * invGain, double(s24(body + 6*i + 3)) / 8388607.0 * invGain};
+            }
+        } else {
+            for (size_t i = 0; i < N; i++) {
+                float r = 0, im = 0;
+                std::memcpy(&r, body + 8*i, 4); std::memcpy(&im, body + 8*i + 4, 4);
+                dec[i] = {double(r), double(im)};
+            }
+        }
+        const double posAmp = toneAmp(dec, +Offset, Rate);
+        const double negAmp = toneAmp(dec, -Offset, Rate);
+        CHECK_MSG(std::abs(20.0 * std::log10(posAmp / 0.1)) < 0.25, "fmt=%u posAmp=%.5f gainDb=%u", fmt, posAmp, gainDb);
+        CHECK_MSG(negAmp < 0.002, "fmt=%u mirror image=%.5f", fmt, negAmp);
+    }
+
+    // 2. Verify FFT bin position (+50 kHz) and dBFS mapping (-20 dBFS over [-140, 0] -> ~219)
+    oss::spy::SessionState fst;
+    fst.fftDisplayPixels = 1024;
+    fst.fftDbOffset = 0;
+    fst.fftDbRange = 140;
+    const auto fftFrame = oss::spy::encodeFftFrame(fst, x.data(), x.size(), 4096);
+    const uint8_t* px = fftFrame.data() + oss::spy::MessageHeaderSize;
+    size_t peakBin = 0;
+    for (size_t i = 1; i < 1024; i++) if (px[i] > px[peakBin]) peakBin = i;
+    const size_t expectedBin = size_t(std::lround((0.5 + Offset / Rate) * 1024.0));
+    CHECK_MSG(std::abs(long(peakBin) - long(expectedBin)) <= 1, "peakBin=%zu expected=%zu", peakBin, expectedBin);
+    CHECK_MSG(std::abs(int(px[peakBin]) - 219) <= 3, "peakVal=%u expected~219", unsigned(px[peakBin]));
+
+    // 3. Verify subband NCO sign: tuning to Fc + 50 kHz with /16 decimation places carrier at DC (0 Hz)
+    oss::spy::SessionState nco;
+    nco.streamingMode = oss::spy::ModeFftIq;
+    nco.iqFormat = oss::spy::FormatFloat32;
+    nco.iqFrequency = uint32_t(Fc + Offset);
+    nco.iqDecimation = 4; // /16 -> 48 kS/s
+    const auto subFrame = oss::spy::encodeIqFrame(nco, x.data(), x.size(), Fc, uint32_t(Rate));
+    const size_t subN = (subFrame.size() - oss::spy::MessageHeaderSize) / 8;
+    std::vector<std::complex<double>> subDec(subN);
+    for (size_t i = 0; i < subN; i++) {
+        float r = 0, im = 0;
+        std::memcpy(&r, subFrame.data() + oss::spy::MessageHeaderSize + 8*i, 4);
+        std::memcpy(&im, subFrame.data() + oss::spy::MessageHeaderSize + 8*i + 4, 4);
+        subDec[i] = {double(r), double(im)};
+    }
+    const double dcAmp = toneAmp(subDec, 0.0, Rate / 16.0);
+    CHECK_MSG(std::abs(20.0 * std::log10(dcAmp / 0.1)) < 0.25, "subband DC amp=%.5f", dcAmp);
+}
+
 // ---------------------------------------------------------------- Web UI HTTP / JSON helpers
 TEST(webHttpAndJsonParsingWork)
 {
