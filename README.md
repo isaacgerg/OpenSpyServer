@@ -24,8 +24,6 @@ UTC activity log.
 
 * OpenShannon sends the full band of the radio in 5 to 7 bits per IQ sample on a typical HF band and keeps its full
   dynamic range. Every block of samples carries its UTC time and the radio settings it was received with.
-* When the network stalls, up to 5 seconds of samples are held for an OpenShannon client (`--buffer-seconds`). If
-  samples are still lost, the client is told which ones.
 * SDR# and other SpyServer clients connect to the same port as OpenShannon clients.
 * The status page shows who is connected, changes the radio settings, and disconnects clients.
 * Clicking an address in the activity log bans it. Its connections are closed and new ones are refused until the ban
