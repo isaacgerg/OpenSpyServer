@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
-// OpenSpyServer protocol, version 1: message framing, the IQ block header, and the key=value text used by every
+// OpenShannon protocol (versions 1 and 2): message framing, the IQ block header, and the key=value text used by every
 // other message. docs/PROTOCOL.md is the specification and this is the reference implementation.
 #include <cstddef>
 #include <cstdint>

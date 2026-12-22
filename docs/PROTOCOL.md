@@ -1,7 +1,8 @@
-# OpenSpyServer protocol, version 1
+# OpenShannon protocol (versions 1 and 2)
 
-An OpenSpyServer server and its clients exchange all messages over a single TCP connection. The default port is
-5556. All integers and floats are little-endian.
+An OpenSpyServer server and its clients exchange all messages over a single TCP connection using the OpenShannon
+protocol. The default port is 5555 (shared with the clean-room SpyServer interface via client-speaks-first prefix
+detection). All integers and floats are little-endian.
 
 `include/oss/protocol.h` and `include/oss/codec.h` are the reference implementation. They only need the C++ standard
 library, so they can be dropped into a client as they are.
@@ -10,13 +11,13 @@ library, so they can be dropped into a client as they are.
 
 Every message in either direction is an 8-byte header followed by a payload.
 
-| Offset | Size | Field                                         |
-|-------:|-----:|-----------------------------------------------|
-| 0      | 1    | `'O'` (0x4F)                                  |
-| 1      | 1    | `'S'` (0x53)                                  |
-| 2      | 1    | Message type                                  |
-| 3      | 1    | Reserved. Sent as 0, ignored on receive       |
-| 4      | 4    | Payload length in bytes (max 4 MiB = 4194304) |
+| Offset | Size | Field                                                                 |
+|-------:|-----:|-----------------------------------------------------------------------|
+| 0      | 1    | `'O'` (0x4F)                                                          |
+| 1      | 1    | `'S'` (0x53)                                                          |
+| 2      | 1    | Message type                                                          |
+| 3      | 1    | Flags (`0` in v1; bit 0 = `MsgFlagHasTlv` when `CapTlv` is negotiated) |
+| 4      | 4    | Payload length in bytes (max 4 MiB = 4194304)                         |
 
 If a header does not start with `OS`, or its length is over the maximum, the other end is not speaking this protocol
 and the connection must be closed.
@@ -29,20 +30,37 @@ and the connection must be closed.
 | 4    | Status  | server  | Text. Stream and machine health, once a second      |
 | 5    | Notice  | server  | Text. A message meant to be shown to the user       |
 | 6    | Dropped | server  | Binary. Which samples were skipped for this client  |
-| 16   | Set     | client  | Text. Settings to change                            |
+| 7    | Pong    | server  | Binary. Echoes a client Ping payload (`CapPing`)    |
+| 16   | Set     | client  | Text. Settings to change (also valid opening frame for v1 clients) |
+| 17   | Hello   | client  | Text. Opening handshake with `proto_min`, `proto_max`, and `caps` (v2+) |
+| 18   | Ping    | client  | Binary. Optional 8-byte timestamp probe (`CapPing`) |
 
 A receiver must ignore message types it does not recognize and keys it does not recognize in text messages, because
-that is how the protocol will grow.
+that is how the protocol grows.
 
 Text payloads are UTF-8, one `key=value` per line, each line ending in `\n`. Keys are lower-case letters, digits and
 underscores. The value is everything after the first `=` up to the end of the line.
 
 ## Session flow
 
-1. The client connects. The server sends **Info** and then **State**.
-2. The client sends **Set** whenever it wants to change something. `streaming=1` starts the samples.
-3. While streaming, the client receives **Iq** blocks, a **State** before the first block of each new epoch,
+1. The client connects and speaks first: v2 clients send **Hello** (with `name`, `proto_min`, `proto_max`, and hex
+   `caps` bitmask); v1 clients send **Set** (for example `name=client`).
+2. The server resolves the negotiated version (`proto=1` if `proto_max` is omitted, otherwise `min(client_max,
+   server_max)` and `active_caps = client_caps & server_caps`) and replies with **Info** and then **State**. If the
+   client and server version ranges do not overlap, the server sends an error **Notice** and closes the connection.
+3. The client sends **Set** whenever it wants to change something. `streaming=1` starts the samples.
+4. While streaming, the client receives **Iq** blocks, a **State** before the first block of each new epoch,
    a **Status** every second, and **Dropped** or **Notice** when there is something to report.
+
+### Capability bits (`caps`)
+
+| Bit | Mask   | Name          | Meaning                                             |
+|----:|--------|---------------|-----------------------------------------------------|
+| 0   | `0x01` | `CapTlv`      | Header byte 3 `flags` and TLV extension prefix      |
+| 1   | `0x02` | `CapFft`      | Server-side spectrum stream (reserved)              |
+| 2   | `0x04` | `CapMultiDdc` | Per-client virtual channel ID in `IqHeader` bytes 43..44 |
+| 3   | `0x08` | `CapPing`     | `Ping` (18) / `Pong` (7) keepalive and RTT probe    |
+| 4   | `0x10` | `CapCodecV2`  | Future IQ sub-codec selector in `IqHeader` byte 45  |
 
 The first client to connect controls the radio (its State has `control=1`). Other clients receive the same blocks
 but cannot change the radio; if they try, they get a warning Notice. When the controlling client disconnects,
