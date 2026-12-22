@@ -379,6 +379,60 @@ TEST(everyPlaceTakenIsSaidOrClosed)
     CHECK(spy.read(2, SIZE_MAX, &closed).empty() && closed);
 }
 
+TEST(oneOutsideAddressGetsTwoPlaces)
+{
+    ServerProcess server(with(Strangers, {"--max-clients", "8"}));
+    const std::string j = "Host: localhost\r\nContent-Type: application/json\r\n";
+    CHECK(has(http(server.port(), post("/api/directory", "{\"directory_outside_max\":5}", j)), "200 OK"));
+    Peer a(server.port(), "127.0.0.2"), b(server.port(), "127.0.0.2"), other(server.port(), "127.0.0.3");
+    for (Peer* p : {&a, &b}) { p->send(hello()); CHECK(p->read(2, 20).size() == 20); }
+    bool closed = false;
+    Peer c(server.port(), "127.0.0.2");
+    c.send(hello());
+    CHECK(c.read(2, SIZE_MAX, &closed).empty() && closed);
+    Peer d(server.port(), "127.0.0.2");
+    d.send(ossMessage(OssHello, "name=x\n"));
+    CHECK(has(d.read(2, SIZE_MAX, &closed), "as many listeners as it may") && closed);
+    other.send(hello());
+    CHECK(other.read(2, 20).size() == 20);
+    std::vector<Peer> home;
+    for (int i = 0; i < 4; i++) { home.emplace_back(server.port()); home.back().send(hello()); CHECK(home.back().read(2, 20).size() == 20); }
+}
+
+TEST(strangersRetuneOnlySoOften)
+{
+    const std::string cfg = "/tmp/oss_test_retune_" + std::to_string(getpid()) + ".conf";
+    const std::string j = "Host: localhost\r\nContent-Type: application/json\r\n";
+    auto count = [](const std::string& s) { int n = 0; for (size_t at = 0; (at = s.find("radio set to", at)) != std::string::npos; at++) n++; return n; };
+    {
+        ServerProcess server(with(Strangers, {"--config", cfg}));
+        CHECK(has(http(server.port(), get("/api/directory")), "\"directory_outside_tunes_per_sec\":5,"));
+        CHECK(has(http(server.port(), post("/api/directory", "{\"directory_outside_tune\":true}", j)), "200 OK"));
+        auto drag = [&](const char* from) {                              // 60 steps in about 1.2 s
+            Peer p(server.port(), from);
+            p.send(hello());
+            p.read(0.2);
+            const int before = count(server.log());
+            for (uint32_t i = 1; i <= 60; i++) { p.send(set(101, 7000000 + 1000 * i)); std::this_thread::sleep_for(20ms); }
+            std::this_thread::sleep_for(600ms);
+            CHECK(has(http(server.port(), get("/api/state")), "\"centre_hz\":7060000"));      // it ends where it was let go
+            return count(server.log()) - before;
+        };
+        const int five = drag("127.0.0.2");
+        CHECK_MSG(five >= 5 && five <= 11, "%d", five);
+        CHECK(has(http(server.port(), post("/api/directory", "{\"directory_outside_tunes_per_sec\":20}", j)), "200 OK"));
+        const int twenty = drag("127.0.0.2");
+        CHECK_MSG(twenty > 11 && twenty <= 38, "%d", twenty);
+        const int home = drag("127.0.0.1");
+        CHECK_MSG(home >= 59, "%d", home);                               // no limit at home
+        for (const char* bad : {"-1", "0.01", "101", "\"x\"", "\"\""}) CHECK_MSG(has(http(server.port(), post("/api/directory", std::string("{\"directory_outside_tunes_per_sec\":") + bad + "}", j)), "400 Bad"), "%s", bad);
+    }
+    ServerProcess again({"--config", cfg});
+    CHECK(has(http(again.port(), get("/api/directory")), "\"directory_outside_tunes_per_sec\":20,"));      // kept
+    std::remove(cfg.c_str());
+    std::remove((cfg + ".usage").c_str());
+}
+
 TEST(brokenOpeningsAreClosed)
 {
     ServerProcess server;

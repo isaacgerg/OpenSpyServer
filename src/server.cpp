@@ -20,6 +20,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <map>
+#include <optional>
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -60,6 +61,7 @@ constexpr int MaxOutsideHttpConns = 8;
 constexpr double HttpTimeoutSec = 10.0;        // for a request and its answer
 constexpr double StalledPageSec = 30.0;        // an open page that takes nothing
 constexpr int MaxWaitingConns = 64;            // connections that are no listener's: from outside, and as many from home
+constexpr int MaxListenersPerAddress = 2;      // from one outside address
 constexpr int MaxWaitingPerAddress = 8;        //     and from one outside address
 constexpr size_t MaxReplyBytes = 2u << 20;     // answers waiting for a client that does not read them
 constexpr double CommandsPerSec = 200, CommandBurst = 400;     // far more than a program sends while its user drags the tuning
@@ -340,7 +342,11 @@ private:
     bool webAllowed(Conn& c, const web::HttpRequest& req, bool changes);
     bool mayControl(const Conn& c) const { return c.isSdrClient() && !c.dead && (c.home || listing_.outsideTune); }
     void chooseController();
-    int outsideCount() const;
+    int outsideCount(const std::string& address = {}) const;
+    Tuning wantedTuning(const Conn& c) const { return held_ && held_->id == c.id ? held_->tuning : tuning_; }
+    Quality wantedQuality(const Conn& c) const { return held_ && held_->id == c.id ? held_->quality : pipeline_->quality(); }
+    void askTuning(const Conn& c, const Tuning& t, const Quality& q);
+    void applyHeld(double now);
     int outsideLimit() const { return std::min(listing_.outsideMax, opt_.maxClients - 1); }   // one place is kept for home
     void apply(const Tuning& t, const Quality& q);
     uint32_t newEpoch();
@@ -394,6 +400,9 @@ private:
     double bitsPerSample_ = 0, streamBps_ = 0, totalTxMbps_ = 0, encodeMs_ = 0;
     std::deque<web::LogEntry> events_;
     directory::Settings listing_;
+    struct Held { uint64_t id; Tuning tuning; Quality quality; };
+    std::optional<Held> held_;          // what the client in control asked for last, when it asks too often
+    double outsideTuneAt_ = 0;          // when a client from outside may change the radio again
     std::vector<std::string> banned_;   // addresses whose connections are closed at once
     DayBudget budget_;
     std::string usageSaved_;            // what the usage file holds
@@ -839,15 +848,17 @@ void Server::readFrom(Conn& c)
                 logLine("warning", "refused %s: already %d clients", c.peer.c_str(), opt_.maxClients);
                 return;
             }
-            if (!c.home && outsideCount() >= outsideLimit()) {
+            const bool sameFull = !c.home && outsideCount(c.address()) >= MaxListenersPerAddress;
+            if (sameFull || (!c.home && outsideCount() >= outsideLimit())) {
                 if (detected == WireProtocol::Oss) {
-                    notice(c, "error", "this server has no more places for listeners from outside");
+                    notice(c, "error", sameFull ? "your address already has as many listeners as it may" : "this server has no more places for listeners from outside");
                     c.closeAfterFlush = true;
                     flush(c);
                 } else {
                     c.dead = true;
                 }
-                logLine("warning", "refused %s: already %d clients from outside", c.peer.c_str(), outsideCount());
+                logLine("warning", "refused %s: already %d clients from %s", c.peer.c_str(), sameFull ? MaxListenersPerAddress : outsideCount(),
+                        sameFull ? "its address" : "outside");
                 return;
             }
             if (detected == WireProtocol::Oss && !c.home && budget_.spent(c.address()) && budget_.wide(tuning_.rate)) {
@@ -1020,12 +1031,12 @@ void Server::readSpyServer(Conn& c)
                 if (canControl(c) && infoKnown_ && !info_.attSteps.empty()) {
                     const size_t maxIdx = info_.attSteps.size() - 1;
                     const size_t idx = std::min<size_t>(value, maxIdx);
-                    Tuning t = tuning_;
+                    Tuning t = wantedTuning(c);
                     t.attDb = info_.attSteps[maxIdx - idx];
                     t.agc = false;
                     logLine("info", "SpyServer %s gain=%u (att %g dB)", c.peer.c_str(), value, double(t.attDb));
                     recordEvent(c.peer, "set gain " + std::to_string(value) + " (att " + numberText(t.attDb) + " dB)");
-                    apply(t, pipeline_->quality());
+                    askTuning(c, t, wantedQuality(c));
                 } else {
                     sendSpyClientSync(c);
                 }
@@ -1043,15 +1054,15 @@ void Server::readSpyServer(Conn& c)
             case spy::SettingIqFrequency: {
                 c.spy.iqFrequency = value;
                 const double halfUsable = double(tuning_.rate) * 0.45;
-                const bool inCurrentBand = std::abs(double(value) - tuning_.centreHz) <= halfUsable;
+                const bool inCurrentBand = std::abs(double(value) - wantedTuning(c).centreHz) <= halfUsable;
                 const bool subbandMode = (c.spy.iqDecimation > 0) || (c.spy.streamingMode == spy::ModeFftIq);
                 if (canControl(c) && (!subbandMode || !inCurrentBand)) {
                     const double lo = infoKnown_ ? info_.minHz : 0.0;
                     const double hi = infoKnown_ ? info_.maxHz : 1e12;
                     if (double(value) >= lo && double(value) <= hi && value > 0) {
-                        Tuning t = tuning_;
+                        Tuning t = wantedTuning(c);
                         t.centreHz = double(value);
-                        apply(t, pipeline_->quality());
+                        askTuning(c, t, wantedQuality(c));
                     } else {
                         sendSpyClientSync(c);
                     }
@@ -1086,10 +1097,10 @@ void Server::readSpyServer(Conn& c)
                     const double lo = infoKnown_ ? info_.minHz : 0.0;
                     const double hi = infoKnown_ ? info_.maxHz : 1e12;
                     if (double(value) >= lo && double(value) <= hi && value > 0 &&
-                        std::abs(double(value) - tuning_.centreHz) > 0.5) {
-                        Tuning t = tuning_;
+                        std::abs(double(value) - wantedTuning(c).centreHz) > 0.5) {
+                        Tuning t = wantedTuning(c);
                         t.centreHz = double(value);
-                        apply(t, pipeline_->quality());
+                        askTuning(c, t, wantedQuality(c));
                     } else {
                         sendSpyClientSync(c);
                     }
@@ -1458,6 +1469,7 @@ bool Server::applySettingsMap(const std::map<std::string, std::string>& kv, std:
     const bool controlChanged = newAllowControl != allowControl_;
     allowControl_ = newAllowControl;
 
+    held_.reset();
     apply(t, q);
     if (codingChanged && t == tuning_ && q == pipeline_->quality()) {
         for (auto& c : conns_) sendStateNow(*c);
@@ -1525,6 +1537,7 @@ bool Server::saveConfig()
         {"directory_owner_email", listing_.ownerEmail},
         {"directory_outside_max", std::to_string(listing_.outsideMax)},
         {"directory_outside_tune", listing_.outsideTune ? "1" : "0"},
+        {"directory_outside_tunes_per_sec", numberText(listing_.outsideTunesPerSec)},
     };
     const std::string text = encodeFields(f);
     const std::string tmpPath = opt_.configPath + ".tmp";
@@ -1570,6 +1583,12 @@ bool Server::applyDirectoryMap(const std::map<std::string, std::string>& kv, std
         if (it->second.empty() || *end || n < 0 || n > 100) { error = "invalid directory_outside_max"; return false; }
         s.outsideMax = int(n);
     }
+    if (const auto it = kv.find("directory_outside_tunes_per_sec"); it != kv.end()) {
+        char* end = nullptr;
+        const double n = std::strtod(it->second.c_str(), &end);
+        if (it->second.empty() || *end || !(n == 0 || (n >= 0.1 && n <= 100))) { error = "retunes per second must be 0.1 to 100, or 0 for no limit"; return false; }
+        s.outsideTunesPerSec = n;
+    }
     if (s == listing_) return true;
     listing_ = s;
     bool lost = false;
@@ -1611,6 +1630,7 @@ std::string Server::directoryJson() const
            str("directory_owner_email", listing_.ownerEmail) + str("status", st.text) +
            "\"directory_enabled\":" + (listing_.enabled ? "true" : "false") +
            ",\"directory_outside_tune\":" + (listing_.outsideTune ? "true" : "false") +
+           ",\"directory_outside_tunes_per_sec\":" + numberText(listing_.outsideTunesPerSec) +
            ",\"directory_outside_max\":" + std::to_string(listing_.outsideMax) + ",\"max_clients\":" + std::to_string(opt_.maxClients) +
            ",\"ok\":" + (st.ok ? "true" : "false") + ",\"time\":" + std::to_string(st.unixTime) + ",\"sent\":" + std::to_string(st.sent) + "}";
 }
@@ -1741,8 +1761,8 @@ void Server::handleSet(Conn& c, const Fields& f)
 {
     if (auto* v = find(f, "name")) { c.name = plainText(v->substr(0, 64)); budget_.seen(c.address(), c.name, !c.home, std::time(nullptr)); logLine("info", "client %s is '%s'", c.peer.c_str(), c.name.c_str()); }
 
-    Tuning t = tuning_;
-    Quality q = pipeline_->quality();
+    Tuning t = wantedTuning(c);
+    Quality q = wantedQuality(c);
     bool asked = false;
     for (const char* key : {"centre_hz", "rate", "att_db", "agc", "lna", "quality", "coding"}) if (find(f, key)) asked = true;
     if (asked && !canControl(c)) {
@@ -1796,7 +1816,7 @@ void Server::handleSet(Conn& c, const Fields& f)
             else notice(c, "warning", "coding is auto, samples or transform, not " + *s);
             if (pipeline_->coding() != was && t == tuning_ && q == pipeline_->quality()) for (auto& other : conns_) sendStateNow(*other);
         }
-        apply(t, q);
+        askTuning(c, t, q);
     }
     if (auto* v = find(f, "streaming")) {
         const bool want = *v == "1";
@@ -1806,6 +1826,28 @@ void Server::handleSet(Conn& c, const Fields& f)
             recordEvent(c.peer, want ? "started OpenShannon stream" : "stopped OpenShannon stream");
         }
     }
+}
+
+/// Changes the radio as a client asks. One from outside may do so only so many times a second: what it asked for last
+/// is kept, and applied when its time comes, so that dragging the tuning still ends where it was let go.
+void Server::askTuning(const Conn& c, const Tuning& t, const Quality& q)
+{
+    held_.reset();
+    const double now = monotonicSeconds();
+    const bool limited = !c.home && listing_.outsideTunesPerSec > 0 && !(t == tuning_ && q == pipeline_->quality());
+    if (limited && now < outsideTuneAt_) { held_ = Held{c.id, t, q}; return; }
+    if (limited) outsideTuneAt_ = now + 1.0 / listing_.outsideTunesPerSec;
+    apply(t, q);
+}
+
+void Server::applyHeld(double now)
+{
+    if (!held_ || now < outsideTuneAt_) return;
+    const Held h = *held_;
+    held_.reset();
+    if (!allowControl_ || controller_ != h.id) return;                   // it has left, or lost control
+    if (listing_.outsideTunesPerSec > 0) outsideTuneAt_ = now + 1.0 / listing_.outsideTunesPerSec;
+    apply(h.tuning, h.quality);
 }
 
 void Server::apply(const Tuning& t, const Quality& q)
@@ -2062,10 +2104,11 @@ void Server::dropDead()
     if (changed) chooseController();
 }
 
-int Server::outsideCount() const
+/// Listeners from outside: all of them, or those from one address.
+int Server::outsideCount(const std::string& address) const
 {
     int n = 0;
-    for (auto& c : conns_) if (!c->dead && c->isSdrClient() && !c->home) n++;
+    for (auto& c : conns_) if (!c->dead && c->isSdrClient() && !c->home && (address.empty() || c->address() == address)) n++;
     return n;
 }
 
@@ -2138,6 +2181,7 @@ int Server::run()
         }
         const double now = monotonicSeconds();
         closeIdle(now);
+        applyHeld(now);
         dropDead();
         manageRadio();
         if (now - lastStatus >= 1.0) {

@@ -15,6 +15,7 @@ struct Settings {
     std::string antenna, location, description, ownerName, ownerEmail;   ///< location: "latitude, longitude"
     int outsideMax = 1;          ///< listeners from outside the home network at a time
     bool outsideTune = false;    ///< whether they may tune the radio
+    double outsideTunesPerSec = 5;   ///< and how many times a second; 0: as often as they like
     bool operator==(const Settings&) const = default;
 };
 

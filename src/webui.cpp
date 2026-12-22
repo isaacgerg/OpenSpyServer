@@ -448,6 +448,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
     <label>Owner e-mail (optional)<input name="directory_owner_email" type="text" maxlength="200" autocomplete="off"></label>
     <label>Outside listeners at a time<input name="directory_outside_max" type="number" min="0" step="1"></label>
     <label>Outside listeners may tune<select name="directory_outside_tune"><option value="false">No</option><option value="true">Yes</option></select></label>
+    <label>Outside retunes per second<input name="directory_outside_tunes_per_sec" type="number" min="0" max="100" step="any" title="0 = no limit"></label>
     <button type="submit">Apply</button>
   </form>
   <div class="msg" id="dir-status"></div>

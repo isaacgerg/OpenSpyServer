@@ -71,8 +71,9 @@ These settings take effect while clients are listening. Client Control decides w
 
 <img src="docs/img/webui-directory.png" alt="Airspy Directory panel with the listing switched on, an antenna, a location, a description and the limits for outside listeners" width="800">
 
-This panel puts the server in Airspy's public directory and sets how many listeners from outside may connect at a time
-and whether they may tune. The line below the fields gives the directory's last answer.
+This panel puts the server in Airspy's public directory and sets how many listeners from outside may connect at a time,
+whether they may tune, and how many times a second they may retune (default 5; 0 = no limit). One outside address may
+hold at most two places. The line below the fields gives the directory's last answer.
 
 ## The OpenShannon protocol
 
