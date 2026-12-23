@@ -35,7 +35,8 @@ may be errors in it.
   the status page.
 * An outside client that connects and takes no stream is disconnected after two minutes (`--idle-seconds`).
 * The server disconnects clients that send commands too fast or do not read its replies, and limits how many
-  connections an outside address can hold open.
+  connections an outside address can hold open. An outside address that was disconnected for flooding has to wait 10
+  seconds before it can connect again.
 * The status page refuses requests that come from other websites. A browser outside the home network does not see the
   addresses of the listeners or the activity log, and cannot change anything unless it has the token set with
   `--web-token`.
@@ -113,8 +114,9 @@ table still works. `deploy/get-locations.sh` fetches the free city database of [
 
 This panel puts the server in Airspy's public directory and sets how many listeners from outside may connect at a time,
 whether they may tune, and how many times a second they may retune (default 5; 0 = no limit). The location is latitude
-and longitude in degrees, with south and west negative, and the panel shows how it reads it. One outside address may
-hold at most two places. The line below the fields gives the directory's last answer.
+and longitude in degrees, with south and west negative, and the panel shows how it reads it. At most two listeners can
+connect from the same outside address at once. The line below the form shows whether Airspy's directory accepted the
+last listing update, and the error if it did not.
 
 ## The OpenShannon protocol
 

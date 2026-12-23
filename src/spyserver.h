@@ -101,6 +101,7 @@ struct ClientSyncMsg {
     uint32_t minFftCentre = 0;
     uint32_t maxFftCentre = 0;
     uint32_t flags = 1;
+    bool operator==(const ClientSyncMsg&) const = default;
 };
 
 struct Command {

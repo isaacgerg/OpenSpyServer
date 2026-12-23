@@ -175,6 +175,69 @@ TEST(silentConnectionsDoNotShutOthersOut)
     CHECK(server.alive());
 }
 
+/// How many ClientSync messages are in what a client was sent.
+static int syncs(const std::string& s)
+{
+    auto u32 = [&](size_t at) { uint32_t v = 0; for (int i = 3; i >= 0; i--) v = v << 8 | uint8_t(s[at + size_t(i)]); return v; };
+    int n = 0;
+    for (size_t at = 0; at + 20 <= s.size(); at += 20 + u32(at + 16)) if ((u32(at + 4) & 0xffff) == 1) n++;
+    return n;
+}
+
+TEST(theSameRequestAgainGetsNoSecondAnswer)
+{
+    ServerProcess server(Strangers);                                     // strangers may not tune the radio
+    Peer p(server.port(), "127.0.0.2");
+    p.send(hello());
+    CHECK(syncs(p.read(0.5)) == 1);
+    for (uint32_t setting : {101u, 201u, 102u, 2u}) {
+        const uint32_t v = setting > 100 && setting != 102 ? 7016100 : 3;
+        p.send(set(setting, v));
+        CHECK_MSG(syncs(p.read(0.3)) == 1, "setting %u", setting);       // the first is answered, also when it is refused
+        p.send(set(setting, v) + set(setting, v) + set(setting, v));
+        CHECK_MSG(syncs(p.read(0.3)) == 0, "setting %u", setting);
+    }
+    p.send(set(101, 7016050));
+    CHECK(syncs(p.read(0.3)) == 1);                                      // another frequency is news
+    p.send(command(1, le(101)) + command(1, le(101)));
+    CHECK(syncs(p.read(0.3)) == 2);                                      // and a question always gets its answer
+    // A client that sends its frequency again on every answer stays connected.
+    Peer echo(server.port(), "127.0.0.1");
+    echo.send(hello() + set(101, 7016100));
+    bool closed = false;
+    int answers = 0;
+    for (int i = 0; i < 100 && !closed; i++) {
+        const int n = syncs(echo.read(0.02, SIZE_MAX, &closed));
+        answers += n;
+        for (int k = 0; k < 3 * n; k++) echo.send(set(101, 7016100));
+    }
+    CHECK(!closed);
+    CHECK_MSG(answers < 10, "%d answers", answers);
+}
+
+TEST(whoeverFloodsWaitsBeforeComingBack)
+{
+    ServerProcess server(Strangers);
+    std::string turns;
+    for (uint32_t i = 0; i < 1000; i++) turns += set(101, 7000000 + i);
+    auto cutOff = [&](const char* from) {
+        Peer p(server.port(), from);
+        p.send(hello("flood"));
+        bool closed = false;
+        for (int i = 0; i < 100 && !closed; i++) { if (!p.send(turns)) closed = true; else p.read(0.02, SIZE_MAX, &closed); }
+        return closed;
+    };
+    auto welcome = [&](const char* from) { Peer p(server.port(), from); p.send(hello()); return p.read(1, 20).size() == 20; };
+    CHECK(cutOff("127.0.0.2"));
+    std::this_thread::sleep_for(200ms);
+    CHECK(!welcome("127.0.0.2"));
+    CHECK(welcome("127.0.0.3"));                                         // nobody else waits
+    CHECK(cutOff("127.0.0.1"));
+    CHECK(serves(server));                                               // nor does the home network
+    std::this_thread::sleep_for(10s);
+    CHECK(welcome("127.0.0.2"));
+}
+
 TEST(aFloodOfCommandsEndsOnlyThatConnection)
 {
     ServerProcess server(Strangers);

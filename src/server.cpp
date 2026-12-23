@@ -38,6 +38,7 @@
 #include <oss/protocol.h>
 #include "announcer.h"
 #include "budget.h"
+#include "traffichistory.h"
 #include "blocker.h"
 #include "clientqueue.h"
 #include "device.h"
@@ -68,6 +69,7 @@ constexpr int MaxWaitingConns = 64;            // connections that are no listen
 constexpr int MaxListenersPerAddress = 2;      // from one outside address
 constexpr int MaxWaitingPerAddress = 8;        //     and from one outside address
 constexpr size_t MaxReplyBytes = 2u << 20;     // answers waiting for a client that does not read them
+constexpr double FloodWaitSec = 10;             // before an outside address that flooded the server may connect again
 constexpr double CommandsPerSec = 200, CommandBurst = 400;     // far more than a program sends while its user drags the tuning
 constexpr uint64_t ServerCaps = CapTlv | CapPing;
 
@@ -281,6 +283,8 @@ struct Conn {
 
     // SpyServer session state
     spy::SessionState spy;
+    spy::ClientSyncMsg syncSent;                 // the last ClientSync it was sent
+    std::map<uint32_t, uint32_t> answered;       // the settings answered with one, and the value each was asked for
     uint64_t spyDroppedSamples = 0;
 
     // HTTP / SSE state
@@ -295,7 +299,7 @@ struct Conn {
     // Telemetry
     uint64_t sentBytes = 0, sentBytesAtStatus = 0;
     double lastTxMbps = 0;
-    std::deque<double> txHistoryMbps; // 1-second samples, up to 600s (10 min)
+    TrafficHistory traffic;
 
     bool isSdrClient() const { return proto == WireProtocol::Oss || proto == WireProtocol::SpyServer; }
 };
@@ -327,7 +331,10 @@ private:
     void sendStateNow(Conn& c);
     void sendStatus(Conn& c, double seconds);
     void sendSpyDeviceInfo(Conn& c);
+    spy::ClientSyncMsg spyClientSync(const Conn& c);
     void sendSpyClientSync(Conn& c);
+    void answerSetting(Conn& c, uint32_t setting, uint32_t value);
+    void cutOff(Conn& c);
     void broadcastSpyClientSync();
     void broadcastControlChange();
     void handleSet(Conn& c, const Fields& f);
@@ -427,6 +434,7 @@ private:
     double outsideTuneAt_ = 0;          // when a client from outside may change the radio again
     std::vector<std::string> banned_;   // addresses whose connections are closed at once
     DayBudget budget_;
+    std::map<std::string, double> floodedUntil_;  // outside addresses that flooded the server, and when they may come back
     std::string usageSaved_;            // what the usage file holds
     double lastUsageSave_ = 0;
     Visitors visitors_;
@@ -482,8 +490,18 @@ bool Server::mayCommand(Conn& c)
     c.commandsAt = now;
     if ((c.commands -= 1) >= 0) return true;
     logLine("warning", "client %s sends too many commands: closing", c.peer.c_str());
-    c.dead = true;
+    cutOff(c);
     return false;
+}
+
+/// Closes a client that floods the server. One from outside has to wait before it may connect again.
+void Server::cutOff(Conn& c)
+{
+    c.dead = true;
+    if (c.home) return;
+    const double now = monotonicSeconds();
+    std::erase_if(floodedUntil_, [&](const auto& f) { return f.second <= now; });
+    floodedUntil_[c.address()] = now + FloodWaitSec;
 }
 
 /// Closes what only holds a place: openings and web requests that do not finish, pages that take nothing, and clients
@@ -633,6 +651,11 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     if (!router_.empty()) outside.push_back(router_);
     const bool home = directory::isHomeAddress(ip, outside);
     if (!home) visitors_.connected(ip, std::time(nullptr));
+    if (const auto it = floodedUntil_.find(ip); it != floodedUntil_.end() && now < it->second) {
+        if (now - refusalLoggedAt_ >= 10) { refusalLoggedAt_ = now; logLine("warning", "refused %s: it flooded the server a moment ago", ip); }
+        close(fd);
+        return;
+    }
     int waiting = 0, same = 0;
     Conn* oldest = nullptr;
     for (auto& other : conns_) {
@@ -653,6 +676,7 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     c->id = nextId_++;
     c->peer = std::string(ip) + ":" + std::to_string(ntohs(a.sin_port));
     c->acceptedAt = c->lastSent = c->lastListened = now;
+    c->traffic.start(now);
     c->httpOnlyPort = httpOnly;
     c->home = home;
     c->queue.setMaxSamples(maxQueueSamples());
@@ -713,8 +737,7 @@ void Server::sendStatus(Conn& c, double seconds)
     const double sentBps = 8.0 * double(c.sentBytes - c.sentBytesAtStatus) / seconds;
     c.lastTxMbps = sentBps * 1e-6;
     c.sentBytesAtStatus = c.sentBytes;
-    c.txHistoryMbps.push_back(c.lastTxMbps);
-    while (c.txHistoryMbps.size() > 600) c.txHistoryMbps.pop_front();
+    c.traffic.tick(monotonicSeconds(), c.sentBytes);
     if (c.proto != WireProtocol::Oss || !c.ossHandshakeDone) return;
     Fields f = {{"time_ns", std::to_string(realtimeNs())},
                 {"radio", running_ ? "1" : "0"},
@@ -750,9 +773,8 @@ void Server::sendSpyDeviceInfo(Conn& c)
     push(c, spy::encodeDeviceInfo(info, c.spy.statusSeq++));
 }
 
-void Server::sendSpyClientSync(Conn& c)
+spy::ClientSyncMsg Server::spyClientSync(const Conn& c)
 {
-    if (c.proto != WireProtocol::SpyServer || !c.spy.helloReceived) return;
     spy::ClientSyncMsg sync;
     sync.canControl = canControl(c) ? 1u : 0u;
     sync.gain = spyGainIndex();
@@ -777,7 +799,24 @@ void Server::sendSpyClientSync(Conn& c)
         sync.minFftCentre = sync.minIqCentre;
         sync.maxFftCentre = sync.maxIqCentre;
     }
-    push(c, spy::encodeClientSync(sync, c.spy.statusSeq++));
+    return sync;
+}
+
+void Server::sendSpyClientSync(Conn& c)
+{
+    if (c.proto != WireProtocol::SpyServer || !c.spy.helloReceived) return;
+    c.syncSent = spyClientSync(c);
+    push(c, spy::encodeClientSync(c.syncSent, c.spy.statusSeq++));
+}
+
+/// Answers a setting, unless the client asked for the same before and nothing has changed since. A client that sends
+/// its frequency again whenever it hears from the server would otherwise never stop.
+void Server::answerSetting(Conn& c, uint32_t setting, uint32_t value)
+{
+    const auto it = c.answered.find(setting);
+    if (it != c.answered.end() && it->second == value && c.syncSent == spyClientSync(c)) return;
+    c.answered[setting] = value;
+    sendSpyClientSync(c);
 }
 
 void Server::broadcastSpyClientSync()
@@ -827,7 +866,7 @@ void Server::readFrom(Conn& c)
         if (got > 0) {
             if (c.in.size() + size_t(got) > MaxSetBytes + web::MaxHttpHeaderBytes) {
                 logLine("warning", "client %s exceeded input buffer: closing", c.peer.c_str());
-                c.dead = true;
+                cutOff(c);
                 return;
             }
             c.in.insert(c.in.end(), buf, buf + got);
@@ -1080,7 +1119,7 @@ void Server::readSpyServer(Conn& c)
                     recordEvent(c.peer, "set gain " + std::to_string(value) + " (att " + numberText(t.attDb) + " dB)");
                     askTuning(c, t, wantedQuality(c));
                 } else {
-                    sendSpyClientSync(c);
+                    answerSetting(c, setting, value);
                 }
                 break;
             case spy::SettingIqFormat:
@@ -1094,6 +1133,7 @@ void Server::readSpyServer(Conn& c)
                 }
                 break;
             case spy::SettingIqFrequency: {
+                const bool moved = c.spy.iqFrequency != value;
                 c.spy.iqFrequency = value;
                 const double halfUsable = double(tuning_.rate) * 0.45;
                 const bool inCurrentBand = std::abs(double(value) - wantedTuning(c).centreHz) <= halfUsable;
@@ -1106,11 +1146,11 @@ void Server::readSpyServer(Conn& c)
                         t.centreHz = double(value);
                         askTuning(c, t, wantedQuality(c));
                     } else {
-                        sendSpyClientSync(c);
+                        answerSetting(c, setting, value);
                     }
                 } else {
-                    recordEvent(c.peer, "subband tuned to " + std::to_string(value) + " Hz");
-                    sendSpyClientSync(c);
+                    if (moved) recordEvent(c.peer, "subband tuned to " + std::to_string(value) + " Hz");
+                    answerSetting(c, setting, value);
                 }
                 break;
             }
@@ -1122,7 +1162,7 @@ void Server::readSpyServer(Conn& c)
                 recordEvent(c.peer, c.spy.iqDecimation == 0
                                         ? "switched to Full IQ"
                                         : ("switched to Subband /" + std::to_string(1u << c.spy.iqDecimation)));
-                sendSpyClientSync(c);
+                answerSetting(c, setting, value);
                 break;
             case spy::SettingIqDigitalGain:
                 c.spy.iqDigitalGainDb = int32_t(value);
@@ -1144,15 +1184,15 @@ void Server::readSpyServer(Conn& c)
                         t.centreHz = double(value);
                         askTuning(c, t, wantedQuality(c));
                     } else {
-                        sendSpyClientSync(c);
+                        answerSetting(c, setting, value);
                     }
                 } else {
-                    sendSpyClientSync(c);
+                    answerSetting(c, setting, value);
                 }
                 break;
             case spy::SettingFftZoom:
                 c.spy.fftDecimation = value;
-                sendSpyClientSync(c);
+                answerSetting(c, setting, value);
                 break;
             case spy::SettingFftDbOffset:
                 c.spy.fftDbOffset = int32_t(value);
@@ -1425,19 +1465,8 @@ web::StateSnapshot Server::buildSnapshot(bool addresses) const
             cs.droppedSamples = c->queue.droppedSamples();
             cs.queueFillPct = std::min(100.0, 100.0 * double(c->queue.waitingSamples()) / maxQ);
         }
-        // Downsample 600s history to <= 120 points when long, or 1s resolution when < 120s
-        if (c->txHistoryMbps.size() <= 120) {
-            cs.historyStepSec = 1;
-            cs.txHistoryMbps.assign(c->txHistoryMbps.begin(), c->txHistoryMbps.end());
-        } else {
-            cs.historyStepSec = 5;
-            for (size_t i = 0; i < c->txHistoryMbps.size(); i += 5) {
-                double sum = 0;
-                size_t cnt = 0;
-                for (size_t j = i; j < i + 5 && j < c->txHistoryMbps.size(); j++) { sum += c->txHistoryMbps[j]; cnt++; }
-                cs.txHistoryMbps.push_back(sum / double(cnt));
-            }
-        }
+        cs.historyStepSec = TrafficHistory::StepSec;
+        cs.txHistoryMbps.assign(c->traffic.mbps().begin(), c->traffic.mbps().end());
         s.clients.push_back(std::move(cs));
     }
     if (addresses) s.events.assign(events_.begin(), events_.end());

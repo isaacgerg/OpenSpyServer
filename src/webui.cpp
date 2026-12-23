@@ -691,11 +691,13 @@ function renderTrafficChart(clients){
   }
   let maxVal=0.1;
   for(const c of active)for(const v of c.tx_history)if(v>maxVal)maxVal=v;
-  maxVal*=1.12;
+  // round steps, so that the scale stays put until the traffic outgrows it
+  const third=maxVal*1.05/3, ten=Math.pow(10,Math.floor(Math.log10(third))), tick=ten*[1,2,2.5,5,10].find(m=>m*ten>=third*0.999999);
+  maxVal=3*tick;
   let out='';
   for(let i=0;i<=3;i++){
     const frac=i/3, y=T+PH*(1-frac), val=maxVal*frac;
-    const lbl=maxVal>=1?val.toFixed(maxVal<3?2:1)+' Mbps':Math.round(val*1000)+' kbps';
+    const lbl=maxVal>=1?+val.toFixed(3)+' Mbps':Math.round(val*1000)+' kbps';
     out+='<line x1="'+L+'" y1="'+y.toFixed(1)+'" x2="'+(W-R)+'" y2="'+y.toFixed(1)+'" stroke="#233040" stroke-width="1"/>';
     out+='<text x="'+(L-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#8b98a8" font-size="10" font-family="ui-monospace,monospace">'+lbl+'</text>';
   }

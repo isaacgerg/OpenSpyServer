@@ -1138,3 +1138,44 @@ TEST(visitorsFromOutsideAreListedAndRemembered)
     ServerProcess all({"--outside", "127.0.0.1"});                      // strangers do not see it
     CHECK(list(all.port()).find("403 Forbidden") != std::string::npos);
 }
+
+/// The numbers of the first tx_history in the state of the page, and its step.
+static std::vector<double> trafficLine(uint16_t port, int& step)
+{
+    const std::string s = httpExchange(port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    step = 0;
+    if (const auto at = s.find("\"history_step_sec\":"); at != std::string::npos) step = std::atoi(s.c_str() + at + 19);
+    std::vector<double> v;
+    const auto from = s.find("\"tx_history\":[");
+    if (from == std::string::npos) return v;
+    for (const char* p = s.c_str() + from + 14; *p && *p != ']';) {
+        char* end = nullptr;
+        v.push_back(std::strtod(p, &end));
+        if (end == p) break;
+        p = *end == ',' ? end + 1 : end;
+    }
+    return v;
+}
+
+/// The line of the traffic graph may only move and grow: averages worked out anew at every look made it change shape.
+TEST(theTrafficGraphKeepsItsPastAsItWas)
+{
+    ServerProcess server;
+    SpyFrom c("127.0.0.1", server.port());
+    c.set(0, 1); c.set(100, 2); c.set(1, 1);
+    std::vector<double> before;
+    int looks = 0, changed = 0;
+    for (int i = 0; i < 44; i++) {
+        if (i % 3 == 0) c.set(102, uint32_t(1 + i % 5));                 // another bandwidth, so that no two points are alike
+        c.listen(0.5);
+        int step = 0;
+        const auto now = trafficLine(server.port(), step);
+        CHECK_MSG(step == 5, "%d", step);
+        if (now.size() < before.size() || !std::equal(before.begin(), before.end(), now.begin())) changed++;
+        before = now;
+        looks++;
+    }
+    CHECK_MSG(changed == 0, "%d of %d looks", changed, looks);
+    CHECK_MSG(before.size() >= 3 && before.size() <= 6, "%zu points", before.size());
+    CHECK(before.size() >= 2 && *std::max_element(before.begin(), before.end()) > 1.05 * *std::min_element(before.begin(), before.end()));
+}

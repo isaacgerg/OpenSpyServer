@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "check.h"
+#include "../src/traffichistory.h"
+#include <map>
 #include <algorithm>
 #include <cmath>
 #include <random>
@@ -718,6 +720,40 @@ TEST(anAddressIsFoundInACityDatabase)
     }
     oss::GeoDb none;
     CHECK(!none.isOpen() && !none.find("203.0.113.7") && !none.open("/nonexistent") && !none.open("/tmp"));
+}
+
+TEST(aPointOfTheTrafficGraphNeverChanges)
+{
+    oss::TrafficHistory h;
+    h.start(1002.3);
+    uint64_t sent = 0;
+    std::map<int64_t, double> seen;                                      // by interval of the clock
+    double now = 1002.3, all = 0, from = now;
+    for (int i = 1; i < 1500; i++) {
+        now += 1 + 0.013 * (i % 7);                                      // the server's second is never exact
+        sent += uint64_t(100000 + (i * 7919) % 900000);
+        const size_t before = h.mbps().size();
+        const double last = before ? h.mbps().back() : 0;
+        h.tick(now, sent);
+        const int64_t newest = int64_t(std::floor(now / 5));
+        for (size_t k = 0; k < h.mbps().size(); k++) {
+            const int64_t at = newest - int64_t(h.mbps().size() - 1 - k);
+            const auto [it, isNew] = seen.emplace(at, h.mbps()[k]);
+            CHECK(it->second == h.mbps()[k]);
+            CHECK(!isNew || k + 1 == h.mbps().size());                   // and only the newest is ever added
+        }
+        if (h.mbps().size() != before || (before && h.mbps().back() != last)) { all += h.mbps().back() * (now - from); from = now; CHECK(std::abs(all - 8e-6 * double(sent)) < 1e-6 * all); }
+    }
+    CHECK(h.mbps().size() == oss::TrafficHistory::Points);
+    // Someone who has just connected gets no point for the first moment, and a stall fills its intervals.
+    oss::TrafficHistory s;
+    s.start(9.8);
+    s.tick(10.1, 50);
+    CHECK(s.mbps().empty());
+    s.tick(15.8, 750000);
+    CHECK(s.mbps().size() == 1 && std::abs(s.mbps()[0] - 1.0) < 1e-9);
+    s.tick(31, 750000);
+    CHECK(s.mbps().size() == 4 && s.mbps()[3] == 0);
 }
 
 TEST(aDamagedCityDatabaseDoesNoHarm)
