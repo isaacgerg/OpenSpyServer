@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # The one place the version is written. The last number goes up by one with every push to GitHub.
-project(OpenSpyServer VERSION 0.2.4 LANGUAGES CXX)
+project(OpenSpyServer VERSION 0.2.5 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -52,7 +52,8 @@ if(OSS_BUILD_SERVER)
     find_library(AIRSPYHF_LIBRARY airspyhf)
     add_library(oss_client STATIC src/client.cpp)
     target_link_libraries(oss_client PUBLIC oss PRIVATE oss_warnings)
-    add_executable(openspyserver src/server.cpp src/announcer.cpp src/device_sim.cpp src/device_rtlsdr.cpp src/device_rsp.cpp src/health.cpp)
+    set(_oss_server_sources src/server.cpp src/announcer.cpp src/device_sim.cpp src/device_rtlsdr.cpp src/device_rsp.cpp src/health.cpp)
+    add_executable(openspyserver ${_oss_server_sources})
     target_link_libraries(openspyserver PRIVATE oss_parts oss oss_warnings Threads::Threads ${CMAKE_DL_LIBS})   # librtlsdr and the SDRplay API are loaded by the program itself
     target_compile_definitions(openspyserver PRIVATE OSS_VERSION="${PROJECT_VERSION}")
     if(AIRSPYHF_INCLUDE_DIR AND AIRSPYHF_LIBRARY)
@@ -90,7 +91,12 @@ if(OSS_BUILD_TESTS)
         target_compile_definitions(test_security PRIVATE OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>")
         add_dependencies(test_security openspyserver)
 
-        # RTL-SDR and RSP: the server with stand-ins for their libraries.
+        # Every kind of radio: the server with stand-ins for their libraries. The HF+'s library is linked and not loaded,
+        # so its stand-in is part of a second server program.
+        add_executable(openspyserver_fakehf ${_oss_server_sources} src/device_airspyhf.cpp tests/fake_airspyhf.cpp)
+        target_include_directories(openspyserver_fakehf BEFORE PRIVATE tests/fakehf)
+        target_link_libraries(openspyserver_fakehf PRIVATE oss_parts oss oss_warnings Threads::Threads ${CMAKE_DL_LIBS})
+        target_compile_definitions(openspyserver_fakehf PRIVATE OSS_VERSION="${PROJECT_VERSION}" OSS_HAVE_AIRSPYHF)
         oss_test(test_radios oss_client)
         foreach(fake fake_rtlsdr fake_sdrplay)
             add_library(${fake} MODULE tests/${fake}.cpp)
@@ -100,9 +106,10 @@ if(OSS_BUILD_TESTS)
         endforeach()
         target_compile_definitions(test_radios PRIVATE
             OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>"
+            FAKE_HF_SERVER="$<TARGET_FILE:openspyserver_fakehf>"
             FAKE_RTLSDR="$<TARGET_FILE:fake_rtlsdr>"
             FAKE_SDRPLAY="$<TARGET_FILE:fake_sdrplay>")
-        add_dependencies(test_radios openspyserver)
+        add_dependencies(test_radios openspyserver openspyserver_fakehf)
 
         oss_test(test_composite oss_client)
         target_compile_definitions(test_composite PRIVATE

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The server with an RTL-SDR and with an SDRplay RSP: the real program, with stand-ins for the radios' libraries
-// (fake_rtlsdr.cpp, fake_sdrplay.cpp) that write down what they are told and hear one carrier.
+// The server with an Airspy HF+, an RTL-SDR and an SDRplay RSP: the real program, with stand-ins for the radios'
+// libraries (fake_airspyhf.cpp, fake_rtlsdr.cpp, fake_sdrplay.cpp) that write down what they are told and hear one carrier.
 #include "check.h"
 #include <arpa/inet.h>
 #include <chrono>
@@ -26,7 +26,7 @@ struct Radio {
         setenv("OSS_SDRPLAY_LIB", FAKE_SDRPLAY, 1);
     }
     ~Radio() { clear(); }
-    void clear() { std::remove(log.c_str()); for (const char* o : {"unplug", "busy", "gap", "count-all", "overload", "quiet"}) forget(o); }
+    void clear() { std::remove(log.c_str()); for (const char* o : {"unplug", "busy", "gap", "count-all", "overload", "quiet", "no-open", "no-rate", "no-start"}) forget(o); }
     void order(const char* what) { std::ofstream(log + "." + what) << "\n"; }
     void forget(const char* what) { std::remove((log + "." + what).c_str()); }
     std::string said() const { std::ifstream f(log); std::stringstream s; s << f.rdbuf(); return s.str(); }
@@ -38,9 +38,12 @@ struct Radio {
     }
 };
 
+static std::string programFor(const std::string& kind) { return kind == "airspyhf" ? FAKE_HF_SERVER : OSS_SERVER_PATH; }
+
 struct Listener {
     oss::Client c;
     oss::Fields info, state;
+    std::string notices;
     size_t blocks = 0;
     uint64_t lost = 0;
     double bits = 0, stepSize = 0;               // of the last block: bits per sample, and the rounding step
@@ -54,6 +57,7 @@ struct Listener {
         if (!m) return false;
         const std::string text(m->payload.begin(), m->payload.end());
         if (m->type == oss::Msg::Info) info = oss::parseFields(text);
+        if (m->type == oss::Msg::Notice) notices += text + "\n";
         if (m->type == oss::Msg::State) state = oss::parseFields(text);
         if (m->type == oss::Msg::Iq) {
             oss::IqHeader h;
@@ -179,11 +183,58 @@ TEST(theRightRtlSdrIsTakenAndABusyOnePassedOver)
     CHECK_MSG(none.log().find("no RTL-SDR has the serial number 12345678") != std::string::npos, "%s", none.log().c_str());
 }
 
+TEST(anHfPlusIsHeardTunedAndSet)
+{
+    Radio radio;
+    ServerProcess server({"--serial", "AAAABBBBCCCCDDDD"}, "airspyhf", FAKE_HF_SERVER);
+    Listener l;
+    l.carrierHz = 7.1e6;
+    CHECK(l.open(server.port()));
+    CHECK(Listener::get(l.info, "device") == "Airspy HF+" && Listener::get(l.info, "serial") == "AAAABBBBCCCCDDDD");
+    CHECK(Listener::get(l.info, "rates") == "192000,384000,768000,912000" && Listener::get(l.info, "att_db") == "0,6,12,18,24,30,36,42,48");
+    CHECK(Listener::get(l.info, "library") == "libairspyhf 1.8.1" && Listener::get(l.info, "firmware") == "R5.0.0-CD");
+    l.c.send({{"streaming", "1"}});
+    CHECK(l.more(20));
+    CHECK_MSG(std::abs(l.carrier - 0.25) < 0.01, "%f", l.carrier);
+    CHECK_MSG(radio.said().find("centre 7200000\nagc 1\natt 0\nlna 0\nrate 768000\nstart") != std::string::npos, "%s", radio.said().c_str());
+    l.c.send({{"centre_hz", "7000000"}, {"agc", "0"}, {"att_db", "17"}, {"lna", "1"}});
+    CHECK_MSG(radio.says("centre 7000000\nagc 0\natt 3\nlna 1"), "%s", radio.said().c_str());
+    CHECK(l.until([&] { return Listener::get(l.state, "centre_hz") == "7000000"; }, 3) && l.more(20));
+    CHECK_MSG(std::abs(l.carrier - 0.25) < 0.01, "%f", l.carrier);
+    CHECK(l.lost == 0);
+    radio.order("gap");
+    CHECK_MSG(l.until([&] { return l.lost > 0; }, 3) && l.more(10) && l.lost == 500, "%llu", (unsigned long long)l.lost);
+    l.c.send({{"streaming", "0"}});
+    CHECK(radio.says("stop\nclose"));
+    ServerProcess none({"--serial", "1234"}, "airspyhf", FAKE_HF_SERVER);
+    CHECK(none.log().find("no Airspy HF+ could be opened") != std::string::npos);
+}
+
+/// A step that fails is told to the listener, the server lives on, and the stream begins once the radio works.
+TEST(aRadioThatFailsIsReportedAndTriedAgain)
+{
+    const std::vector<std::pair<const char*, const char*>> cases = {
+        {"airspyhf", "no-open"}, {"airspyhf", "no-rate"}, {"airspyhf", "no-start"},
+        {"rtlsdr", "no-open"}, {"rtlsdr", "no-rate"}, {"rtlsdr", "no-start"}, {"rsp", "no-open"}, {"rsp", "no-start"}};
+    for (const auto& [kind, order] : cases) {
+        Radio radio;
+        ServerProcess server({}, kind, programFor(kind));
+        Listener l;
+        CHECK(l.open(server.port()));
+        radio.order(order);
+        l.c.send({{"streaming", "1"}});
+        CHECK_MSG(l.until([&] { return l.notices.find("the radio could not be started") != std::string::npos; }, 4), "%s %s: %s", kind, order, l.notices.c_str());
+        CHECK_MSG(l.blocks == 0 && server.alive(), "%s %s", kind, order);
+        radio.forget(order);
+        CHECK_MSG(l.more(10, 6), "%s %s", kind, order);
+    }
+}
+
 TEST(anUnpluggedRadioIsFoundAgain)
 {
-    for (const char* kind : {"rtlsdr", "rsp"}) {
+    for (const char* kind : {"airspyhf", "rtlsdr", "rsp"}) {
         Radio radio;
-        ServerProcess server({}, kind);
+        ServerProcess server({}, kind, programFor(kind));
         Listener l;
         CHECK(l.open(server.port()));
         l.c.send({{"streaming", "1"}});

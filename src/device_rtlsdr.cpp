@@ -158,13 +158,16 @@ public:
         applyGain();
         api_->resetBuffer(dev_);
         samples_ = std::move(samples);
-        ended_ = false;
+        ended_ = heard_ = false;
         // 10 ms of samples (two bytes each) at a time, in the whole 16 KB pieces that USB likes; 32 of them waiting
         const uint32_t bytes = (rate / 50 + 16383) / 16384 * 16384;
         thread_ = std::thread([this, bytes] {
             api_->readAsync(dev_, &RtlSdr::callback, this, 32, bytes);
             ended_ = true;                                            // cancelled, or the radio is gone
         });
+        // The library says only by ending at once that it cannot read: wait for the first samples, or for that.
+        for (int i = 0; i < 100 && !heard_ && !ended_; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (ended_) { thread_.join(); error = "the radio would not start streaming"; return false; }
         return true;
     }
 
@@ -223,6 +226,7 @@ private:
             return t;
         }();
         auto* self = static_cast<RtlSdr*>(ctx);
+        self->heard_ = true;
         self->batch_.resize(len / 2);
         for (size_t i = 0; i < self->batch_.size(); i++) self->batch_[i] = cfloat(level[buf[2 * i]], level[buf[2 * i + 1]]);
         self->samples_(self->batch_.data(), self->batch_.size(), 0);
@@ -240,7 +244,7 @@ private:
     Samples samples_;
     std::vector<cfloat> batch_;
     std::thread thread_;
-    std::atomic<bool> ended_{false};
+    std::atomic<bool> ended_{false}, heard_{false};
 };
 
 } // namespace

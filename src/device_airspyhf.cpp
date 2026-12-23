@@ -83,6 +83,8 @@ public:
         streaming_ = false;
     }
 
+    bool alive() const override { return !streaming_ || airspyhf_is_streaming(dev_); }
+
     bool setCentre(double hz) override { return dev_ && airspyhf_set_freq_double(dev_, hz) == AIRSPYHF_SUCCESS; }
     bool setAtt(float db) override { return dev_ && airspyhf_set_hf_att(dev_, uint8_t(std::lround(db / 6))) == AIRSPYHF_SUCCESS; }
     bool setAgc(bool on) override { return dev_ && airspyhf_set_hf_agc(dev_, on ? 1 : 0) == AIRSPYHF_SUCCESS; }

@@ -15,7 +15,7 @@
 
 class ServerProcess {
 public:
-    explicit ServerProcess(std::vector<std::string> extra = {}, std::string device = "sim")
+    explicit ServerProcess(std::vector<std::string> extra = {}, std::string device = "sim", std::string program = OSS_SERVER_PATH)
     {
         char name[] = "/tmp/oss-test-log-XXXXXX";
         const int logFd = mkstemp(name);
@@ -26,7 +26,7 @@ public:
         if (pid_ == 0) {
             dup2(out[1], 1); dup2(logFd, 2);
             close(out[0]); close(out[1]); close(logFd);
-            std::vector<std::string> args = {OSS_SERVER_PATH, "--device", device, "--port", "0", "--bind", "127.0.0.1"};
+            std::vector<std::string> args = {program, "--device", device, "--port", "0", "--bind", "127.0.0.1"};
             args.insert(args.end(), extra.begin(), extra.end());
             std::vector<char*> argv;
             for (auto& a : args) argv.push_back(a.data());

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Stands in for the SDRplay API: an RSP1A and an RSPdx that hear a carrier at 7 100 000 Hz. Orders: "unplug" takes
 // the radio away, "gap" loses 500 samples once, "count-all" numbers the samples as they were before the rate was
-// reduced, "overload" reports too strong a signal once.
+// reduced, "overload" reports too strong a signal once, "no-open" and "no-start" make that step fail.
 #include "fakeradio.h"
 #include "sdrplay_abi.h"
 
@@ -21,7 +21,6 @@ RxChannelParamsT channel{};
 DeviceParamsT params{&devParams, &channel, nullptr};
 std::thread feeder;
 std::atomic<bool> run{false};
-bool once(const char* what) { return ordered(what) && std::remove((radioLog() + "." + what).c_str()) == 0; }
 
 void feed(CallbackFnsT f, void* ctx)
 {
@@ -75,12 +74,13 @@ ErrT sdrplay_api_GetDevices(DeviceT* d, unsigned int* n, unsigned int)
     *n = 2;
     return Err_Success;
 }
-ErrT sdrplay_api_SelectDevice(DeviceT* d) { d->dev = &params; note("select %s", d->SerNo); return Err_Success; }
+ErrT sdrplay_api_SelectDevice(DeviceT* d) { if (ordered("no-open")) return Err_Fail; d->dev = &params; note("select %s", d->SerNo); return Err_Success; }
 ErrT sdrplay_api_ReleaseDevice(DeviceT*) { note("release"); return Err_Success; }
 const char* sdrplay_api_GetErrorString(ErrT) { return "an error"; }
 ErrT sdrplay_api_GetDeviceParams(void*, DeviceParamsT** p) { *p = &params; return Err_Success; }
 ErrT sdrplay_api_Init(void*, CallbackFnsT* f, void* ctx)
 {
+    if (ordered("no-start")) return Err_HwError;
     const auto& t = channel.tunerParams;
     note("init fs=%.0f dec=%d bw=%d centre=%.0f gr=%d lna=%d agc=%d", devParams.fsFreq.fsHz, int(channel.ctrlParams.decimation.decimationFactor),
          int(t.bwType), t.rfFreq.rfHz, t.gain.gRdB, int(t.gain.LNAstate), int(channel.ctrlParams.agc.enable));

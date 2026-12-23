@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Stands in for librtlsdr: two receivers, an ordinary one and an RTL-SDR Blog V3, both with an R820T. They hear a
-// carrier at 100 100 000 Hz, and through the HF input one at 7 100 000 Hz. While the order "unplug" stands, none is there.
+// carrier at 100 100 000 Hz, and through the HF input one at 7 100 000 Hz. While the order "unplug" stands, none is there;
+// "no-open", "no-rate" and "no-start" make that step fail.
 #include "fakeradio.h"
 
 #include <atomic>
@@ -27,14 +28,14 @@ int rtlsdr_get_device_usb_strings(uint32_t i, char* maker, char* product, char* 
 }
 int rtlsdr_open(void** d, uint32_t i)
 {
-    if (i == 0 && ordered("busy")) return -6;
+    if (ordered("no-open") || (i == 0 && ordered("busy"))) return -6;
     dev.index = i; dev.direct = 0; *d = &dev;
     note("open %u", i);
     return 0;
 }
 int rtlsdr_close(void*) { note("close"); return 0; }
 int rtlsdr_set_center_freq(void*, uint32_t hz) { dev.centre = hz; note("centre %u", hz); return 0; }
-int rtlsdr_set_sample_rate(void*, uint32_t r) { dev.rate = r; note("rate %u", r); return 0; }
+int rtlsdr_set_sample_rate(void*, uint32_t r) { if (ordered("no-rate")) return -1; dev.rate = r; note("rate %u", r); return 0; }
 int rtlsdr_get_tuner_type(void*) { return 5; }
 int rtlsdr_get_tuner_gains(void*, int* g) { const int all[] = {0, 90, 207, 402, 496}; if (g) std::memcpy(g, all, sizeof all); return 5; }
 int rtlsdr_set_tuner_gain(void*, int g) { note("gain %d", g); return 0; }
@@ -43,6 +44,7 @@ int rtlsdr_set_direct_sampling(void*, int on) { dev.direct = on; note("direct %d
 int rtlsdr_reset_buffer(void*) { return 0; }
 int rtlsdr_read_async(void*, void (*cb)(unsigned char*, uint32_t, void*), void* ctx, uint32_t, uint32_t bytes)
 {
+    if (ordered("no-start")) return -1;
     note("read %u", bytes);
     dev.cancelled = false;
     dev.reading = true;

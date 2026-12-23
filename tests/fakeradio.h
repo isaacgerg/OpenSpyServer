@@ -21,3 +21,5 @@ inline void note(const char* format, ...)
     std::fclose(f);
 }
 inline bool ordered(const char* what) { return access((radioLog() + "." + what).c_str(), F_OK) == 0; }
+/// An order carried out a single time.
+inline bool once(const char* what) { return ordered(what) && std::remove((radioLog() + "." + what).c_str()) == 0; }
