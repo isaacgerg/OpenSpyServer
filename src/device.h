@@ -11,12 +11,18 @@
 namespace oss {
 
 struct DeviceInfo {
+    std::string kind = "airspyhf";      ///< as --device has it
     std::string name, serial, firmware, library;
     std::string listedSerial;           ///< the one stock SpyServer gives the directory: the last word of the chip's ID
     std::vector<uint32_t> rates;        ///< samples a second it can deliver
     double minHz = 0, maxHz = 0;        ///< centre frequencies it can be tuned to
     std::vector<float> attSteps;        ///< attenuator settings, dB
     bool agc = false, lna = false;      ///< has an AGC that can be switched; has a preamplifier
+    int bits = 24;                      ///< of a sample
+    float finestStep = 1.0f / float(1 << 23);   ///< rounding finer than this would keep nothing the radio measures
+    uint32_t spyType = 2;               ///< the kind of radio in the SpyServer protocol: 2 is the HF+, 3 the RTL-SDR
+    std::string listedType = "AirspyHF+";   ///< its name in Airspy's directory; empty: it cannot be listed
+    int listedBits = 16;
 };
 
 class Device {
@@ -29,6 +35,7 @@ public:
     virtual const DeviceInfo& info() const = 0;       ///< as read at the last successful open()
     virtual bool start(uint32_t rate, Samples samples, std::string& error) = 0;
     virtual void stop() = 0;                          ///< no call of `samples` is in progress or follows when it returns
+    virtual bool alive() const { return true; }       ///< false: it streamed and has stopped by itself, as when unplugged
     virtual bool setCentre(double hz) = 0;
     virtual bool setAtt(float db) = 0;
     virtual bool setAgc(bool on) = 0;
@@ -39,5 +46,8 @@ public:
 std::unique_ptr<Device> makeSimDevice(const std::string& options);
 /// The Airspy HF+ family through libairspyhf. nullptr when this program was built without the library.
 std::unique_ptr<Device> makeAirspyHfDevice(uint64_t serial);
+/// An RTL-SDR, and an SDRplay RSP: the first free one, or the one with this serial number. Their libraries are loaded by open().
+std::unique_ptr<Device> makeRtlSdrDevice(const std::string& serial);
+std::unique_ptr<Device> makeRspDevice(const std::string& serial);
 
 } // namespace oss

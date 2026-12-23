@@ -73,6 +73,7 @@ enum SettingType : uint32_t {
 
 enum DeviceType : uint32_t {
     DeviceAirspyHf  = 2,
+    DeviceRtlSdr    = 3,
 };
 
 struct DeviceInfoMsg {

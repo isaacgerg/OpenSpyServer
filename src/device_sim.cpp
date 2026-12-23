@@ -30,6 +30,7 @@ class SimDevice : public Device {
 public:
     explicit SimDevice(const std::string& options)
     {
+        info_.kind = "sim";
         info_.name = "Simulated radio";
         info_.serial = "SIM";
         info_.firmware = "none";

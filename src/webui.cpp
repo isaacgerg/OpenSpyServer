@@ -270,6 +270,14 @@ std::string serializeStateJson(const StateSnapshot& st)
     j += "],";
     j += "\"min_hz\":" + fmtDouble(st.minHz, 0) + ",";
     j += "\"max_hz\":" + fmtDouble(st.maxHz, 0) + ",";
+    j += "\"att_steps\":[";
+    for (size_t i = 0; i < st.attSteps.size(); i++) {
+        if (i) j += ',';
+        j += fmtDouble(st.attSteps[i], 1);
+    }
+    j += "],";
+    j += "\"has_agc\":" + std::string(st.hasAgc ? "true" : "false") + ",";
+    j += "\"has_lna\":" + std::string(st.hasLna ? "true" : "false") + ",";
     j += "\"att_db\":" + fmtDouble(st.attDb, 1) + ",";
     j += "\"gain\":" + fmtDouble(st.attDb, 1) + ",";
     j += "\"agc\":" + std::string(st.agc ? "true" : "false") + ",";
@@ -453,7 +461,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <form id="settings" class="form">
     <label>Centre (Hz)<input name="centre_hz" type="number" step="1"></label>
     <label>Sample Rate<select name="rate"></select></label>
-    <label>Attenuation (dB)<input name="att_db" type="number" min="0" max="48" step="6"></label>
+    <label>Attenuation (dB)<select name="att_db"></select></label>
     <label>AGC<select name="agc"><option value="true">On</option><option value="false">Off</option></select></label>
     <label>Preamp / LNA<select name="lna"><option value="false">Off</option><option value="true">On</option></select></label>
     <label>Quality<input name="quality" type="text" placeholder="floor:6 or bits:16"></label>
@@ -600,11 +608,15 @@ function render(s){
     const sel=form.elements.rate;sel.innerHTML='';
     for(const r of s.rates){const o=document.createElement('option');o.value=r;o.textContent=(r/1e3)+' kS/s';sel.appendChild(o);}
     ratesInit=true;
+    const att=form.elements.att_db;att.innerHTML='';
+    for(const a of s.att_steps){const o=document.createElement('option');o.value=a;o.textContent=a;att.appendChild(o);}
+    form.elements.agc.parentNode.style.display=s.has_agc?'':'none';
+    form.elements.lna.parentNode.style.display=s.has_lna?'':'none';
   }
   if(!dirty){
     form.elements.centre_hz.value=s.centre_hz;
     if(ratesInit)form.elements.rate.value=s.rate;
-    form.elements.att_db.value=s.att_db;
+    if(ratesInit)form.elements.att_db.value=s.att_steps.reduce((b,a)=>Math.abs(a-s.att_db)<Math.abs(b-s.att_db)?a:b,s.att_steps[0]);
     form.elements.agc.value=String(s.agc);
     form.elements.lna.value=String(s.lna);
     form.elements.quality.value=s.quality;

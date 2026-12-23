@@ -1,7 +1,7 @@
 # OpenSpyServer
 
-OpenSpyServer streams the full IQ band of an Airspy HF+ over the network, as SpyServer does, in 5 to 7 bits per IQ
-sample where SpyServer uses 16 or 32. I built it for a radio that sits on a Raspberry Pi at the far end of a Wi-Fi
+OpenSpyServer streams the full IQ band of an Airspy HF+, an RTL-SDR or an SDRplay RSP over the network, as SpyServer
+does for its radios, in 5 to 7 bits per IQ sample where SpyServer uses 16 or 32. I built it for a radio that sits on a Raspberry Pi at the far end of a Wi-Fi
 link.
 
 OpenSpyServer is intended for software that needs every sample of a wide band from a radio on a weak link. It speaks
@@ -158,11 +158,11 @@ The OpenShannon protocol provides four main benefits over uncompressed IQ stream
 | Timestamps                     | None                                              | UTC time of the first sample of every block             |
 | Server health                  | Not reported                                      | CPU temperature, Pi under-voltage and throttling, Wi-Fi signal, clock sync and queue depth, once a second |
 | Clients                        | SDR#, SDR++ and others                            | OpenShannon clients, SpyServer clients, and a status web page |
-| Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+ only                                         |
+| Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+, RTL-SDR, SDRplay RSP                        |
 | Narrow-band and FFT-only modes | Yes                                               | Yes on the SpyServer interface; OpenShannon sends the whole band |
 | Runs on                        | Windows and Linux                                 | Server on Linux; client library and `oss-bridge` on Windows and Linux |
 
-OpenSpyServer still supports only the Airspy HF+ family. On the same TCP port it serves the compressed OpenShannon
+On one TCP port OpenSpyServer serves the compressed OpenShannon
 protocol, a clean-room SpyServer compatibility interface for clients such as SDR#, and an optional browser status
 page.
 
@@ -253,7 +253,8 @@ The client undoes the last two steps and gets ordinary complex float samples.
 
 ## Getting started
 
-A build needs Linux, a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](https://github.com/airspy/airspyhf).
+A build needs Linux, a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](https://github.com/airspy/airspyhf) for
+the Airspy HF+. The libraries of the [other radios](#rtl-sdr-and-sdrplay-rsp) are not needed for the build.
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j
@@ -301,15 +302,39 @@ To run the server as a service on a Raspberry Pi, the install script is run from
 Because OpenSpyServer defaults to port 5555, it can replace stock SpyServer directly on that port, or run beside it
 on a different `--port`.
 
+### RTL-SDR and SDRplay RSP
+
+The kind of radio is chosen when the server is started:
+
+    build/openspyserver --device rtlsdr
+    build/openspyserver --device rsp
+
+So far these two have been tested with stand-ins for their libraries only, and not with a real receiver.
+
+* An RTL-SDR needs librtlsdr, which is in the `rtl-sdr` package on Debian and Raspberry Pi OS. The server offers 0.25 to
+  2.4 MS/s. An RTL-SDR Blog V3 or V4 also receives from 500 kHz to 24 MHz. An RTL-SDR does not report lost samples, so the
+  server cannot count them.
+* An RSP needs version 3.07 or later of the API from [SDRplay](https://www.sdrplay.com/), with its service running. The
+  server offers 0.25 to 8 MS/s and uses antenna port A. The attenuation setting is the gain reduction after the mixer,
+  and the preamp setting changes the gain before it by about 20 dB. Airspy's directory has no entry for an RSP, so the
+  server cannot be listed there with one.
+
+One server runs one radio, as with SpyServer. For two radios the server is started twice, with a different `--port` and
+`--config` for each. If the radios are of the same kind, `--serial` says which one each server uses.
+
+The processor time and the network rate grow with the sample rate. An RTL-SDR at 2.4 MS/s has about three times the
+samples of an HF+ at 768 kS/s, and the daily budget of an outside address is used up three times as fast.
+
 ### Server options
 
     --port N             TCP port (default 5555)
     --bind ADDRESS       address to listen on (default 0.0.0.0)
     --web-port N         separate TCP port for the web page (0 disables HTTP; omit to share --port)
     --web-bind ADDRESS   address for --web-port (default 0.0.0.0)
-    --serial HEX         which Airspy HF+, if there are several
-    --rate N             sample rate until a client picks one (default 768000)
-    --centre HZ          centre frequency until a client picks one (default 7200000)
+    --device NAME        airspyhf (default), rtlsdr, rsp, or sim for a simulated radio
+    --serial TEXT        which radio of that kind, if there are several
+    --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp 2000000)
+    --centre HZ          centre frequency until a client picks one (default 7200000, or 100000000 without HF)
     --quality Q          floor:N or bits:N (default floor:6)
     --buffer-seconds S   how much to hold for a slow client before dropping (default 5)
     --max-clients N      default 4; the first SDR client allowed to tune controls the radio, the rest listen
@@ -325,7 +350,6 @@ on a different `--port`.
     --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
     --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on
     --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients
-    --device sim         a simulated radio, for testing without hardware
 
 ### Quality settings
 

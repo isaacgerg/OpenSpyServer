@@ -148,7 +148,8 @@ struct UpstreamState {
     ClientQueue out{0};
 
     // Learned from upstream Info & State
-    std::string serverName, deviceName, serial, firmware;
+    std::string serverName, deviceName, serial, firmware, kind;
+    int bits = 24;
     std::vector<uint32_t> rates;
     std::vector<float> attSteps;
     double minHz = 500, maxHz = 260e6;
@@ -627,6 +628,8 @@ void Bridge::handleUpstreamMsg(Msg type, const uint8_t* payload, size_t len)
         if (auto* v = find(f, "device")) up_.deviceName = *v;
         if (auto* v = find(f, "serial")) up_.serial = *v;
         if (auto* v = find(f, "firmware")) up_.firmware = *v;
+        if (auto* v = find(f, "kind")) up_.kind = *v;
+        if (auto* v = find(f, "bits")) up_.bits = std::clamp(std::atoi(v->c_str()), 1, 32);
         if (auto* v = find(f, "min_hz")) up_.minHz = std::atof(v->c_str());
         if (auto* v = find(f, "max_hz")) up_.maxHz = std::atof(v->c_str());
         if (auto* v = find(f, "proto")) up_.negotiatedProto = std::atoi(v->c_str());
@@ -763,7 +766,7 @@ void Bridge::flushLocal(LocalConn& c)
 void Bridge::sendSpyDeviceInfo(LocalConn& c)
 {
     spy::DeviceInfoMsg info;
-    info.deviceType = spy::DeviceAirspyHf;
+    info.deviceType = up_.kind == "rtlsdr" ? spy::DeviceRtlSdr : spy::DeviceAirspyHf;
     info.serial = uint32_t(std::strtoul(up_.serial.c_str(), nullptr, 16));
     info.maxSampleRate = up_.rate ? up_.rate : 768000u;
     info.maxBandwidth = uint32_t(double(info.maxSampleRate) * 0.86);
@@ -772,7 +775,7 @@ void Bridge::sendSpyDeviceInfo(LocalConn& c)
     info.maxGainIndex = info.gainStages > 0 ? info.gainStages - 1 : 0;
     info.minFrequency = uint32_t(std::max(0.0, up_.minHz));
     info.maxFrequency = uint32_t(std::min(double(UINT32_MAX), up_.maxHz));
-    info.resolution = 24;
+    info.resolution = uint32_t(up_.bits);
     pushLocal(c, spy::encodeDeviceInfo(info, c.spy.statusSeq++));
 }
 

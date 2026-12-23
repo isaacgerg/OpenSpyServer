@@ -1,5 +1,5 @@
 [Unit]
-Description=OpenSpyServer (IQ streaming server for Airspy HF+)
+Description=OpenSpyServer (IQ streaming server)
 Wants=network-online.target
 After=network-online.target
 

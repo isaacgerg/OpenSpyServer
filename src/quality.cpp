@@ -34,14 +34,14 @@ std::string toString(const Quality& q)
 
 float StepChooser::next(double floorPower)
 {
-    constexpr float sixteenBit = 1.0f / 32768, finest = 1.0f / float(1 << 23), coarsest = 1.0f / 16;
+    constexpr float sixteenBit = 1.0f / 32768, coarsest = 1.0f / 16;
     if (q_.kind == Quality::Bits) return std::ldexp(1.0f, 1 - int(q_.value));
-    if (!(floorPower > 0)) return sixteenBit;
+    if (!(floorPower > 0)) return std::max(sixteenBit, finest_);
     // the floor's sigma of I or Q alone, in dB of full scale, less the quality's margin
-    const double wanted = std::clamp(10 * std::log10(floorPower / 2) - q_.value, 20 * std::log10(double(finest)), 20 * std::log10(double(coarsest)));
+    const double wanted = std::clamp(10 * std::log10(floorPower / 2) - q_.value, 20 * std::log10(double(finest_)), 20 * std::log10(double(coarsest)));
     if (step_ == 0 || std::abs(wanted - stepDb_) >= 1.0) {
         stepDb_ = std::round(wanted * 2) / 2;
-        step_ = std::clamp(float(std::pow(10.0, stepDb_ / 20)), finest, coarsest);
+        step_ = std::clamp(float(std::pow(10.0, stepDb_ / 20)), finest_, coarsest);
     }
     return step_;
 }

@@ -99,6 +99,8 @@ struct StateSnapshot {
     std::vector<uint32_t> rates;
     double minHz = 0;
     double maxHz = 0;
+    std::vector<float> attSteps;       // the attenuator settings the radio has, dB
+    bool hasAgc = true, hasLna = true;
     float attDb = 0;
     bool agc = false;
     bool lna = false;

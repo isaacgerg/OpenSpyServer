@@ -23,7 +23,9 @@ std::string toString(const Quality& q);
 /// moved by a dB or more, so it is steady while the band is.
 class StepChooser {
 public:
-    explicit StepChooser(Quality q = {}) : q_(q) {}
+    static constexpr float Finest = 1.0f / float(1 << 23);
+    /// `finest`: a Floor step is never smaller. What is finer than the radio measures only costs bits.
+    explicit StepChooser(Quality q = {}, float finest = Finest) : q_(q), finest_(finest) {}
     void setQuality(Quality q) { if (!(q == q_)) { q_ = q; step_ = 0; } }
     const Quality& quality() const { return q_; }
     /// floorPower: FloorEstimator::floorPower(); 0 (not known yet) gives the 16-bit step.
@@ -31,6 +33,7 @@ public:
 
 private:
     Quality q_;
+    float finest_;
     float step_ = 0;
     double stepDb_ = 0;
 };

@@ -133,7 +133,7 @@ struct Options {
     std::string bind = "0.0.0.0";
     int port = DefaultPort;
     std::string device = "airspyhf";
-    uint64_t serial = 0;
+    std::string serial;
     double bufferSeconds = 5;
     int maxClients = 4;
     int settleMs = 100;
@@ -198,7 +198,7 @@ public:
         cv_.notify_one();
     }
     /// The radio is stopped: forget what is waiting, and the floor (the next stream may be another band).
-    void restart() { std::lock_guard l(mu_); raw_.clear(); skipped_ = 0; reset_ = true; }
+    void restart(float finestStep) { std::lock_guard l(mu_); raw_.clear(); skipped_ = 0; reset_ = true; finestStep_ = finestStep; }
     void setQuality(Quality q) { std::lock_guard l(mu_); quality_ = q; }
     void setCoding(Coding c) { std::lock_guard l(mu_); coding_ = c; }
     void setNeedOssEncode(bool need) { needOssEncode_.store(need, std::memory_order_relaxed); }
@@ -220,7 +220,7 @@ private:
                 if (stop_) return;
                 b = std::move(raw_.front());
                 raw_.pop_front();
-                if (std::exchange(reset_, false)) { floor.reset(); chooser = StepChooser(quality_); }
+                if (std::exchange(reset_, false)) { floor.reset(); chooser = StepChooser(quality_, finestStep_); }
                 chooser.setQuality(quality_);
                 // a fixed number of bits promises the samples themselves to that many bits: never the transform
                 coding = quality_.kind == Quality::Bits ? Coding::Samples : coding_;
@@ -251,6 +251,7 @@ private:
     std::deque<RawBlock> raw_;
     uint64_t skipped_ = 0;
     bool stop_ = false, reset_ = false;
+    float finestStep_ = StepChooser::Finest;
     Quality quality_;
     Coding coding_ = Coding::Auto;
     std::mutex outMu_;
@@ -379,6 +380,7 @@ private:
     int outsideLimit() const { return std::min(listing_.outsideMax, opt_.maxClients - 1); }   // one place is kept for home
     void apply(const Tuning& t, const Quality& q);
     uint32_t newEpoch();
+    void fitTuning();
     bool startRadio();
     void stopRadio();
     void manageRadio();
@@ -698,7 +700,8 @@ void Server::sendInfo(Conn& c)
         for (float a : info_.attSteps) att += (att.empty() ? "" : ",") + numberText(a);
         f.insert(f.end(), {{"device", info_.name}, {"serial", info_.serial}, {"firmware", info_.firmware}, {"library", info_.library},
                            {"rates", rates}, {"min_hz", hzText(info_.minHz)}, {"max_hz", hzText(info_.maxHz)}, {"att_db", att},
-                           {"agc", info_.agc ? "1" : "0"}, {"lna", info_.lna ? "1" : "0"}});
+                           {"agc", info_.agc ? "1" : "0"}, {"lna", info_.lna ? "1" : "0"},
+                           {"kind", info_.kind}, {"bits", std::to_string(info_.bits)}});
     } else {
         f.emplace_back("device", "");
     }
@@ -757,7 +760,7 @@ void Server::sendStatus(Conn& c, double seconds)
 void Server::sendSpyDeviceInfo(Conn& c)
 {
     spy::DeviceInfoMsg info;
-    info.deviceType = spy::DeviceAirspyHf;
+    info.deviceType = info_.spyType;
     info.serial = infoKnown_ ? uint32_t(std::strtoul(info_.serial.c_str(), nullptr, 16)) : 0;
     info.maxSampleRate = tuning_.rate;
     info.maxBandwidth = uint32_t(double(tuning_.rate) * 0.86);
@@ -766,7 +769,7 @@ void Server::sendSpyDeviceInfo(Conn& c)
     info.maxGainIndex = info.gainStages > 0 ? info.gainStages - 1 : 0;
     info.minFrequency = infoKnown_ ? uint32_t(std::max(0.0, info_.minHz)) : 500u;
     info.maxFrequency = infoKnown_ ? uint32_t(std::min(double(UINT32_MAX), info_.maxHz)) : 260000000u;
-    info.resolution = 24;
+    info.resolution = uint32_t(info_.bits);
     // With the daily budget used up only the free, narrow streams are on offer.
     info.minIqDecimation = !c.home && budget_.spent(c.address()) ? budget_.freeStage(tuning_.rate) : 0;
     info.forcedIqFormat = 0;
@@ -1395,6 +1398,9 @@ web::StateSnapshot Server::buildSnapshot(bool addresses) const
         s.rates = info_.rates;
         s.minHz = info_.minHz;
         s.maxHz = info_.maxHz;
+        s.attSteps = info_.attSteps;
+        s.hasAgc = info_.agc;
+        s.hasLna = info_.lna;
     }
     s.attDb = tuning_.attDb;
     s.agc = tuning_.agc;
@@ -1677,6 +1683,7 @@ bool Server::applyDirectoryMap(const std::map<std::string, std::string>& kv, std
         if (it->second.empty() || *end || !(n == 0 || (n >= 0.1 && n <= 100))) { error = "retunes per second must be 0.1 to 100, or 0 for no limit"; return false; }
         s.outsideTunesPerSec = n;
     }
+    if (s.enabled && info_.listedType.empty()) { error = "Airspy's directory has no entry for this kind of radio"; return false; }
     if (s == listing_) return true;
     listing_ = s;
     bool lost = false;
@@ -1696,6 +1703,8 @@ void Server::updateListing(bool now)
     utsname u{};
     if (uname(&u) == 0) v.operatingSystem = std::string(u.sysname) + " " + u.release + " " + u.machine;
     v.deviceSerial = info_.listedSerial;
+    v.deviceType = info_.listedType;
+    v.resolution = info_.listedBits;
     v.maxClients = std::max(0, outsideLimit());
     v.clients = outsideCount();
     v.port = opt_.port;
@@ -2088,6 +2097,24 @@ void Server::apply(const Tuning& t, const Quality& q)
     broadcastSpyClientSync();
 }
 
+/// Settings the radio does not have give way to the nearest it has. They may have been made before it was known.
+void Server::fitTuning()
+{
+    if (!infoKnown_) return;
+    if (!info_.rates.empty() && std::find(info_.rates.begin(), info_.rates.end(), tuning_.rate) == info_.rates.end()) {
+        const uint32_t was = tuning_.rate;
+        tuning_.rate = info_.rates.front();
+        for (uint32_t r : info_.rates) if (std::abs(double(r) - double(was)) < std::abs(double(tuning_.rate) - double(was))) tuning_.rate = r;
+        logLine("warning", "the radio has no rate of %u S/s: using %u", was, tuning_.rate);
+        for (auto& c : conns_) c->queue.setMaxSamples(maxQueueSamples());
+    }
+    if (info_.maxHz > info_.minHz && (tuning_.centreHz < info_.minHz || tuning_.centreHz > info_.maxHz)) {
+        const double was = tuning_.centreHz;
+        tuning_.centreHz = std::clamp(100e6, info_.minHz, info_.maxHz);
+        logLine("info", "the radio does not tune to %s Hz: starting at %s", hzText(was).c_str(), hzText(tuning_.centreHz).c_str());
+    }
+}
+
 bool Server::startRadio()
 {
     std::string error;
@@ -2114,18 +2141,10 @@ bool Server::startRadio()
             else if (c->proto == WireProtocol::SpyServer && c->spy.helloReceived) sendSpyDeviceInfo(*c);
         }
     }
-    bool rateOk = false;
-    for (uint32_t r : info_.rates) if (r == tuning_.rate) rateOk = true;
-    if (!rateOk && !info_.rates.empty()) {
-        const uint32_t was = tuning_.rate;
-        tuning_.rate = info_.rates.front();
-        for (uint32_t r : info_.rates) if (std::abs(double(r) - double(was)) < std::abs(double(tuning_.rate) - double(was))) tuning_.rate = r;
-        logLine("warning", "the radio has no rate of %u S/s: using %u", was, tuning_.rate);
-        for (auto& c : conns_) c->queue.setMaxSamples(maxQueueSamples());
-    }
+    fitTuning();
     stream_++;
     newEpoch();
-    pipeline_->restart();
+    pipeline_->restart(info_.finestStep);
     blocker_ = std::make_unique<Blocker>(tuning_.rate, blockSamplesFor(tuning_.rate), currentEpoch_, [this](RawBlock&& b) { pipeline_->push(std::move(b)); });
     dev_->setCentre(tuning_.centreHz);
     dev_->setAgc(tuning_.agc);
@@ -2192,6 +2211,13 @@ void Server::manageRadio()
 {
     pipeline_->setNeedOssEncode(anyOssStreaming());
     const bool wanted = anyStreaming();
+    if (running_ && !dev_->alive()) {
+        stopRadio();
+        dev_->close();
+        logLine("warning", "the radio stopped by itself (was it unplugged?): trying to open it again");
+        recordEvent("radio", "stopped by itself");
+        nextRadioTry_ = monotonicSeconds() + 0.5;
+    }
     if (wanted && !running_ && monotonicSeconds() >= nextRadioTry_) startRadio();
     if (!wanted && running_) {
         stopRadio();
@@ -2332,8 +2358,13 @@ void Server::chooseController()
 
 int Server::run()
 {
-    dev_ = opt_.device.rfind("sim", 0) == 0 ? makeSimDevice(opt_.device) : makeAirspyHfDevice(opt_.serial);
-    if (!dev_) { logLine("error", "this program was built without libairspyhf: only '--device sim' is available"); return 2; }
+    if (opt_.device.rfind("sim", 0) == 0) dev_ = makeSimDevice(opt_.device);
+    else if (opt_.device == "rtlsdr") dev_ = makeRtlSdrDevice(opt_.serial);
+    else if (opt_.device == "rsp") dev_ = makeRspDevice(opt_.serial);
+    else if (opt_.device == "airspyhf") dev_ = makeAirspyHfDevice(std::strtoull(opt_.serial.c_str(), nullptr, 16));
+    else { logLine("error", "--device is airspyhf, rtlsdr, rsp or sim, not %s", opt_.device.c_str()); return 2; }
+    if (!dev_) { logLine("error", "this program was built without libairspyhf: '--device airspyhf' is not available"); return 2; }
+    info_ = dev_->info();                       // what is known of its kind before one is opened
     if (pipe(wakePipe_) != 0) { logLine("error", "cannot create wake pipe: %s", std::strerror(errno)); return 1; }
     fcntl(wakePipe_[0], F_SETFL, fcntl(wakePipe_[0], F_GETFL, 0) | O_NONBLOCK);
     fcntl(wakePipe_[1], F_SETFL, fcntl(wakePipe_[1], F_GETFL, 0) | O_NONBLOCK);
@@ -2343,6 +2374,7 @@ int Server::run()
         if (dev_->open(error)) { info_ = dev_->info(); infoKnown_ = true; dev_->close(); logLine("info", "radio: %s, serial %s, firmware %s", info_.name.c_str(), info_.serial.c_str(), info_.firmware.c_str()); }
         else logLine("warning", "the radio cannot be opened now (%s): it will be tried again when a client listens", error.c_str());
     }
+    fitTuning();
     loadConfig();
     loadUsage();
     loadVisitors();
@@ -2448,14 +2480,14 @@ int Server::run()
 void usage()
 {
     std::printf(
-        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+ to network clients, compressed,\n"
+        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+, RTL-SDR or SDRplay RSP to network clients, compressed,\n"
         "with SpyServer compatibility and a real-time web dashboard on the same port.\n\n"
         "  --port N             TCP port (default %d; 0 picks a free one and prints 'listening on N')\n"
         "  --bind ADDRESS       IPv4 address to listen on (default 0.0.0.0 = all interfaces)\n"
-        "  --device NAME        airspyhf (default), or sim for a simulated radio\n"
-        "  --serial HEX         which Airspy HF+ to use if there are several (default: the first one found)\n"
-        "  --rate N             sample rate until a client picks one (default 768000)\n"
-        "  --centre HZ          centre frequency until a client picks one (default 7200000)\n"
+        "  --device NAME        airspyhf (default), rtlsdr, rsp, or sim for a simulated radio\n"
+        "  --serial TEXT        which radio of that kind to use if there are several (default: the first one found)\n"
+        "  --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp 2000000)\n"
+        "  --centre HZ          centre frequency until a client picks one (default 7200000, or 100000000 if the radio has no HF)\n"
         "  --quality Q          floor:N (round N dB below the noise floor; default floor:6) or bits:N (fixed N-bit samples)\n"
         "  --buffer-seconds S   how much to queue for a slow client before dropping samples (default 5)\n"
         "  --max-clients N      default 4; the first SDR client to connect controls the radio\n"
@@ -2482,6 +2514,7 @@ void usage()
 int main(int argc, char** argv)
 {
     Options o;
+    bool rateGiven = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -2493,8 +2526,8 @@ int main(int argc, char** argv)
         else if (a == "--port") o.port = std::atoi(value().c_str());
         else if (a == "--bind") o.bind = value();
         else if (a == "--device") o.device = value();
-        else if (a == "--serial") o.serial = std::strtoull(value().c_str(), nullptr, 16);
-        else if (a == "--rate") o.rate = uint32_t(std::strtoul(value().c_str(), nullptr, 10));
+        else if (a == "--serial") o.serial = value();
+        else if (a == "--rate") { o.rate = uint32_t(std::strtoul(value().c_str(), nullptr, 10)); rateGiven = true; }
         else if (a == "--centre") o.centreHz = std::atof(value().c_str());
         else if (a == "--buffer-seconds") o.bufferSeconds = std::atof(value().c_str());
         else if (a == "--max-clients") o.maxClients = std::atoi(value().c_str());
@@ -2526,6 +2559,8 @@ int main(int argc, char** argv)
             o.quality = *q;
         } else { std::fprintf(stderr, "unknown option %s (see --help)\n", a.c_str()); return 2; }
     }
+    if (!rateGiven && o.device == "rtlsdr") o.rate = 2048000;
+    if (!rateGiven && o.device == "rsp") o.rate = 2000000;
     if (o.port < 0 || o.port > 65535 || o.maxClients < 1 || o.bufferSeconds <= 0 || o.settleMs < 0 || o.rate == 0 ||
         o.directoryHost.empty() || o.directoryPort < 1 || o.directoryPort > 65535 || !(o.directorySeconds >= 0.1) || !(o.idleSeconds >= 0)) {
         std::fprintf(stderr, "an option has a value that cannot be (see --help)\n");
