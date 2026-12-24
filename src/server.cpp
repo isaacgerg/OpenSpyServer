@@ -36,6 +36,7 @@
 #include "geodb.h"
 #include "health.h"
 #include "listening.h"
+#include "logfile.h"
 #include "mux.h"
 #include "platform.h"
 #include "quality.h"
@@ -71,6 +72,8 @@ int64_t realtimeNs()
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+LogFile logFile;                                     // open once the options are read
+
 #ifdef __GNUC__
 void logLine(const char* level, const char* format, ...) __attribute__((format(printf, 2, 3)));
 #endif
@@ -82,9 +85,12 @@ void logLine(const char* level, const char* format, ...)
     std::vsnprintf(text, sizeof text, format, args);
     va_end(args);
     for (char* p = text; *p; p++) if (uint8_t(*p) < 0x20 || *p == 0x7f) *p = '?';      // a client's text cannot begin a line of its own
-    const int64_t now = realtimeNs();
-    const tm parts = platform::utcTime(time_t(now / 1'000'000'000));
-    std::fprintf(stderr, "%02d:%02d:%02d.%03ld %-7s %s\n", parts.tm_hour, parts.tm_min, parts.tm_sec, long(now / 1'000'000 % 1000), level, text);
+    char line[1100];
+    std::snprintf(line, sizeof line, "%-7s %s", level, text);
+    static const bool hasTimes = platform::stderrHasTimes();
+    const std::string timed = logTime(realtimeNs()) + " " + line;
+    logFile.write(timed);
+    std::fprintf(stderr, "%s\n", hasTimes ? line : timed.c_str());
     std::fflush(stderr);
 }
 
@@ -2473,6 +2479,7 @@ void usage()
         "  --web-readonly       disable live settings mutations via the web UI\n"
         "  --web-host NAME      a further name the web page is reached by, such as radio.example.org (may be repeated)\n"
         "  --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)\n"
+        "  --log PATH           where the log is kept as well (default: the system's place for logs; none = no file)\n"
         "  --config PATH        load/save Web UI settings across restarts\n"
         "  --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    station details passed on to clients\n"
         "  --locations PATH     a city database (MaxMind DB format), for the map of who connected; see deploy/get-locations.sh\n"
@@ -2489,7 +2496,8 @@ void usage()
 int main(int argc, char** argv)
 {
     Options o;
-    bool rateGiven = false;
+    bool rateGiven = false, logGiven = false;
+    std::string logPath;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -2514,6 +2522,7 @@ int main(int argc, char** argv)
         else if (a == "--web-host") o.webHosts.push_back(value());
         else if (a == "--idle-seconds") o.idleSeconds = std::atof(value().c_str());
         else if (a == "--config") o.configPath = value();
+        else if (a == "--log") { logPath = value(); logGiven = true; }
         else if (a == "--locations") o.locationsPath = value();
         else if (a == "--outside") o.outside.push_back(value());
         else if (a == "--directory-seconds") o.directorySeconds = std::atof(value().c_str());
@@ -2550,5 +2559,11 @@ int main(int argc, char** argv)
     sigaction(SIGTERM, &sa, nullptr);
     signal(SIGPIPE, SIG_IGN);
 #endif
+    if (!logGiven) logPath = defaultLogPath(o.port);
+    if (logPath != "none" && !logPath.empty()) {
+        std::string error;
+        if (logFile.open(logPath, error)) logLine("info", "OpenSpyServer %s starts; this log is also kept in %s", Version, logPath.c_str());
+        else logLine("warning", "the log cannot be kept in %s: %s", logPath.c_str(), error.c_str());
+    }
     return Server(o).run();
 }

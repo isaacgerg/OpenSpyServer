@@ -13,6 +13,10 @@
 #include "../src/budget.h"
 #include "../src/geodb.h"
 #include "../src/listening.h"
+#include "../src/logfile.h"
+#include "../src/platform.h"
+#include <filesystem>
+#include <fstream>
 #include "../src/visitors.h"
 #include "../src/clientqueue.h"
 #include "../src/directory.h"
@@ -771,4 +775,49 @@ TEST(aDamagedCityDatabaseDoesNoHarm)
         oss::GeoDb db;
         if (db.openMemory(exact.data(), exact.size())) { db.find("203.0.113.7"); db.find("8.8.8.8"); }
     }
+}
+
+// ---------------------------------------------------------------- the log
+static std::string wholeFile(const std::string& path) { std::ifstream f(path, std::ios::binary); return {std::istreambuf_iterator<char>(f), {}}; }
+
+TEST(theLogFileStartsAnewWhenFullAndKeepsFive)
+{
+    const auto folder = std::filesystem::temp_directory_path() / ("oss-log-" + std::to_string(std::random_device{}()));
+    const std::string path = (folder / "deeper" / "a.log").string();
+    std::string error;
+    {
+        oss::LogFile log(100);
+        CHECK(log.open(path, error));
+        for (int i = 100; i < 200; i++) log.write("line " + std::to_string(i) + " of the log..");      // 22 bytes with the line end: 4 to a file
+    }
+    CHECK(wholeFile(path).find("line 199") != std::string::npos);
+    CHECK(wholeFile(path).size() <= 100);
+    std::string all;
+    for (int i = 5; i >= 1; i--) all += wholeFile(path + "." + std::to_string(i));
+    all += wholeFile(path);
+    std::string expected;
+    for (int i = 176; i < 200; i++) expected += "line " + std::to_string(i) + " of the log..\n";
+    CHECK(all == expected);                                                             // six files, nothing missing between them
+    CHECK(!std::filesystem::exists(path + ".6"));
+    {
+        oss::LogFile log(1000);                                                         // a new start goes on where the old one ended
+        CHECK(log.open(path, error));
+        log.write("again");
+    }
+    CHECK(wholeFile(path).find("line 199 of the log..\nagain\n") != std::string::npos);
+    oss::LogFile none;
+    CHECK(!none.open(folder.string(), error) && !error.empty());                        // a folder is not a file
+    none.write("goes nowhere");
+    std::filesystem::remove_all(folder);
+}
+
+TEST(aLogTimeHasItsDateAndZone)
+{
+    const std::string t = oss::logTime(1'798'148'773'827'000'000);                      // 2026-12-24 21:46:13.827 UTC
+    int y, mo, d, h, mi, s, ms, zh, zm;
+    char sign;
+    CHECK_MSG(t.size() == 30 && std::sscanf(t.c_str(), "%d-%d-%d %d:%d:%d.%d %c%d:%d", &y, &mo, &d, &h, &mi, &s, &ms, &sign, &zh, &zm) == 10, "%s", t.c_str());
+    tm p{};
+    p.tm_year = y - 1900; p.tm_mon = mo - 1; p.tm_mday = d; p.tm_hour = h; p.tm_min = mi; p.tm_sec = s;
+    CHECK_MSG(oss::platform::fromUtc(p) - (sign == '-' ? -1 : 1) * (zh * 3600 + zm * 60) == 1'798'148'773 && ms == 827, "%s", t.c_str());
 }

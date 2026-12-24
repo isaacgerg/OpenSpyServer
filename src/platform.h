@@ -59,6 +59,8 @@ bool replaceFile(const std::string& from, const std::string& to);    ///< rename
 /// A file as memory that is only read, brought in as it is looked at. nullptr: not a file that can be read, or empty.
 void* mapFile(const std::string& path, size_t& size);
 void unmapFile(void* memory, size_t size);
+bool isRoot();
+bool stderrHasTimes();                              ///< stderr goes to the systemd journal, which writes the time itself
 std::string systemName();                           ///< "Linux 6.12.0 aarch64"
 std::string defaultGateway();                       ///< the router's IPv4 address, or nothing
 }

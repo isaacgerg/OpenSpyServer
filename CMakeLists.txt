@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # The one place the version is written. The last number goes up by one with every push to GitHub.
-project(OpenSpyServer VERSION 0.2.8 LANGUAGES CXX)
+project(OpenSpyServer VERSION 0.2.9 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -29,7 +29,7 @@ target_link_libraries(oss PRIVATE oss_warnings)
 set_target_properties(oss PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The server's parts that need no sockets and no radio (tested on their own).
-add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp src/budget.cpp src/visitors.cpp src/listening.cpp src/geodb.cpp src/worldmap.cpp src/platform.cpp)
+add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp src/budget.cpp src/visitors.cpp src/listening.cpp src/geodb.cpp src/worldmap.cpp src/platform.cpp src/logfile.cpp)
 target_link_libraries(oss_parts PUBLIC oss PRIVATE oss_warnings ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(oss_parts PUBLIC ws2_32 iphlpapi)

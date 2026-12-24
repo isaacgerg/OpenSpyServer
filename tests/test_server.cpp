@@ -18,6 +18,7 @@
 #include <oss/client.h>
 #include "cityfile.h"
 #include "serverproc.h"
+#include <fstream>
 
 using oss::cfloat;
 using namespace std::chrono;
@@ -1199,4 +1200,29 @@ TEST(theTrafficGraphKeepsItsPastAsItWas)
     CHECK_MSG(changed == 0, "%d of %d looks", changed, looks);
     CHECK_MSG(before.size() >= 3 && before.size() <= 6, "%zu points", before.size());
     CHECK(before.size() >= 2 && *std::max_element(before.begin(), before.end()) > 1.05 * *std::min_element(before.begin(), before.end()));
+}
+
+TEST(theLogIsKeptInAFileWithDatesAndGoesOnAfterARestart)
+{
+    char folder[] = "/tmp/oss-test-logs-XXXXXX";
+    CHECK(mkdtemp(folder) != nullptr);
+    const std::string path = std::string(folder) + "/deeper/server.log";
+    auto text = [&] { std::ifstream f(path); return std::string(std::istreambuf_iterator<char>(f), {}); };
+    std::string first;
+    {
+        ServerProcess server({"--log", path});
+        CHECK(server.port() != 0);
+        first = text();
+        CHECK_MSG(server.log().find(first.substr(0, first.find('\n'))) != std::string::npos, "%s", server.log().c_str());       // the same lines in both places
+    }
+    int y = 0, zoneHours = 0;
+    char sign = 0;
+    CHECK_MSG(std::sscanf(first.c_str(), "%4d-%*2d-%*2d %*2d:%*2d:%*2d.%*3d %c%2d:%*2d info", &y, &sign, &zoneHours) == 3 && y >= 2026 && (sign == '+' || sign == '-'), "%s", first.c_str());
+    CHECK(text().find(" stopping\n") != std::string::npos);
+    { ServerProcess again({"--log", path}); CHECK(again.port() != 0); }
+    CHECK(text().rfind(first, 0) == 0 && text().size() > 2 * first.size());
+    { ServerProcess server({"--log", "/proc/nowhere/server.log"}); CHECK(server.port() != 0 && server.log().find("the log cannot be kept in") != std::string::npos); }
+    std::remove(path.c_str());
+    rmdir((std::string(folder) + "/deeper").c_str());
+    rmdir(folder);
 }

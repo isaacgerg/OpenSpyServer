@@ -255,8 +255,8 @@ The client undoes the last two steps and gets ordinary complex float samples.
 
 ## Download
 
-The latest version is in the [`binaries`](binaries) folder. The files keep their names from one version to the next, so
-these links always give the latest one.
+Ready-made programs for each system are in the [`binaries`](binaries) folder. The file names do not change between
+versions, so these links always give the latest version.
 
 | System | File |
 |---|---|
@@ -276,10 +276,10 @@ On Windows the version is also in the properties of the file, under Details.
   libraries to be installed.
 * The Linux programs need Raspberry Pi OS 12 (Bookworm), Debian 12, Ubuntu 22.04 or anything newer. The `airspyhf`
   package of the system gives ordinary users permission to use an Airspy HF+.
-* The programs are not signed. Windows may show a warning the first time. macOS refuses to start a downloaded program
-  until its mark is removed with `xattr -dr com.apple.quarantine openspyserver-macos`.
-* The Windows and macOS programs have been tested with the simulated radio (`--device sim`) only, and the Intel half of
-  the macOS programs has not been run.
+* The programs are not signed, so Windows may show a warning the first time. macOS marks a downloaded program and refuses
+  to start it until the mark is removed with `xattr -dr com.apple.quarantine openspyserver-macos`.
+* These programs have been tested with the simulated radio (`--device sim`) only. The Intel version for macOS has not been
+  run.
 
 ## Building from source
 
@@ -386,10 +386,30 @@ samples of an HF+ at 768 kS/s, and the daily budget of an outside address is use
     --config PATH        save and reload web UI settings, bans, the day's usage (PATH.usage), the
                          last day's visitors (PATH.visitors) and 90 days of listening times (PATH.listening)
                          across restarts
+    --log PATH           where the log is kept (none = no file); see the log file below
     --locations PATH     a city database in the MaxMind DB format, for the map of visitors
     --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
     --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on
     --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients
+
+### Log file
+
+The server logs who connects, what they change and any errors. The log appears in the window the server runs in and is
+also kept in a file, in the folder the system uses for logs:
+
+| System | Folder |
+|---|---|
+| Windows | `%LOCALAPPDATA%\OpenSpyServer` |
+| macOS | `~/Library/Logs/OpenSpyServer` |
+| Linux | `~/.local/state/openspyserver` |
+| Linux, as a service or as root | `/var/log/openspyserver` |
+
+The name of the file contains the port, such as `openspyserver-5555.log`, so that two servers do not share a file. A
+service set up before version 0.2.9 keeps its log in `/var/lib/openspyserver` until the new unit file is installed.
+
+Each line begins with the date, the time and the difference from UTC. When the file reaches 10 MB the server starts a new
+one, and it keeps the last five full files. The file contains the addresses of visitors, so on Linux and macOS only the
+user the server runs as can read it.
 
 ### Quality settings
 

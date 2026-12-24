@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <vector>
@@ -202,6 +203,8 @@ void* mapFile(const std::string& path, size_t& size)
     return p;
 }
 void unmapFile(void* memory, size_t) { UnmapViewOfFile(memory); }
+bool isRoot() { return false; }
+bool stderrHasTimes() { return false; }
 std::string systemName()
 {
     OSVERSIONINFOW v{};
@@ -261,6 +264,15 @@ void* mapFile(const std::string& path, size_t& size)
     return p;
 }
 void unmapFile(void* memory, size_t size) { ::munmap(memory, size); }
+bool isRoot() { return ::geteuid() == 0; }
+bool stderrHasTimes()
+{
+    const char* journal = std::getenv("JOURNAL_STREAM");            // the device and inode of the journal's end
+    unsigned long long device = 0, inode = 0;
+    struct stat st{};
+    return journal && std::sscanf(journal, "%llu:%llu", &device, &inode) == 2 && ::fstat(2, &st) == 0 &&
+           device == (unsigned long long)st.st_dev && inode == (unsigned long long)st.st_ino;
+}
 std::string systemName()
 {
     utsname u{};
