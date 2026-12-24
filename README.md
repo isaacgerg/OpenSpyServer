@@ -1,21 +1,66 @@
 # OpenSpyServer
 
 OpenSpyServer streams the full IQ band of an Airspy HF+, an RTL-SDR, an SDRplay RSP or an ADALM-PLUTO over the network,
-as SpyServer does for its radios, in 5 to 7 bits per IQ sample where SpyServer uses 16 or 32. I built it for a radio that
-sits on a Raspberry Pi at the far end of a Wi-Fi link.
+as SpyServer does for its radios, in 5 to 7 bits per IQ sample where SpyServer uses 16 or 32. SDR# and other SpyServer
+clients can connect to it. I built it for a radio that sits on a Raspberry Pi at the far end of a Wi-Fi link.
+
+## Download
+
+Ready-made programs for each system are in the [`binaries`](binaries) folder. The file names do not change between
+versions, so these links always give the latest version.
+
+| System | File |
+|---|---|
+| Windows 10 or later, 64-bit | [openspyserver-windows-x64.zip](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-windows-x64.zip) |
+| Linux on a PC, 64-bit | [openspyserver-linux-x64.tar.gz](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-linux-x64.tar.gz) |
+| Raspberry Pi OS and other Linux on ARM, 64-bit | [openspyserver-linux-arm64.tar.gz](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-linux-arm64.tar.gz) |
+| macOS 12 or later, Apple silicon and Intel | [openspyserver-macos.zip](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-macos.zip) |
+
+Each file contains the server (`openspyserver`), the [bridge for SDR#](#using-the-local-shim-oss-bridge) (`oss-bridge`)
+and the command-line client (`oss-cli`). Each program prints its version with `--version`:
+
+    ./openspyserver --version
+
+On Windows the version is also in the properties of the file, under Details.
+
+* Support for the Airspy HF+ is built in. The [other radios](#rtl-sdr-sdrplay-rsp-and-adalm-pluto) need their own
+  libraries to be installed.
+* The Linux programs need Raspberry Pi OS 12 (Bookworm), Debian 12, Ubuntu 22.04 or anything newer. The `airspyhf`
+  package of the system gives ordinary users permission to use an Airspy HF+.
+* The programs are not signed, so Windows may show a warning the first time. macOS marks a downloaded program and refuses
+  to start it until the mark is removed with `xattr -dr com.apple.quarantine openspyserver-macos`.
+* The program for 64-bit ARM runs with a real Airspy HF+ on a Raspberry Pi. The others have been tested with the
+  simulated radio (`--device sim`) only, and the Intel version for macOS has not been run.
+
+## Quick start
+
+The server runs on the machine that has the radio, and the listening program can be on any other machine on the network.
+
+1. The downloaded file is unpacked, and the server is started from the folder in it. This is the start on a Raspberry Pi
+   with an Airspy HF+:
+
+       tar xzf openspyserver-linux-arm64.tar.gz
+       cd openspyserver-linux-arm64
+       ./openspyserver
+
+   On Windows the command is `openspyserver.exe` in a Command Prompt. For [another radio](#rtl-sdr-sdrplay-rsp-and-adalm-pluto),
+   its name is added, such as `--device rtlsdr`. With `--device sim` the server runs without a radio, on simulated signals.
+2. SDR# connects to `sdr://HOST:5555`, where `HOST` is the name or address of that machine.
+3. The status page is at `http://HOST:5555/` in a browser. It shows the band and who is connected, and it changes the
+   settings of the radio.
+
+<img src="docs/img/webui.png" alt="Top of the OpenSpyServer status page: the band's spectrum with the part each client listens to marked in its color, one OpenShannon client at home and three SpyServer clients from outside with their locations, frequencies and daily budgets, and a 10-minute traffic graph" width="800">
+
+More: [features](#features) · [status page](#status-page) · [using the server](#using-the-server) ·
+[SDR# over Wi-Fi](#using-the-local-shim-oss-bridge) · [comparison with SpyServer](#comparison-with-spyserver) ·
+[measurements](#measurements) · [building from source](#building-from-source) · [writing a client](#writing-a-client)
+
+## Features
 
 OpenSpyServer is intended for software that needs every sample of a wide band from a radio on a weak link. It speaks
 its own compressed protocol (**OpenShannon**) alongside a clean-room SpyServer compatibility interface and a status
 web page on the same port (default 5555), or with the web page split onto its own port such as 80. A small C++ client
 library is in this repository, and [the protocol is documented](docs/PROTOCOL.md).
-
-OpenSpyServer is an independent project and is not affiliated with Airspy. The SpyServer compatibility interface is a
-clean-room implementation of the protocol; no source code from any other project was used to construct it, and there
-may be errors in it.
-
-<img src="docs/img/webui.png" alt="Top of the OpenSpyServer status page: the band's spectrum with the part each client listens to marked in its color, one OpenShannon client at home and three SpyServer clients from outside with their locations, frequencies and daily budgets, and a 10-minute traffic graph" width="800">
-
-## Features
 
 * OpenShannon sends the full band of the radio in 5 to 7 bits per IQ sample on a typical HF band and keeps its full
   dynamic range. Every block of samples carries its UTC time and the radio settings it was received with.
@@ -120,33 +165,139 @@ and longitude in degrees, with south and west negative, and the panel shows how 
 connect from the same outside address at once. The line below the form shows whether Airspy's directory accepted the
 last listing update, and the error if it did not.
 
-## The OpenShannon protocol
+## Using the server
 
-Streaming raw complex baseband over Wi-Fi spends most of the link on quantization noise below the RF noise floor of
-the band. OpenShannon replaces fixed 8-, 16-, or 32-bit sample formats with a protocol built around
-noise-floor-tracking compression, exact sample accounting, and versioned capability negotiation.
+The server is started on the machine with the radio:
 
-The OpenShannon protocol provides four main benefits over uncompressed IQ streaming:
+    ./openspyserver
 
-1. **Lower wire rate while keeping full dynamic range.** The server tracks the band's noise floor continuously, sets
-   the quantization step relative to that floor (half of the noise standard deviation by default, which raises the
-   floor by 0.09 dB), and Rice-codes each block in either the time domain or the DFT domain. On a typical HF band
-   this sends full-dynamic-range IQ in 5 to 7 bits per complex sample (9.8 Mbit/s at 1.475 MS/s) instead of 16, 32,
-   or 64 bits, and removes the need to track digital gain manually as band conditions change.
-2. **Sample-accurate timing, retunes, and drop accounting.** Every IQ block carries a 64-bit sample index, a UTC
-   nanosecond arrival timestamp, and a settings epoch number. Retunes start a new epoch announced before its first
-   block, so downstream DSP knows the exact sample boundary where center frequency, sample rate, or attenuation
-   changed. When a link stall fills a client's buffer (5 s by default), the server sends a `Dropped` message with the
-   first skipped sample index and count.
-3. **Version and capability negotiation (OpenShannon v2).** Clients open with a `Hello` message advertising a
-   supported version range (`proto_min`, `proto_max`) and a 64-bit capability bitmask (`caps`), while v1 clients
-   opening with `Set` continue to work unchanged. The server replies in `Info` with the negotiated version and
-   capability intersection. Negotiated v2 sessions add `Ping`/`Pong` probes and optional TLV extension headers in
-   message byte 3, so future codecs or per-client channels can be introduced without breaking older parsers.
-4. **Single-port multiplexing and local bridging.** One TCP port (default 5555) classifies each incoming connection
-   from its opening bytes as OpenShannon, SpyServer, or HTTP. Existing SpyServer clients such as SDR# can connect
-   directly, or connect over loopback through `oss-bridge` so the compressed OpenShannon stream crosses the Wi-Fi
-   link while SDR# receives full-rate Float32 or Int16 IQ locally.
+It listens on port 5555 by default and opens the radio when the first client asks for samples. The same port accepts
+OpenSpyServer clients, SpyServer clients (such as SDR#), and HTTP requests for the status and control web page
+(`http://HOST:5555/`). From another machine, the stream can be checked with `oss-cli`:
+
+    ./oss-cli HOST --rate 768000 --centre 7200000 --seconds 30
+
+`oss-cli` prints what the server and radio are, then a summary: Mbit/s, bits per sample, gaps, samples lost by the
+radio, samples dropped on the way, and the longest pause in the stream. The option `--out band.cf32` saves the
+samples.
+
+### Using the local shim (`oss-bridge`)
+
+To run SDR# in Full IQ mode over Wi-Fi without sending 24 to 49 Mbit/s of raw SpyServer samples over the air, run
+`oss-bridge` on the listening PC:
+
+    ./oss-bridge --remote 192.168.1.50:5555
+
+<img src="docs/img/shim-diagram.svg" alt="Architecture diagram showing openspyserver on a Raspberry Pi at 192.168.1.50 sending compressed OSS IQ over Wi-Fi to oss-bridge on a PC at 192.168.1.100, which feeds SDR# over localhost loopback at sdr://localhost:5555" width="820">
+
+`oss-bridge` connects to `openspyserver` using the compressed OpenShannon v2 protocol over the network, decodes the
+IQ stream locally, and serves a SpyServer endpoint alongside its own status page on `127.0.0.1:5555`. SDR# connects
+to `sdr://localhost:5555` and receives uncompressed Float32, Int24, Int16, or Uint8 IQ over loopback while only the
+compressed stream crosses Wi-Fi.
+
+<img src="docs/img/bridge.png" alt="OpenSpyServer Bridge web GUI showing 7.77 Mbps Wi-Fi input translated to 49.34 Mbps Float32 Full IQ for SDR# on localhost with zero drops" width="800">
+
+### RTL-SDR, SDRplay RSP and ADALM-PLUTO
+
+The kind of radio is chosen when the server is started:
+
+    ./openspyserver --device rtlsdr
+    ./openspyserver --device rsp
+    ./openspyserver --device pluto
+
+The ADALM-PLUTO has been tested with a real one. So far the RTL-SDR and the RSP have been tested with stand-ins for their
+libraries only.
+
+* An RTL-SDR needs librtlsdr, which is in the `rtl-sdr` package on Debian and Raspberry Pi OS. The server offers 0.25 to
+  2.4 MS/s. An RTL-SDR Blog V3 or V4 also receives from 500 kHz to 24 MHz. An RTL-SDR does not report lost samples, so the
+  server cannot count them.
+* An RSP needs version 3.07 or later of the API from [SDRplay](https://www.sdrplay.com/), with its service running. The
+  server offers 0.25 to 8 MS/s and uses antenna port A. The attenuation setting is the gain reduction after the mixer,
+  and the preamp setting changes the gain before it by about 20 dB. Airspy's directory has no entry for an RSP, so the
+  server cannot be listed there with one.
+* An ADALM-PLUTO (PlutoSDR) needs libiio 0.x, which is in the `libiio0` package on Debian and Raspberry Pi OS. The server
+  offers 0.3 to 6 MS/s and tunes over the range the Pluto reports, which is 325 MHz to 3.8 GHz as sold. It switches the
+  transmitter off when it opens the Pluto. A Pluto reports that samples were lost but not how many, so the server works
+  out the number from the time. `--serial` also takes a libiio address, such as `ip:192.168.2.1` for a Pluto on the
+  network.
+  In a test over USB to a virtual machine it lost no samples up to 3 MS/s, and a quarter of them at 4 MS/s. Airspy's
+  directory has no entry for a Pluto either.
+
+One server runs one radio, as with SpyServer. For two radios the server is started twice, with a different `--port` and
+`--config` for each. If the radios are of the same kind, `--serial` says which one each server uses.
+
+The processor time and the network rate grow with the sample rate. An RTL-SDR at 2.4 MS/s has about three times the
+samples of an HF+ at 768 kS/s, and the daily budget of an outside address is used up three times as fast.
+
+### Running as a service
+
+To run the server as a service on a Raspberry Pi, the install script is run from the build folder or from
+the folder of the download. If the user is not
+`pi`, `deploy/openspyserver.service` has to be edited first. The provided unit file puts the SDR listener on port
+5555 and the web status page on port 80 (`--web-port 80`), so port 5555 accepts SDR protocols only.
+
+    cd build && sh ../deploy/install.sh
+
+Because OpenSpyServer defaults to port 5555, it can replace stock SpyServer directly on that port, or run beside it
+on a different `--port`.
+
+### Server options
+
+    --port N             TCP port (default 5555)
+    --bind ADDRESS       address to listen on (default 0.0.0.0)
+    --web-port N         separate TCP port for the web page (0 disables HTTP; omit to share --port)
+    --web-bind ADDRESS   address for --web-port (default 0.0.0.0)
+    --device NAME        airspyhf (default), rtlsdr, rsp, pluto, or sim for a simulated radio
+    --serial TEXT        which radio of that kind, if there are several
+    --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp and pluto 2000000)
+    --centre HZ          centre frequency until a client picks one (default 7200000, or 100000000 without HF)
+    --quality Q          floor:N or bits:N (default floor:6)
+    --buffer-seconds S   how much to hold for a slow client before dropping (default 5)
+    --max-clients N      default 4; the first SDR client allowed to tune controls the radio, the rest listen
+    --settle-ms N        samples discarded after a retune while the radio settles (default 100)
+    --web-token TOKEN    require Bearer or X-Auth-Token for web control mutations
+    --web-readonly       disable live settings changes and disconnects from the web page
+    --web-host NAME      a further name the web page is reached by, such as radio.example.org
+    --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)
+    --config PATH        save and reload web UI settings, bans, the day's usage (PATH.usage), the
+                         last day's visitors (PATH.visitors) and 90 days of listening times (PATH.listening)
+                         across restarts
+    --log PATH           where the log is kept (none = no file); see the log file below
+    --locations PATH     a city database in the MaxMind DB format, for the map of visitors
+    --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
+    --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on
+    --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients
+
+### Log file
+
+The server logs who connects, what they change and any errors. The log appears in the window the server runs in and is
+also kept in a file, in the folder the system uses for logs:
+
+| System | Folder |
+|---|---|
+| Windows | `%LOCALAPPDATA%\OpenSpyServer` |
+| macOS | `~/Library/Logs/OpenSpyServer` |
+| Linux | `~/.local/state/openspyserver` |
+| Linux, as a service or as root | `/var/log/openspyserver` |
+
+The name of the file contains the port, such as `openspyserver-5555.log`, so that two servers do not share a file. A
+service set up before version 0.2.9 keeps its log in `/var/lib/openspyserver` until the new unit file is installed.
+
+Each line begins with the date, the time and the difference from UTC. When the file reaches 10 MB the server starts a new
+one, and it keeps the last five full files. The file contains the addresses of visitors, so on Linux and macOS only the
+user the server runs as can read it.
+
+### Quality settings
+
+| Setting              | Rounding step                              | Noise floor rises by | Typical cost             |
+|----------------------|--------------------------------------------|---------------------:|--------------------------|
+| `floor:0`            | the noise's standard deviation             | 0.35 dB              | 5 bits per sample        |
+| `floor:6` (default)  | half of that                               | 0.09 dB              | 7 bits per sample        |
+| `floor:12`           | a quarter                                  | 0.02 dB              | 9 bits per sample        |
+| `bits:12`, `bits:16` | fixed, like ordinary 12- or 16-bit samples | depends on the band  | 19 to 27 bits per sample |
+
+The fixed settings are provided for comparison and for cases where the floor estimate should not be relied on. They
+cost about three to four times as much, and the extra bits describe noise.
 
 ## Comparison with SpyServer
 
@@ -253,33 +404,33 @@ OpenSpyServer encodes the samples in three steps.
 
 The client undoes the last two steps and gets ordinary complex float samples.
 
-## Download
+## The OpenShannon protocol
 
-Ready-made programs for each system are in the [`binaries`](binaries) folder. The file names do not change between
-versions, so these links always give the latest version.
+Streaming raw complex baseband over Wi-Fi spends most of the link on quantization noise below the RF noise floor of
+the band. OpenShannon replaces fixed 8-, 16-, or 32-bit sample formats with a protocol built around
+noise-floor-tracking compression, exact sample accounting, and versioned capability negotiation.
 
-| System | File |
-|---|---|
-| Windows 10 or later, 64-bit | [openspyserver-windows-x64.zip](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-windows-x64.zip) |
-| Linux on a PC, 64-bit | [openspyserver-linux-x64.tar.gz](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-linux-x64.tar.gz) |
-| Raspberry Pi OS and other Linux on ARM, 64-bit | [openspyserver-linux-arm64.tar.gz](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-linux-arm64.tar.gz) |
-| macOS 12 or later, Apple silicon and Intel | [openspyserver-macos.zip](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-macos.zip) |
+The OpenShannon protocol provides four main benefits over uncompressed IQ streaming:
 
-Each file contains the server (`openspyserver`), the [bridge for SDR#](#using-the-local-shim-oss-bridge) (`oss-bridge`)
-and the command-line client (`oss-cli`). Each program prints its version with `--version`:
-
-    ./openspyserver --version
-
-On Windows the version is also in the properties of the file, under Details.
-
-* Support for the Airspy HF+ is built in. The [other radios](#rtl-sdr-sdrplay-rsp-and-adalm-pluto) need their own
-  libraries to be installed.
-* The Linux programs need Raspberry Pi OS 12 (Bookworm), Debian 12, Ubuntu 22.04 or anything newer. The `airspyhf`
-  package of the system gives ordinary users permission to use an Airspy HF+.
-* The programs are not signed, so Windows may show a warning the first time. macOS marks a downloaded program and refuses
-  to start it until the mark is removed with `xattr -dr com.apple.quarantine openspyserver-macos`.
-* These programs have been tested with the simulated radio (`--device sim`) only. The Intel version for macOS has not been
-  run.
+1. **Lower wire rate while keeping full dynamic range.** The server tracks the band's noise floor continuously, sets
+   the quantization step relative to that floor (half of the noise standard deviation by default, which raises the
+   floor by 0.09 dB), and Rice-codes each block in either the time domain or the DFT domain. On a typical HF band
+   this sends full-dynamic-range IQ in 5 to 7 bits per complex sample (9.8 Mbit/s at 1.475 MS/s) instead of 16, 32,
+   or 64 bits, and removes the need to track digital gain manually as band conditions change.
+2. **Sample-accurate timing, retunes, and drop accounting.** Every IQ block carries a 64-bit sample index, a UTC
+   nanosecond arrival timestamp, and a settings epoch number. Retunes start a new epoch announced before its first
+   block, so downstream DSP knows the exact sample boundary where center frequency, sample rate, or attenuation
+   changed. When a link stall fills a client's buffer (5 s by default), the server sends a `Dropped` message with the
+   first skipped sample index and count.
+3. **Version and capability negotiation (OpenShannon v2).** Clients open with a `Hello` message advertising a
+   supported version range (`proto_min`, `proto_max`) and a 64-bit capability bitmask (`caps`), while v1 clients
+   opening with `Set` continue to work unchanged. The server replies in `Info` with the negotiated version and
+   capability intersection. Negotiated v2 sessions add `Ping`/`Pong` probes and optional TLV extension headers in
+   message byte 3, so future codecs or per-client channels can be introduced without breaking older parsers.
+4. **Single-port multiplexing and local bridging.** One TCP port (default 5555) classifies each incoming connection
+   from its opening bytes as OpenShannon, SpyServer, or HTTP. Existing SpyServer clients such as SDR# can connect
+   directly, or connect over loopback through `oss-bridge` so the compressed OpenShannon stream crosses the Wi-Fi
+   link while SDR# receives full-rate Float32 or Int16 IQ locally.
 
 ## Building from source
 
@@ -294,135 +445,6 @@ Airspy HF+. It works on Linux, macOS and Windows. The libraries of the
 `tests/run_all.sh` runs the same tests twice, on a normal build and on one that stops at any memory error. They include
 attacks on the server from outside, such as floods of commands and damaged messages.
 
-The server is started on the machine with the radio:
-
-    build/openspyserver
-
-It listens on port 5555 by default and opens the radio when the first client asks for samples. The same port accepts
-OpenSpyServer clients, SpyServer clients (such as SDR#), and HTTP requests for the status and control web page
-(`http://HOST:5555/`). From another machine, the stream can be checked with `oss-cli`:
-
-    build/oss-cli HOST --rate 768000 --centre 7200000 --seconds 30
-
-`oss-cli` prints what the server and radio are, then a summary: Mbit/s, bits per sample, gaps, samples lost by the
-radio, samples dropped on the way, and the longest pause in the stream. The option `--out band.cf32` saves the
-samples.
-
-### Using the local shim (`oss-bridge`)
-
-To run SDR# in Full IQ mode over Wi-Fi without sending 24 to 49 Mbit/s of raw SpyServer samples over the air, run
-`oss-bridge` on the listening PC:
-
-    build/oss-bridge --remote 192.168.1.50:5555
-
-<img src="docs/img/shim-diagram.svg" alt="Architecture diagram showing openspyserver on a Raspberry Pi at 192.168.1.50 sending compressed OSS IQ over Wi-Fi to oss-bridge on a PC at 192.168.1.100, which feeds SDR# over localhost loopback at sdr://localhost:5555" width="820">
-
-`oss-bridge` connects to `openspyserver` using the compressed OpenShannon v2 protocol over the network, decodes the
-IQ stream locally, and serves a SpyServer endpoint alongside its own status page on `127.0.0.1:5555`. SDR# connects
-to `sdr://localhost:5555` and receives uncompressed Float32, Int24, Int16, or Uint8 IQ over loopback while only the
-compressed stream crosses Wi-Fi.
-
-<img src="docs/img/bridge.png" alt="OpenSpyServer Bridge web GUI showing 7.77 Mbps Wi-Fi input translated to 49.34 Mbps Float32 Full IQ for SDR# on localhost with zero drops" width="800">
-
-To run the server as a service on a Raspberry Pi, the install script is run from the build folder. If the user is not
-`pi`, `deploy/openspyserver.service` has to be edited first. The provided unit file puts the SDR listener on port
-5555 and the web status page on port 80 (`--web-port 80`), so port 5555 accepts SDR protocols only.
-
-    cd build && sh ../deploy/install.sh
-
-Because OpenSpyServer defaults to port 5555, it can replace stock SpyServer directly on that port, or run beside it
-on a different `--port`.
-
-### RTL-SDR, SDRplay RSP and ADALM-PLUTO
-
-The kind of radio is chosen when the server is started:
-
-    build/openspyserver --device rtlsdr
-    build/openspyserver --device rsp
-    build/openspyserver --device pluto
-
-The ADALM-PLUTO has been tested with a real one. So far the RTL-SDR and the RSP have been tested with stand-ins for their
-libraries only.
-
-* An RTL-SDR needs librtlsdr, which is in the `rtl-sdr` package on Debian and Raspberry Pi OS. The server offers 0.25 to
-  2.4 MS/s. An RTL-SDR Blog V3 or V4 also receives from 500 kHz to 24 MHz. An RTL-SDR does not report lost samples, so the
-  server cannot count them.
-* An RSP needs version 3.07 or later of the API from [SDRplay](https://www.sdrplay.com/), with its service running. The
-  server offers 0.25 to 8 MS/s and uses antenna port A. The attenuation setting is the gain reduction after the mixer,
-  and the preamp setting changes the gain before it by about 20 dB. Airspy's directory has no entry for an RSP, so the
-  server cannot be listed there with one.
-* An ADALM-PLUTO (PlutoSDR) needs libiio 0.x, which is in the `libiio0` package on Debian and Raspberry Pi OS. The server
-  offers 0.3 to 6 MS/s and tunes over the range the Pluto reports, which is 325 MHz to 3.8 GHz as sold. It switches the
-  transmitter off when it opens the Pluto. A Pluto reports that samples were lost but not how many, so the server works
-  out the number from the time. `--serial` also takes a libiio address, such as `ip:192.168.2.1` for a Pluto on the
-  network.
-  In a test over USB to a virtual machine it lost no samples up to 3 MS/s, and a quarter of them at 4 MS/s. Airspy's
-  directory has no entry for a Pluto either.
-
-One server runs one radio, as with SpyServer. For two radios the server is started twice, with a different `--port` and
-`--config` for each. If the radios are of the same kind, `--serial` says which one each server uses.
-
-The processor time and the network rate grow with the sample rate. An RTL-SDR at 2.4 MS/s has about three times the
-samples of an HF+ at 768 kS/s, and the daily budget of an outside address is used up three times as fast.
-
-### Server options
-
-    --port N             TCP port (default 5555)
-    --bind ADDRESS       address to listen on (default 0.0.0.0)
-    --web-port N         separate TCP port for the web page (0 disables HTTP; omit to share --port)
-    --web-bind ADDRESS   address for --web-port (default 0.0.0.0)
-    --device NAME        airspyhf (default), rtlsdr, rsp, pluto, or sim for a simulated radio
-    --serial TEXT        which radio of that kind, if there are several
-    --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp and pluto 2000000)
-    --centre HZ          centre frequency until a client picks one (default 7200000, or 100000000 without HF)
-    --quality Q          floor:N or bits:N (default floor:6)
-    --buffer-seconds S   how much to hold for a slow client before dropping (default 5)
-    --max-clients N      default 4; the first SDR client allowed to tune controls the radio, the rest listen
-    --settle-ms N        samples discarded after a retune while the radio settles (default 100)
-    --web-token TOKEN    require Bearer or X-Auth-Token for web control mutations
-    --web-readonly       disable live settings changes and disconnects from the web page
-    --web-host NAME      a further name the web page is reached by, such as radio.example.org
-    --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)
-    --config PATH        save and reload web UI settings, bans, the day's usage (PATH.usage), the
-                         last day's visitors (PATH.visitors) and 90 days of listening times (PATH.listening)
-                         across restarts
-    --log PATH           where the log is kept (none = no file); see the log file below
-    --locations PATH     a city database in the MaxMind DB format, for the map of visitors
-    --outside ADDRESS    an address in the home network that passes strangers on, such as a relay
-    --directory HOST:PORT  --directory-seconds S    where and how often the directory listing is sent, when it is on
-    --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    passed on to clients
-
-### Log file
-
-The server logs who connects, what they change and any errors. The log appears in the window the server runs in and is
-also kept in a file, in the folder the system uses for logs:
-
-| System | Folder |
-|---|---|
-| Windows | `%LOCALAPPDATA%\OpenSpyServer` |
-| macOS | `~/Library/Logs/OpenSpyServer` |
-| Linux | `~/.local/state/openspyserver` |
-| Linux, as a service or as root | `/var/log/openspyserver` |
-
-The name of the file contains the port, such as `openspyserver-5555.log`, so that two servers do not share a file. A
-service set up before version 0.2.9 keeps its log in `/var/lib/openspyserver` until the new unit file is installed.
-
-Each line begins with the date, the time and the difference from UTC. When the file reaches 10 MB the server starts a new
-one, and it keeps the last five full files. The file contains the addresses of visitors, so on Linux and macOS only the
-user the server runs as can read it.
-
-### Quality settings
-
-| Setting              | Rounding step                              | Noise floor rises by | Typical cost             |
-|----------------------|--------------------------------------------|---------------------:|--------------------------|
-| `floor:0`            | the noise's standard deviation             | 0.35 dB              | 5 bits per sample        |
-| `floor:6` (default)  | half of that                               | 0.09 dB              | 7 bits per sample        |
-| `floor:12`           | a quarter                                  | 0.02 dB              | 9 bits per sample        |
-| `bits:12`, `bits:16` | fixed, like ordinary 12- or 16-bit samples | depends on the band  | 19 to 27 bits per sample |
-
-The fixed settings are provided for comparison and for cases where the floor estimate should not be relied on. They
-cost about three to four times as much, and the extra bits describe noise.
-
 ## Writing a client
 
 A client needs four files: `include/oss/codec.h`, `include/oss/protocol.h`, `src/codec.cpp` and `src/protocol.cpp`.
@@ -432,6 +454,9 @@ language.
 
 ## Notes
 
+* OpenSpyServer is an independent project and is not affiliated with Airspy. The SpyServer compatibility interface is a
+  clean-room implementation of the protocol; no source code from any other project was used to construct it, and there
+  may be errors in it.
 * There is no password for listening and no encryption. Anyone who can reach the port can listen unless their address
   is banned, and the first client to connect that is allowed to tune controls the radio. If the port is opened to the
   internet, the web page should be on its own port (`--web-port`) and that port kept closed to the outside.
