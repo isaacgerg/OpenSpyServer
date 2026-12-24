@@ -1,8 +1,8 @@
 # OpenSpyServer
 
-OpenSpyServer streams the full IQ band of an Airspy HF+, an RTL-SDR, an SDRplay RSP or an ADALM-PLUTO over the network,
-as SpyServer does for its radios, in 5 to 7 bits per IQ sample where SpyServer uses 16 or 32. SDR# and other SpyServer
-clients can connect to it. I built it for a radio that sits on a Raspberry Pi at the far end of a Wi-Fi link.
+OpenSpyServer streams the full IQ band of an Airspy HF+, an RTL-SDR, an SDRplay RSP or an ADALM-PLUTO over the network.
+It is a drop-in, open-source replacement for SpyServer with extra features, including a web interface, client management
+tools, and support for more efficient IQ streaming protocols.
 
 ## Download
 
@@ -195,7 +195,7 @@ IQ stream locally, and serves a SpyServer endpoint alongside its own status page
 to `sdr://localhost:5555` and receives uncompressed Float32, Int24, Int16, or Uint8 IQ over loopback while only the
 compressed stream crosses Wi-Fi.
 
-<img src="docs/img/bridge.png" alt="OpenSpyServer Bridge web GUI showing 7.77 Mbps Wi-Fi input translated to 49.34 Mbps Float32 Full IQ for SDR# on localhost with zero drops" width="800">
+<img src="docs/img/bridge.png" alt="OpenSpyServer Bridge web GUI showing 7.75 Mbps Wi-Fi input translated to 49.17 Mbps Float32 Full IQ for SDR# on localhost with zero drops" width="800">
 
 ### RTL-SDR, SDRplay RSP and ADALM-PLUTO
 
