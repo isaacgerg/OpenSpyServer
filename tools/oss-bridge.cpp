@@ -380,7 +380,8 @@ private:
     std::vector<std::unique_ptr<LocalConn>> conns_;
     uint64_t nextId_ = 1;
     std::vector<cfloat> fftHistory_;
-    std::deque<web::LogEntry> events_;
+    struct LogEntry { std::string ts, ip, msg; };
+    std::deque<LogEntry> events_;
     double totalTxMbps_ = 0;
 };
 

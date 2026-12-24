@@ -18,13 +18,13 @@ void Listening::prune(int64_t today)
     while (!days_.empty() && days_.begin()->first <= today - KeepDays) days_.erase(days_.begin());
 }
 
-std::vector<Listening::Row> Listening::sums(int64_t today, int days, size_t most) const
+std::vector<Listening::Row> Listening::sums(int64_t today, int days, const ToUtc& toUtc, size_t most) const
 {
-    std::map<What, uint64_t> all;
+    std::map<std::pair<What, int>, uint64_t> all;       // an hour is another one in UTC when the clocks have changed
     for (auto it = days_.upper_bound(today - days); it != days_.end(); ++it)
-        for (const auto& [what, seconds] : it->second) all[what] += seconds;
+        for (const auto& [what, seconds] : it->second) all[{what, toUtc ? toUtc(it->first, what.hour) : what.hour}] += seconds;
     std::vector<Row> rows;
-    for (const auto& [what, seconds] : all) rows.push_back({what, seconds});
+    for (const auto& [key, seconds] : all) rows.push_back({key.first, seconds, key.second});
     std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.seconds > b.seconds; });
     if (rows.size() > most) rows.resize(most);
     return rows;

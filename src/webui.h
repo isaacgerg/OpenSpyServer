@@ -81,7 +81,7 @@ struct ClientSnapshot {
 };
 
 struct LogEntry {
-    std::string ts;
+    int64_t time = 0;               ///< seconds since 1970
     std::string ip;
     std::string msg;
 };

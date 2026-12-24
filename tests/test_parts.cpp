@@ -644,7 +644,11 @@ TEST(listeningIsSummedByHourAndKeptFor90Days)
     l.add(1007, fm, 40);
     const auto week = l.sums(1007, 7);                                  // days 1001 to 1007
     CHECK(week.size() == 3 && week[0].what == fm && week[0].seconds == 40 && week[1].what == ham && week[1].seconds == 30);
-    CHECK(l.sums(1007, 30)[0].seconds == 90 && l.sums(1007, 30, 1).size() == 1);
+    CHECK(l.sums(1007, 30)[0].seconds == 90 && l.sums(1007, 30, {}, 1).size() == 1);
+    // Days 1000 and 1006 differ in what hour it was in UTC, as when the clocks change in between.
+    const auto shifted = l.sums(1007, 30, [](int64_t day, int hour) { return (hour + (day < 1003 ? 4 : 5)) % 24; });
+    CHECK(shifted.size() == 4 && shifted[0].what == ham && shifted[0].seconds == 60 && shifted[0].utcHour == 0);
+    CHECK(shifted[2].what == ham && shifted[2].seconds == 30 && shifted[2].utcHour == 1 && shifted[1].utcHour == 8);
     oss::Listening again;
     again.load(l.save());
     CHECK(again.save() == l.save() && again.firstDay() == 1000);

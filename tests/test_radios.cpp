@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The server with an Airspy HF+, an RTL-SDR and an SDRplay RSP: the real program, with stand-ins for the radios'
-// libraries (fake_airspyhf.cpp, fake_rtlsdr.cpp, fake_sdrplay.cpp) that write down what they are told and hear one carrier.
+// The server with an Airspy HF+, an RTL-SDR, an SDRplay RSP and an ADALM-PLUTO: the real program, with stand-ins for the radios'
+// libraries (fake_airspyhf.cpp, fake_rtlsdr.cpp, fake_sdrplay.cpp, fake_iio.cpp) that write down what they are told and hear one carrier.
 #include "check.h"
 #include <arpa/inet.h>
 #include <chrono>
@@ -24,9 +24,10 @@ struct Radio {
         setenv("FAKE_RADIO_LOG", log.c_str(), 1);
         setenv("OSS_RTLSDR_LIB", FAKE_RTLSDR, 1);
         setenv("OSS_SDRPLAY_LIB", FAKE_SDRPLAY, 1);
+        setenv("OSS_IIO_LIB", FAKE_IIO, 1);
     }
     ~Radio() { clear(); }
-    void clear() { std::remove(log.c_str()); for (const char* o : {"unplug", "busy", "gap", "count-all", "overload", "quiet", "no-open", "no-rate", "no-start"}) forget(o); }
+    void clear() { std::remove(log.c_str()); for (const char* o : {"unplug", "busy", "gap", "count-all", "overload", "quiet", "no-open", "no-rate", "no-start", "no-quiet-tx"}) forget(o); }
     void order(const char* what) { std::ofstream(log + "." + what) << "\n"; }
     void forget(const char* what) { std::remove((log + "." + what).c_str()); }
     std::string said() const { std::ifstream f(log); std::stringstream s; s << f.rdbuf(); return s.str(); }
@@ -215,7 +216,8 @@ TEST(aRadioThatFailsIsReportedAndTriedAgain)
 {
     const std::vector<std::pair<const char*, const char*>> cases = {
         {"airspyhf", "no-open"}, {"airspyhf", "no-rate"}, {"airspyhf", "no-start"},
-        {"rtlsdr", "no-open"}, {"rtlsdr", "no-rate"}, {"rtlsdr", "no-start"}, {"rsp", "no-open"}, {"rsp", "no-start"}};
+        {"rtlsdr", "no-open"}, {"rtlsdr", "no-rate"}, {"rtlsdr", "no-start"}, {"rsp", "no-open"}, {"rsp", "no-start"},
+        {"pluto", "no-open"}, {"pluto", "no-rate"}, {"pluto", "no-start"}, {"pluto", "no-quiet-tx"}};
     for (const auto& [kind, order] : cases) {
         Radio radio;
         ServerProcess server({}, kind, programFor(kind));
@@ -232,7 +234,7 @@ TEST(aRadioThatFailsIsReportedAndTriedAgain)
 
 TEST(anUnpluggedRadioIsFoundAgain)
 {
-    for (const char* kind : {"airspyhf", "rtlsdr", "rsp"}) {
+    for (const char* kind : {"airspyhf", "rtlsdr", "rsp", "pluto"}) {
         Radio radio;
         ServerProcess server({}, kind, programFor(kind));
         Listener l;
@@ -279,6 +281,46 @@ TEST(anRspIsHeardTunedAndSet)
     CHECK(radio.says("uninit\nrelease"));
 }
 
+TEST(aPlutoIsHeardTunedAndSet)
+{
+    Radio radio;
+    ServerProcess server({}, "pluto");
+    Listener l;
+    l.carrierHz = 400.1e6;
+    CHECK(l.open(server.port()));
+    CHECK(Listener::get(l.info, "device") == "ADALM-PLUTO" && Listener::get(l.info, "kind") == "pluto" && Listener::get(l.info, "bits") == "12");
+    CHECK(Listener::get(l.info, "serial") == "1044730000000001" && Listener::get(l.info, "firmware") == "v0.34");
+    CHECK(Listener::get(l.info, "min_hz") == "325000000" && Listener::get(l.info, "max_hz") == "3800000000");
+    CHECK(Listener::get(l.state, "centre_hz") == "325000000" && Listener::get(l.state, "rate") == "2000000");
+    l.c.send({{"centre_hz", "400000000"}, {"streaming", "1"}});
+    CHECK(l.until([&] { return Listener::get(l.state, "centre_hz") == "400000000"; }, 3) && l.more(20));
+    CHECK_MSG(std::abs(l.carrier - 0.25) < 0.01, "%f", l.carrier);
+    // The transmitter is off before anything else is done, and below 2.08 MS/s the converter runs eight times as fast.
+    CHECK_MSG(radio.said().find("open usb:1.2.5\ntx-lo powerdown 1") == 0, "%s", radio.said().c_str());
+    CHECK_MSG(radio.said().find("rx sampling_frequency 16000000\ni sampling_frequency 2000000\nrx rf_bandwidth 1600000") != std::string::npos, "%s", radio.said().c_str());
+    CHECK(radio.said().find("rx gain_control_mode slow_attack") != std::string::npos);
+    l.c.send({{"centre_hz", "399900000"}, {"agc", "0"}, {"att_db", "30"}});
+    CHECK_MSG(radio.says("rx-lo frequency 399900000") && radio.says("rx gain_control_mode manual\nrx hardwaregain 43"), "%s", radio.said().c_str());
+    CHECK(l.until([&] { return Listener::get(l.state, "centre_hz") == "399900000"; }, 3) && l.more(20));
+    CHECK_MSG(std::abs(l.carrier - 0.25) < 0.01, "%f", l.carrier);
+    l.c.send({{"centre_hz", "2400000000"}});
+    CHECK_MSG(radio.says("rx hardwaregain 41"), "%s", radio.said().c_str());      // its highest gain is 2 dB lower there
+    l.c.send({{"rate", "4000000"}, {"centre_hz", "400000000"}});
+    CHECK(radio.says("rx sampling_frequency 4000000\ni sampling_frequency 4000000"));
+    CHECK(l.until([&] { return Listener::get(l.state, "rate") == "4000000" && Listener::get(l.state, "centre_hz") == "400000000"; }, 3) && l.more(20));
+    CHECK_MSG(std::abs(l.carrier - 0.25) < 0.01, "%f", l.carrier);
+    CHECK(l.lost == 0);
+    radio.order("gap");
+    CHECK_MSG(l.until([&] { return l.lost > 0; }, 3) && l.more(10) && l.lost == 40000, "%llu", (unsigned long long)l.lost);
+    const auto spy = spyInfo(server.port());
+    CHECK(spy.size() == 12 && spy[0] == 2 && spy[2] == 4000000 && spy[7] == 325000000 && spy[8] == 3800000000 && spy[9] == 12);
+    CHECK(post(server.port(), "/api/directory", "{\"directory_enabled\":true}").find("400") != std::string::npos);
+    l.c.send({{"streaming", "0"}});
+    CHECK(radio.says("end\nclose"));
+    CHECK(ServerProcess({"--serial", "1044730000000002"}, "pluto").log().find("serial 1044730000000002") != std::string::npos);
+    CHECK(ServerProcess({"--serial", "1234"}, "pluto").log().find("no Pluto has the serial number 1234") != std::string::npos);
+}
+
 TEST(samplesAnRspLosesAreCountedAtEveryRate)
 {
     for (const bool countAll : {false, true})
@@ -302,7 +344,7 @@ TEST(samplesAnRspLosesAreCountedAtEveryRate)
 /// With no noise to measure, the rounding once went on to 23 bits: 38 bits per sample for an 8-bit radio.
 TEST(roundingIsNeverFinerThanTheRadio)
 {
-    for (const char* kind : {"rtlsdr", "rsp"}) {
+    for (const char* kind : {"rtlsdr", "rsp", "pluto"}) {
         Radio radio;
         radio.order("quiet");
         ServerProcess server({}, kind);
@@ -311,8 +353,9 @@ TEST(roundingIsNeverFinerThanTheRadio)
         l.c.send({{"streaming", "1"}});
         CHECK(l.more(60));
         const bool rtl = std::string(kind) == "rtlsdr";
-        CHECK_MSG(l.stepSize >= (rtl ? 1 / 511.0 : 1 / 65537.0), "%s: %g", kind, l.stepSize);
-        CHECK_MSG(l.bits < (rtl ? 21 : 33), "%s: %.1f bits", kind, l.bits);
+        const bool pluto = std::string(kind) == "pluto";
+        CHECK_MSG(l.stepSize >= (rtl ? 1 / 511.0 : pluto ? 1 / 8193.0 : 1 / 65537.0), "%s: %g", kind, l.stepSize);
+        CHECK_MSG(l.bits < (rtl ? 21 : pluto ? 28 : 33), "%s: %.1f bits", kind, l.bits);
     }
 }
 
@@ -321,8 +364,10 @@ TEST(aMissingLibraryOrAnUnknownRadioIsSaidPlainly)
     Radio radio;
     setenv("OSS_RTLSDR_LIB", "/nonexistent", 1);
     setenv("OSS_SDRPLAY_LIB", "/nonexistent", 1);
+    setenv("OSS_IIO_LIB", "/nonexistent", 1);
+    CHECK(ServerProcess({}, "pluto").log().find("libiio is not installed") != std::string::npos);
     CHECK(ServerProcess({}, "rtlsdr").log().find("librtlsdr is not installed") != std::string::npos);
     CHECK(ServerProcess({}, "rsp").log().find("the SDRplay API is not installed") != std::string::npos);
     ServerProcess unknown({}, "hackrf");
-    CHECK(unknown.port() == 0 && unknown.log().find("--device is airspyhf, rtlsdr, rsp or sim, not hackrf") != std::string::npos);
+    CHECK(unknown.port() == 0 && unknown.log().find("--device is airspyhf, rtlsdr, rsp, pluto or sim, not hackrf") != std::string::npos);
 }

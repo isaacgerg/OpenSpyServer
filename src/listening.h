@@ -4,6 +4,7 @@
 // Needs no sockets and no clock of its own.
 #include <compare>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -20,7 +21,9 @@ public:
         bool outside = false;       ///< by somebody outside the home network
         auto operator<=>(const What&) const = default;
     };
-    struct Row { What what; uint64_t seconds = 0; };
+    struct Row { What what; uint64_t seconds = 0; int utcHour = 0; };
+    /// The hour in UTC of an hour of a day by the server's own time.
+    using ToUtc = std::function<int(int64_t day, int hour)>;
 
     static constexpr int KeepDays = 90;
     static constexpr size_t MaxPerDay = 1000;
@@ -29,7 +32,7 @@ public:
     void add(int64_t day, const What& what, uint32_t seconds);
     void prune(int64_t today);
     /// The sums over the last `days` days, today included; the longest `most` of them.
-    std::vector<Row> sums(int64_t today, int days, size_t most = 5000) const;
+    std::vector<Row> sums(int64_t today, int days, const ToUtc& toUtc = {}, size_t most = 5000) const;
     int64_t firstDay() const { return days_.empty() ? -1 : days_.begin()->first; }
 
     std::string save() const;

@@ -570,6 +570,7 @@ TEST(webDashboardSseAndLiveSettingsControlWorkOnSamePort)
     const std::string html = httpExchange(server.port(), "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(html.find("200 OK") != std::string::npos && html.find("text/html") != std::string::npos);
     CHECK(html.find("EventSource('/events')") != std::string::npos);
+    CHECK(html.find("id=\"clock\"") != std::string::npos);                 // the button for UTC or local times
 
     // GET /api/state returns JSON with connected OSS client
     const std::string stateJson = httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -1092,6 +1093,26 @@ TEST(whatIsListenedToIsCountedAndRemembered)
     clean();
     ServerProcess all({"--outside", "127.0.0.1"});                      // strangers do not see it
     CHECK(heard(all.port(), "7").find("403 Forbidden") != std::string::npos);
+}
+
+/// The page shows every time in one zone, so it gets them as seconds since 1970 and the hours of the chart in both.
+TEST(timesAreSentSoThatThePageCanShowThemInAnyZone)
+{
+    const std::string cfg = "/tmp/oss_test_zone_" + std::to_string(getpid()) + ".conf", was = std::getenv("TZ") ? std::getenv("TZ") : "";
+    setenv("TZ", "XYZ5", 1);                                            // five hours behind UTC all year
+    const long today = long((std::time(nullptr) - 5 * 3600) / 86400);
+    { std::ofstream f(cfg + ".listening"); f << today << " 20 7200 48000 1 60\n" << today << " 3 7100 48000 0 30\n"; }
+    ServerProcess server({"--config", cfg});
+    if (was.empty()) unsetenv("TZ"); else setenv("TZ", was.c_str(), 1);
+    auto get = [&](const char* path) { return httpExchange(server.port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+    const std::string h = get("/api/listening/7");
+    CHECK_MSG(h.find("[[20,7200,48000,1,60,1],[3,7100,48000,0,30,8]]") != std::string::npos, "%s", h.c_str());
+    Session s;
+    CHECK(s.open(server.port()));
+    const std::string state = get("/api/state");
+    const size_t at = state.find("\"events\":[{\"time\":");
+    CHECK_MSG(at != std::string::npos && std::abs(std::atoll(state.c_str() + at + 18) - (long long)std::time(nullptr)) <= 5, "%s", state.c_str());
+    for (const char* end : {"", ".usage", ".visitors", ".listening"}) std::remove((cfg + end).c_str());
 }
 
 TEST(aConnectedClientFromOutsideHasALocation)

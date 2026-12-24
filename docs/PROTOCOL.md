@@ -109,7 +109,7 @@ and Q.
 | `min_hz`, `max_hz`              | Tuning range for the center frequency                         |
 | `att_db`                        | Supported attenuator settings in dB, comma-separated          |
 | `agc`, `lna`                    | `1` if the radio has that feature                             |
-| `kind`                          | `airspyhf`, `rtlsdr`, `rsp` or `sim`                          |
+| `kind`                          | `airspyhf`, `rtlsdr`, `rsp`, `pluto` or `sim`                 |
 | `bits`                          | Bits per sample of the radio                                  |
 | `buffer_seconds`                | How many seconds of stream the server will hold for a slow client |
 | `station`, `antenna`, `latitude`, `longitude` | Optional. Whatever the server was started with  |

@@ -46,8 +46,10 @@ public:
 std::unique_ptr<Device> makeSimDevice(const std::string& options);
 /// The Airspy HF+ family through libairspyhf. nullptr when this program was built without the library.
 std::unique_ptr<Device> makeAirspyHfDevice(uint64_t serial);
-/// An RTL-SDR, and an SDRplay RSP: the first free one, or the one with this serial number. Their libraries are loaded by open().
+/// An RTL-SDR, an SDRplay RSP and an ADALM-PLUTO: the first one, or the one with this serial number. Their libraries are
+/// loaded by open(). A Pluto's can also be a libiio address, such as ip:192.168.2.1.
 std::unique_ptr<Device> makeRtlSdrDevice(const std::string& serial);
 std::unique_ptr<Device> makeRspDevice(const std::string& serial);
+std::unique_ptr<Device> makePlutoDevice(const std::string& serial);
 
 } // namespace oss

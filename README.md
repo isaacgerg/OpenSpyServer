@@ -1,8 +1,8 @@
 # OpenSpyServer
 
-OpenSpyServer streams the full IQ band of an Airspy HF+, an RTL-SDR or an SDRplay RSP over the network, as SpyServer
-does for its radios, in 5 to 7 bits per IQ sample where SpyServer uses 16 or 32. I built it for a radio that sits on a Raspberry Pi at the far end of a Wi-Fi
-link.
+OpenSpyServer streams the full IQ band of an Airspy HF+, an RTL-SDR, an SDRplay RSP or an ADALM-PLUTO over the network,
+as SpyServer does for its radios, in 5 to 7 bits per IQ sample where SpyServer uses 16 or 32. I built it for a radio that
+sits on a Raspberry Pi at the far end of a Wi-Fi link.
 
 OpenSpyServer is intended for software that needs every sample of a wide band from a radio on a weak link. It speaks
 its own compressed protocol (**OpenShannon**) alongside a clean-room SpyServer compatibility interface and a status
@@ -74,8 +74,9 @@ below the list set the sample rate up to which a stream is free and the size of 
 
 <img src="docs/img/webui-bans.png" alt="Banned Addresses panel with one address and its Remove button" width="800">
 
-The log shows the last 100 events in UTC. The lists of daily budgets and of visitors have a Ban button for each address,
-which asks before it bans, and the Remove button lifts the ban.
+The log shows the last 100 events. The Times button at the top of the page switches every time on it between UTC and the
+browser's local time, and the browser remembers the choice. The lists of daily budgets and of visitors have a Ban button
+for each address, which asks before it bans, and the Remove button lifts the ban.
 
 ### Radio settings
 
@@ -90,7 +91,8 @@ These settings take effect while clients are listening. Client Control decides w
 A grid of squares shows when each band is listened to: one column for each hour of the day and one row for each band
 that was used. A brighter square means more listening time. Pointing at a square gives its frequencies and stream
 widths. Beside the grid are the most used frequencies and the time spent at each width. The buttons above it choose the
-last 7, 30 or 90 days, and all clients or only those from outside.
+last 7, 30 or 90 days, and all clients or only those from outside. The hours are the server's own time, or UTC when the
+Times button is set to it.
 
 A frequency counts once a client has received samples on it for 10 seconds. The waterfall alone does not count, and a
 full-band stream counts at its center. No addresses are stored with these times.
@@ -158,7 +160,7 @@ The OpenShannon protocol provides four main benefits over uncompressed IQ stream
 | Timestamps                     | None                                              | UTC time of the first sample of every block             |
 | Server health                  | Not reported                                      | CPU temperature, Pi under-voltage and throttling, Wi-Fi signal, clock sync and queue depth, once a second |
 | Clients                        | SDR#, SDR++ and others                            | OpenShannon clients, SpyServer clients, and a status web page |
-| Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+, RTL-SDR, SDRplay RSP                        |
+| Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+, RTL-SDR, SDRplay RSP, ADALM-PLUTO           |
 | Narrow-band and FFT-only modes | Yes                                               | Yes on the SpyServer interface; OpenShannon sends the whole band |
 | Runs on                        | Windows and Linux                                 | Server on Linux; client library and `oss-bridge` on Windows and Linux |
 
@@ -254,7 +256,7 @@ The client undoes the last two steps and gets ordinary complex float samples.
 ## Getting started
 
 A build needs Linux, a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](https://github.com/airspy/airspyhf) for
-the Airspy HF+. The libraries of the [other radios](#rtl-sdr-and-sdrplay-rsp) are not needed for the build.
+the Airspy HF+. The libraries of the [other radios](#rtl-sdr-sdrplay-rsp-and-adalm-pluto) are not needed for the build.
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j
@@ -302,14 +304,15 @@ To run the server as a service on a Raspberry Pi, the install script is run from
 Because OpenSpyServer defaults to port 5555, it can replace stock SpyServer directly on that port, or run beside it
 on a different `--port`.
 
-### RTL-SDR and SDRplay RSP
+### RTL-SDR, SDRplay RSP and ADALM-PLUTO
 
 The kind of radio is chosen when the server is started:
 
     build/openspyserver --device rtlsdr
     build/openspyserver --device rsp
+    build/openspyserver --device pluto
 
-So far these two have been tested with stand-ins for their libraries only, and not with a real receiver.
+So far these have been tested with stand-ins for their libraries only, and not with a real receiver.
 
 * An RTL-SDR needs librtlsdr, which is in the `rtl-sdr` package on Debian and Raspberry Pi OS. The server offers 0.25 to
   2.4 MS/s. An RTL-SDR Blog V3 or V4 also receives from 500 kHz to 24 MHz. An RTL-SDR does not report lost samples, so the
@@ -318,6 +321,11 @@ So far these two have been tested with stand-ins for their libraries only, and n
   server offers 0.25 to 8 MS/s and uses antenna port A. The attenuation setting is the gain reduction after the mixer,
   and the preamp setting changes the gain before it by about 20 dB. Airspy's directory has no entry for an RSP, so the
   server cannot be listed there with one.
+* An ADALM-PLUTO (PlutoSDR) needs libiio 0.x, which is in the `libiio0` package on Debian and Raspberry Pi OS. The server
+  offers 0.3 to 6 MS/s and tunes over the range the Pluto reports, which is 325 MHz to 3.8 GHz as sold. It switches the
+  transmitter off when it opens the Pluto. A Pluto reports that samples were lost but not how many, so the server counts
+  10 ms for each report. `--serial` also takes a libiio address, such as `ip:192.168.2.1` for a Pluto on the network.
+  Airspy's directory has no entry for a Pluto either.
 
 One server runs one radio, as with SpyServer. For two radios the server is started twice, with a different `--port` and
 `--config` for each. If the radios are of the same kind, `--serial` says which one each server uses.
@@ -331,9 +339,9 @@ samples of an HF+ at 768 kS/s, and the daily budget of an outside address is use
     --bind ADDRESS       address to listen on (default 0.0.0.0)
     --web-port N         separate TCP port for the web page (0 disables HTTP; omit to share --port)
     --web-bind ADDRESS   address for --web-port (default 0.0.0.0)
-    --device NAME        airspyhf (default), rtlsdr, rsp, or sim for a simulated radio
+    --device NAME        airspyhf (default), rtlsdr, rsp, pluto, or sim for a simulated radio
     --serial TEXT        which radio of that kind, if there are several
-    --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp 2000000)
+    --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp and pluto 2000000)
     --centre HZ          centre frequency until a client picks one (default 7200000, or 100000000 without HF)
     --quality Q          floor:N or bits:N (default floor:6)
     --buffer-seconds S   how much to hold for a slow client before dropping (default 5)

@@ -452,15 +452,9 @@ private:
 
 void Server::recordEvent(const std::string& ip, const std::string& msg)
 {
-    timespec now{};
-    clock_gettime(CLOCK_REALTIME, &now);
-    tm parts{};
-    gmtime_r(&now.tv_sec, &parts);
-    char ts[16];
-    std::snprintf(ts, sizeof ts, "%02d:%02d:%02d", parts.tm_hour, parts.tm_min, parts.tm_sec);
     std::string cleanIp = ip;
     if (const size_t colon = cleanIp.rfind(':'); colon != std::string::npos) cleanIp.resize(colon);
-    events_.push_back({ts, cleanIp, msg});
+    events_.push_back({int64_t(std::time(nullptr)), cleanIp, msg});
     // When it is full the busiest address loses its oldest line, so that no one can push the others out.
     while (events_.size() > 100) {
         std::map<std::string, int> lines;
@@ -1842,6 +1836,19 @@ std::pair<int64_t, int> localDayAndHour()
     return {int64_t(timegm(&parts)) / 86400, hour};
 }
 
+/// The hour in UTC in which such an hour of such a day began.
+int utcHourOf(int64_t day, int hour)
+{
+    const time_t date = time_t(day * 86400);
+    tm parts{};
+    gmtime_r(&date, &parts);
+    parts.tm_hour = hour;
+    parts.tm_isdst = -1;
+    const time_t at = mktime(&parts);
+    gmtime_r(&at, &parts);
+    return parts.tm_hour;
+}
+
 /// Adds the seconds since the last time to what each client listens to. Only samples count, not the waterfall.
 void Server::countListening(uint32_t seconds)
 {
@@ -1855,14 +1862,14 @@ void Server::countListening(uint32_t seconds)
     }
 }
 
-/// What was listened to in the last `days` days: rows of hour, kHz, rate, 1 if from outside, seconds.
+/// What was listened to in the last `days` days: rows of hour, kHz, rate, 1 if from outside, seconds, hour in UTC.
 std::string Server::listeningJson(int days)
 {
     const int64_t today = localDayAndHour().first;
     std::string rows;
-    for (const auto& r : listening_.sums(today, days))
+    for (const auto& r : listening_.sums(today, days, utcHourOf))
         rows += std::string(rows.empty() ? "[" : ",[") + std::to_string(r.what.hour) + "," + std::to_string(r.what.khz) + "," + std::to_string(r.what.rate) +
-                (r.what.outside ? ",1," : ",0,") + std::to_string(r.seconds) + "]";
+                (r.what.outside ? ",1," : ",0,") + std::to_string(r.seconds) + "," + std::to_string(r.utcHour) + "]";
     return "{\"days\":" + std::to_string(days) + ",\"recorded_days\":" + std::to_string(listening_.firstDay() < 0 ? 0 : today - listening_.firstDay() + 1) + ",\"rows\":[" + rows + "]}";
 }
 
@@ -2361,8 +2368,9 @@ int Server::run()
     if (opt_.device.rfind("sim", 0) == 0) dev_ = makeSimDevice(opt_.device);
     else if (opt_.device == "rtlsdr") dev_ = makeRtlSdrDevice(opt_.serial);
     else if (opt_.device == "rsp") dev_ = makeRspDevice(opt_.serial);
+    else if (opt_.device == "pluto") dev_ = makePlutoDevice(opt_.serial);
     else if (opt_.device == "airspyhf") dev_ = makeAirspyHfDevice(std::strtoull(opt_.serial.c_str(), nullptr, 16));
-    else { logLine("error", "--device is airspyhf, rtlsdr, rsp or sim, not %s", opt_.device.c_str()); return 2; }
+    else { logLine("error", "--device is airspyhf, rtlsdr, rsp, pluto or sim, not %s", opt_.device.c_str()); return 2; }
     if (!dev_) { logLine("error", "this program was built without libairspyhf: '--device airspyhf' is not available"); return 2; }
     info_ = dev_->info();                       // what is known of its kind before one is opened
     if (pipe(wakePipe_) != 0) { logLine("error", "cannot create wake pipe: %s", std::strerror(errno)); return 1; }
@@ -2480,13 +2488,13 @@ int Server::run()
 void usage()
 {
     std::printf(
-        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+, RTL-SDR or SDRplay RSP to network clients, compressed,\n"
+        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+, RTL-SDR, SDRplay RSP or ADALM-PLUTO to network clients, compressed,\n"
         "with SpyServer compatibility and a real-time web dashboard on the same port.\n\n"
         "  --port N             TCP port (default %d; 0 picks a free one and prints 'listening on N')\n"
         "  --bind ADDRESS       IPv4 address to listen on (default 0.0.0.0 = all interfaces)\n"
-        "  --device NAME        airspyhf (default), rtlsdr, rsp, or sim for a simulated radio\n"
+        "  --device NAME        airspyhf (default), rtlsdr, rsp, pluto, or sim for a simulated radio\n"
         "  --serial TEXT        which radio of that kind to use if there are several (default: the first one found)\n"
-        "  --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp 2000000)\n"
+        "  --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp and pluto 2000000)\n"
         "  --centre HZ          centre frequency until a client picks one (default 7200000, or 100000000 if the radio has no HF)\n"
         "  --quality Q          floor:N (round N dB below the noise floor; default floor:6) or bits:N (fixed N-bit samples)\n"
         "  --buffer-seconds S   how much to queue for a slow client before dropping samples (default 5)\n"
@@ -2560,7 +2568,7 @@ int main(int argc, char** argv)
         } else { std::fprintf(stderr, "unknown option %s (see --help)\n", a.c_str()); return 2; }
     }
     if (!rateGiven && o.device == "rtlsdr") o.rate = 2048000;
-    if (!rateGiven && o.device == "rsp") o.rate = 2000000;
+    if (!rateGiven && (o.device == "rsp" || o.device == "pluto")) o.rate = 2000000;
     if (o.port < 0 || o.port > 65535 || o.maxClients < 1 || o.bufferSeconds <= 0 || o.settleMs < 0 || o.rate == 0 ||
         o.directoryHost.empty() || o.directoryPort < 1 || o.directoryPort > 65535 || !(o.directorySeconds >= 0.1) || !(o.idleSeconds >= 0)) {
         std::fprintf(stderr, "an option has a value that cannot be (see --help)\n");

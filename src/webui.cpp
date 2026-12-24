@@ -340,7 +340,7 @@ std::string serializeStateJson(const StateSnapshot& st)
     for (size_t i = 0; i < st.events.size(); i++) {
         if (i) j += ',';
         const auto& ev = st.events[i];
-        j += "{\"ts\":\"" + jsonEscape(ev.ts) + "\",\"ip\":\"" + jsonEscape(ev.ip) + "\",\"msg\":\"" + jsonEscape(ev.msg) + "\"}";
+        j += "{\"time\":" + std::to_string(ev.time) + ",\"ip\":\"" + jsonEscape(ev.ip) + "\",\"msg\":\"" + jsonEscape(ev.msg) + "\"}";
     }
     j += "]}";
     return j;
@@ -361,6 +361,7 @@ body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-app
 header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:18px}
 h1{font-size:18px;margin:0}
 .badge{font-size:12px;padding:3px 8px;border-radius:999px;background:var(--panel);border:1px solid var(--line)}
+header .right{display:flex;align-items:center;gap:8px}
 .badge.on{border-color:var(--ok);color:var(--ok)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:18px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
@@ -425,7 +426,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
 <body>
 <header>
   <div><h1 id="title">OpenSpyServer</h1><div id="sub" style="color:var(--muted);font-size:12px">Connecting...</div></div>
-  <span id="status" class="badge">Disconnected</span>
+  <div class="right"><button type="button" class="btn-sm quiet" id="clock" title="Changes every time on this page">Times: local</button><span id="status" class="badge">Disconnected</span></div>
 </header>
 <div class="grid">
   <div class="card"><div class="k">Centre Frequency</div><div class="v" id="freq">-</div></div>
@@ -494,13 +495,13 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <div class="msg">Everything typed here is public, and so is this network's internet address. An approximate location is enough.</div>
 </section>
 <section>
-  <h2>Activity Log (UTC)</h2>
+  <h2>Activity Log <span class="zone"></span></h2>
   <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
 </section>
 <section id="usage-panel" style="display:none">
   <h2>Used Today (Outside Addresses)</h2>
   <table>
-    <thead><tr><th>Address</th><th>Name</th><th>Samples</th><th>Daily budget</th><th>Last seen</th><th>Action</th></tr></thead>
+    <thead><tr><th>Address</th><th>Name</th><th>Samples</th><th>Daily budget</th><th>Last seen <span class="zone"></span></th><th>Action</th></tr></thead>
     <tbody id="usage"></tbody>
   </table>
   <form id="budget" class="form" style="margin-top:14px">
@@ -516,7 +517,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <div class="msg" id="ban-status"></div>
 </section>
 <section id="listening-panel" style="display:none">
-  <h2>Listening by Hour and Frequency</h2>
+  <h2>Listening by Hour and Frequency <span class="zone"></span></h2>
   <div class="picks">
     <span class="seg" id="pick-who"><button type="button" data-v="all">Everyone</button><button type="button" data-v="out">Outside only</button></span>
     <span class="seg" id="pick-days"><button type="button" data-v="7">7 days</button><button type="button" data-v="30">30 days</button><button type="button" data-v="90">90 days</button></span>
@@ -532,7 +533,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     </div>
   </div>
   <div class="legend"><span>Less <span id="levels"></span> More</span><span id="listening-note"></span></div>
-  <div class="msg">Hours are the server's own time. A frequency counts once a client has stayed on it for 10 seconds. A full-band stream counts at its center.</div>
+  <div class="msg"><span id="hours-note"></span> A frequency counts once a client has stayed on it for 10 seconds. A full-band stream counts at its center.</div>
 </section>
 <section id="visitors-panel" style="display:none">
   <h2>Visitors, Last 24 Hours (Outside Addresses)</h2>
@@ -546,7 +547,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <span id="visitors-note"></span>
   </div>
   <table style="margin-top:12px">
-    <thead><tr><th>Address</th><th>Location</th><th>Client</th><th>Connections</th><th>First</th><th>Last</th><th>Action</th></tr></thead>
+    <thead><tr><th>Address</th><th>Location</th><th>Client</th><th>Connections</th><th>First <span class="zone"></span></th><th>Last <span class="zone"></span></th><th>Action</th></tr></thead>
     <tbody id="visitors"></tbody>
   </table>
   <div class="msg">Scroll on the map to zoom, drag to move it, double-click to see all of it. Locations are approximate, and an address behind a VPN shows where the VPN is. <a href="https://db-ip.com" style="color:var(--accent)">IP Geolocation by DB-IP</a></div>
@@ -558,6 +559,34 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
 <script>
 const $=id=>document.getElementById(id);
 const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+// Every time on the page is shown in one zone, this browser's or UTC, by the button at the top. It is remembered here.
+let utc=false;
+try{utc=localStorage.getItem('times')==='utc';}catch(_){}
+const clock=(t,more)=>new Date(t*1000).toLocaleString([],{hour:'2-digit',minute:'2-digit',hourCycle:'h23',...(utc?{timeZone:'UTC'}:{}),...more});
+const withSeconds={second:'2-digit'};
+const got={};                                               // what was last drawn with times in it, to draw it again
+function showZone(){
+  $('clock').textContent='Times: '+(utc?'UTC':'local');
+  for(const el of document.querySelectorAll('.zone'))el.textContent=utc?'(UTC)':'(local)';
+  $('hours-note').textContent=utc?'Hours are in UTC.':"Hours are the server's own time.";
+}
+showZone();
+$('clock').addEventListener('click',()=>{
+  utc=!utc;
+  try{localStorage.setItem('times',utc?'utc':'local');}catch(_){}
+  showZone();
+  setTimeout(()=>{                                          // when the mouse counts as up again
+    if(got.events)renderLog(got.events);
+    if(got.directory)renderDirectory(got.directory);
+    if(got.usage)renderUsage(got.usage);
+    if(got.visitors)renderVisitors(got.visitors);
+    if(heard.recorded_days)renderListening();
+  });
+});
+function renderLog(events){
+  got.events=events;
+  setList($('log'),events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+clock(e.time,withSeconds)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
+}
 const form=$('settings');
 let dirty=false, ratesInit=false;
 form.addEventListener('input',()=>dirty=true);
@@ -631,10 +660,7 @@ function render(s){
   if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr>');}
   else{setList(tb,s.clients.map(c=>'<tr><td><span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small></td><td>'+esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small></td><td>'+tunedText(c)+'</td><td>'+esc(c.format||'-')+'<br><small>'+esc(c.protocol)+'</small></td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
   renderTrafficChart(s.clients||[]);
-  const lg=$('log');
-  if(s.events&&s.events.length){
-    setList(lg,s.events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+esc(e.ts)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
-  }
+  if(s.events&&s.events.length)renderLog(s.events);
 }
 const slots=new Map();                                      // client -> color, kept for as long as it is connected
 function colorClients(clients){
@@ -791,11 +817,12 @@ function dirHeaders(){
   return h;
 }
 function renderDirectory(d){
+  got.directory=d;
   $('dir-panel').style.display='';
   if(!ddirty)for(const el of dform.elements)if(el.name)el.value=String(d[el.name]);
   readLocation();
   dform.elements.directory_outside_max.max=d.max_clients-1;
-  $('dir-status').textContent=!d.directory_enabled?'Not listed.':!d.status?'Sending the listing...':'At '+new Date(d.time*1000).toLocaleTimeString()+': '+d.status+'.';
+  $('dir-status').textContent=!d.directory_enabled?'Not listed.':!d.status?'Sending the listing...':'At '+clock(d.time,withSeconds)+(utc?' UTC':'')+': '+d.status+'.';
 }
 async function pollDirectory(){
   try{const r=await fetch('/api/directory',{headers:dirHeaders()});if(r.ok)renderDirectory(await r.json());}catch(_){}
@@ -818,10 +845,11 @@ function budgetHours(){
 }
 bform.addEventListener('input',()=>{bdirty=true;budgetHours();});
 function renderUsage(d){
+  got.usage=d;
   $('usage-panel').style.display='';
   bform.rate=d.rate;
   if(!bdirty){bform.elements.free.value=d.budget_free_rate/1e3;bform.elements.daily.value=d.budget_samples/1e9;budgetHours();}
-  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td>'+esc(u.ip)+'</td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+new Date(u.last*1000).toLocaleTimeString()+'</td><td class="act"><button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button>'+banButton(u.ip)+'</td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
+  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td>'+esc(u.ip)+'</td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+clock(u.last,withSeconds)+'</td><td class="act"><button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button>'+banButton(u.ip)+'</td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
 }
 async function pollUsage(){
   try{const r=await fetch('/api/usage',{headers:dirHeaders()});if(r.ok)renderUsage(await r.json());}catch(_){}
@@ -889,7 +917,7 @@ function renderListening(){
   for(const r of rows){
     const b=bandOf(r[1]);
     if(!bands.has(b.name))bands.set(b.name,{...b,cells:Array.from({length:24},()=>[])});
-    bands.get(b.name).cells[r[0]].push(r);
+    bands.get(b.name).cells[r[utc?5:0]].push(r);
   }
   const list=[...bands.values()].sort((a,b)=>b.lo-a.lo), sum=c=>c.reduce((n,r)=>n+r[4],0);
   const most=Math.max(1,...list.flatMap(b=>b.cells.map(sum))), H=T+Math.max(1,list.length)*P;
@@ -936,7 +964,7 @@ pollListening();setInterval(pollListening,15000);
 const KINDS={client:'SDR client',refused:'Turned away',web:'Web page',unknown:'Not recognized',silent:'Sent nothing'};
 const what=v=>v.kind==='client'?(v.name||KINDS.client):KINDS[v.kind];
 const where=v=>[v.city,v.region!==v.city?v.region:'',v.country].filter(Boolean).join(', ')||'Unknown';
-const when=t=>new Date(t*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'});
+const when=t=>clock(t,{weekday:'short'});
 let spots=[];
 const view={x:0,y:0,w:920};                                 // the part of the map that is shown, 920 by 363 in all
 function drawMap(){
@@ -948,6 +976,7 @@ function drawMap(){
   $('dots').innerHTML=spots.map(s=>'<circle cx="'+s.x.toFixed(2)+'" cy="'+s.y.toFixed(2)+'" r="'+(s.r*k).toFixed(3)+'" fill="'+(s.client?'#3987e5':'#d95926')+'" stroke="#0f1419" stroke-width="'+(1.5*k).toFixed(3)+'"/>').join('');
 }
 function renderVisitors(d){
+  got.visitors=d;
   $('visitors-panel').style.display='';
   known=d.visitors;
   const all=d.visitors.sort((a,b)=>b.last-a.last), at={};
