@@ -312,7 +312,8 @@ The kind of radio is chosen when the server is started:
     build/openspyserver --device rsp
     build/openspyserver --device pluto
 
-So far these have been tested with stand-ins for their libraries only, and not with a real receiver.
+The ADALM-PLUTO has been tested with a real one. So far the RTL-SDR and the RSP have been tested with stand-ins for their
+libraries only.
 
 * An RTL-SDR needs librtlsdr, which is in the `rtl-sdr` package on Debian and Raspberry Pi OS. The server offers 0.25 to
   2.4 MS/s. An RTL-SDR Blog V3 or V4 also receives from 500 kHz to 24 MHz. An RTL-SDR does not report lost samples, so the
@@ -323,9 +324,11 @@ So far these have been tested with stand-ins for their libraries only, and not w
   server cannot be listed there with one.
 * An ADALM-PLUTO (PlutoSDR) needs libiio 0.x, which is in the `libiio0` package on Debian and Raspberry Pi OS. The server
   offers 0.3 to 6 MS/s and tunes over the range the Pluto reports, which is 325 MHz to 3.8 GHz as sold. It switches the
-  transmitter off when it opens the Pluto. A Pluto reports that samples were lost but not how many, so the server counts
-  10 ms for each report. `--serial` also takes a libiio address, such as `ip:192.168.2.1` for a Pluto on the network.
-  Airspy's directory has no entry for a Pluto either.
+  transmitter off when it opens the Pluto. A Pluto reports that samples were lost but not how many, so the server works
+  out the number from the time. `--serial` also takes a libiio address, such as `ip:192.168.2.1` for a Pluto on the
+  network.
+  In a test over USB to a virtual machine it lost no samples up to 3 MS/s, and a quarter of them at 4 MS/s. Airspy's
+  directory has no entry for a Pluto either.
 
 One server runs one radio, as with SpyServer. For two radios the server is started twice, with a different `--port` and
 `--config` for each. If the radios are of the same kind, `--serial` says which one each server uses.

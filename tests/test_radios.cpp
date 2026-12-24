@@ -303,15 +303,15 @@ TEST(aPlutoIsHeardTunedAndSet)
     CHECK_MSG(radio.says("rx-lo frequency 399900000") && radio.says("rx gain_control_mode manual\nrx hardwaregain 43"), "%s", radio.said().c_str());
     CHECK(l.until([&] { return Listener::get(l.state, "centre_hz") == "399900000"; }, 3) && l.more(20));
     CHECK_MSG(std::abs(l.carrier - 0.25) < 0.01, "%f", l.carrier);
+    CHECK(l.lost == 0);
+    radio.order("gap");                                                           // 0.2 s, which it does not say
+    CHECK_MSG(l.until([&] { return l.lost > 0; }, 5) && l.more(10) && l.lost > 390000 && l.lost < 410000, "%llu", (unsigned long long)l.lost);
     l.c.send({{"centre_hz", "2400000000"}});
     CHECK_MSG(radio.says("rx hardwaregain 41"), "%s", radio.said().c_str());      // its highest gain is 2 dB lower there
     l.c.send({{"rate", "4000000"}, {"centre_hz", "400000000"}});
     CHECK(radio.says("rx sampling_frequency 4000000\ni sampling_frequency 4000000"));
     CHECK(l.until([&] { return Listener::get(l.state, "rate") == "4000000" && Listener::get(l.state, "centre_hz") == "400000000"; }, 3) && l.more(20));
     CHECK_MSG(std::abs(l.carrier - 0.25) < 0.01, "%f", l.carrier);
-    CHECK(l.lost == 0);
-    radio.order("gap");
-    CHECK_MSG(l.until([&] { return l.lost > 0; }, 3) && l.more(10) && l.lost == 40000, "%llu", (unsigned long long)l.lost);
     const auto spy = spyInfo(server.port());
     CHECK(spy.size() == 12 && spy[0] == 2 && spy[2] == 4000000 && spy[7] == 325000000 && spy[8] == 3800000000 && spy[9] == 12);
     CHECK(post(server.port(), "/api/directory", "{\"directory_enabled\":true}").find("400") != std::string::npos);

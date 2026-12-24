@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The ADALM-PLUTO (PlutoSDR), through libiio 0.x. The library is loaded when the radio is opened, so the server builds
 // and runs without it. Only the receiver is used: the transmitter's oscillator is switched off, and a Pluto that does
-// not do that is not used. A Pluto says that it lost samples, but not how many: one buffer is counted each time.
+// not do that is not used. A Pluto says that it lost samples, but not how many: that is worked out from the time.
 #include "device.h"
 
 #include <algorithm>
@@ -180,6 +180,7 @@ public:
         buffer_ = api_->createBuffer(adc_, rate / 100, false);
         if (!buffer_) { error = "the radio would not start streaming"; return false; }
         lostSome();                                                   // while nobody listened
+        rate_ = rate;
         samples_ = std::move(samples);
         stopping_ = ended_ = heard_ = false;
         thread_ = std::thread([this] { read(); });
@@ -280,8 +281,33 @@ private:
         api_->writeRegister(adc_, Status, Overflow);
         return true;
     }
+    /// How far the samples are behind the clock is steady until some are missing. Those that wait on the Pluto when its
+    /// buffers are full are still good and come first, so the count is made once they have been read.
+    class Losses {
+    public:
+        explicit Losses(double rate) : rate_(rate) {}
+        /// n samples came at `now`, and whether the flag was up. Returns how many were lost before them.
+        uint64_t before(size_t n, double now, bool flag)
+        {
+            const double lag = now - double(count_ += n) / rate_;
+            if (flag && !wait_) { wait_ = 2 * KernelBuffers; least_ = lag; }
+            if (!wait_) { usual_ = std::min(lag, usual_ + 50e-6 * (now - last_)); last_ = now; return 0; }      // the clocks differ a little
+            last_ = now;
+            if (wait_ >= KernelBuffers) least_ = lag; else least_ = std::min(least_, lag);
+            if (--wait_) return 0;
+            const uint64_t lost = uint64_t(std::max(1.0, std::round((least_ - usual_) * rate_)));
+            count_ += lost;
+            return lost;
+        }
+    private:
+        double rate_, usual_ = 1e18, least_ = 0, last_ = 0;
+        uint64_t count_ = 0;
+        unsigned wait_ = 0;
+    };
     void read()
     {
+        Losses losses(rate_);
+        const float scale = rate_ < ChipMinRate ? 1 / 1024.0f : 1 / 2048.0f;     // keeping one in eight halves the numbers
         while (!stopping_) {
             const ssize_t bytes = api_->refill(buffer_);
             if (bytes <= 0) break;
@@ -289,9 +315,10 @@ private:
             const bool lost = lostSome();
             const auto* raw = static_cast<const int16_t*>(api_->bufferStart(buffer_));
             batch_.resize(n);
-            for (size_t k = 0; k < n; k++) batch_[k] = cfloat(float(raw[2 * k]) / 2048, float(raw[2 * k + 1]) / 2048);
+            for (size_t k = 0; k < n; k++) batch_[k] = cfloat(float(raw[2 * k]) * scale, float(raw[2 * k + 1]) * scale);
             heard_ = true;
-            samples_(batch_.data(), n, lost ? n : 0);
+            const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            samples_(batch_.data(), n, losses.before(n, now, lost));
         }
         if (!stopping_) ended_ = true;                                // the radio is gone
     }
@@ -303,6 +330,7 @@ private:
     IioChannel *lo_ = nullptr, *rx_ = nullptr, *i_ = nullptr, *q_ = nullptr;
     IioBuffer* buffer_ = nullptr;
     DeviceInfo info_;
+    uint32_t rate_ = 0;
     double centre_ = 433e6;
     float att_ = 0;
     bool agc_ = true, gainSet_ = false;

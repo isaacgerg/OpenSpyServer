@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Stands in for libiio with two Plutos on USB: they hear a carrier at 400 100 000 Hz. While the order "unplug" stands,
 // none is there; "no-open", "no-rate" and "no-start" make that step fail, "no-quiet-tx" leaves the transmitter on, and
-// "gap" raises the flag for lost samples once.
+// "gap" loses 0.2 s of samples and raises the flag for it. Below 2.08 MS/s the numbers are half as large, as from a real one.
 #include "fakeradio.h"
 
 #include <algorithm>
@@ -88,7 +88,7 @@ int iio_channel_attr_write_longlong(const void* c, const char* name, long long v
     return 0;
 }
 int iio_device_set_kernel_buffers_count(const void*, unsigned) { return 0; }
-int iio_device_reg_read(void*, uint32_t, uint32_t* v) { if (once("gap")) overflow = true; *v = overflow ? 5 : 1; return 0; }
+int iio_device_reg_read(void*, uint32_t, uint32_t* v) { *v = overflow ? 5 : 1; return 0; }
 int iio_device_reg_write(void*, uint32_t, uint32_t v) { if (v & 4) overflow = false; return 0; }
 void* iio_device_create_buffer(const void*, size_t n, bool)
 {
@@ -104,8 +104,9 @@ ssize_t iio_buffer_refill(void*)
 {
     if (ordered("unplug")) return -ENODEV;
     static const std::vector<double> hiss = [] { std::normal_distribution<double> d(0, 6); std::vector<double> h(65536); for (double& x : h) x = d(gen); return h; }();
-    const double loud = ordered("quiet") ? 0 : 1, fs = double(rate), offset = 400.1e6 - double(centre), a = std::abs(offset) < fs / 2 ? 512 : 0;
+    const double loud = ordered("quiet") ? 0 : 1, fs = double(rate), offset = 400.1e6 - double(centre), a = std::abs(offset) < fs / 2 ? (rate == chipRate ? 512 : 256) : 0;
     const size_t n = samples.size() / 2;
+    if (once("gap")) { count += uint64_t(fs / 5); overflow = true; }
     for (size_t k = 0; k < n; k++) {
         const double phase = 2 * M_PI * std::fmod(offset * double(count + k) / fs, 1.0);
         const size_t at = gen() % hiss.size();
