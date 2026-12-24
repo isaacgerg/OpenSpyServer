@@ -1217,7 +1217,7 @@ void usage()
         "  --coding C             auto | samples | transform (default auto)\n"
         "  --fft-size N           local SpyServer FFT size 256..65536 (default 8192)\n"
         "  --fft-fps N            local SpyServer FFT FPS 1..60 (default 20)\n"
-        "  --help\n",
+        "  --version  --help\n",
         BridgeVersion, DefaultPort);
 }
 
@@ -1245,6 +1245,7 @@ int main(int argc, char** argv)
             return argv[++i];
         };
         if (a == "--help" || a == "-h") { usage(); return 0; }
+        else if (a == "--version") { std::printf("oss-bridge %s (protocol %d..%d)\n", BridgeVersion, ProtocolVersionMin, ProtocolVersionMax); return 0; }
         else if (a == "--remote") {
             std::string r = value();
             if (const size_t colon = r.rfind(':'); colon != std::string::npos) {

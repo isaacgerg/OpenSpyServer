@@ -1,22 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "announcer.h"
 #include "directory.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
-#endif
 
 namespace oss::directory {
 
@@ -86,35 +77,34 @@ bool Announcer::sendOnce(const std::string& request, std::string& outcome)
         outcome = "the directory's address was not found (" + std::string(gai_strerror(rc)) + ")";
         return false;
     }
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    const int fd = net::open(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { freeaddrinfo(found); outcome = "no socket"; return false; }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    auto ready = [fd](short what, int ms) { pollfd p{fd, what, 0}; return poll(&p, 1, ms) == 1; };
-    int err = connect(fd, found->ai_addr, found->ai_addrlen) == 0 ? 0 : errno;
+    net::setNonBlocking(fd);
+    auto ready = [fd](short what, int ms) { pollfd p = net::watch(fd, what); return net::poll(&p, 1, ms) == 1; };
+    int err = net::connect(fd, found->ai_addr, socklen_t(found->ai_addrlen)) == 0 ? 0 : errno;
     freeaddrinfo(found);
     if (err == EINPROGRESS) {
         err = ETIMEDOUT;
-        socklen_t n = sizeof err;
-        if (ready(POLLOUT, 5000)) getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &n);
+        if (ready(POLLOUT, 5000)) err = net::connectError(fd);
     }
-    if (err) { close(fd); outcome = "the directory could not be reached (" + std::string(std::strerror(err)) + ")"; return false; }
+    if (err) { net::close(fd); outcome = "the directory could not be reached (" + net::errorText(err) + ")"; return false; }
     for (size_t at = 0; at < request.size();) {
-        if (!ready(POLLOUT, 5000)) { close(fd); outcome = "the directory stopped taking the listing"; return false; }
-        const ssize_t n = send(fd, request.data() + at, request.size() - at, MSG_NOSIGNAL);
+        if (!ready(POLLOUT, 5000)) { net::close(fd); outcome = "the directory stopped taking the listing"; return false; }
+        const long n = net::send(fd, request.data() + at, request.size() - at);
         if (n > 0) { at += size_t(n); continue; }
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
-        close(fd);
+        net::close(fd);
         outcome = "the directory closed the connection";
         return false;
     }
     std::string reply;
     while (reply.find("\r\n\r\n") == std::string::npos && reply.size() < 8192 && ready(POLLIN, 3000)) {
         char b[2048];
-        const ssize_t n = recv(fd, b, sizeof b, 0);
+        const long n = net::recv(fd, b, sizeof b);
         if (n <= 0) break;
         reply.append(b, size_t(n));
     }
-    close(fd);
+    net::close(fd);
     const int code = replyStatus(reply);
     if (code == 0) { outcome = "sent; the directory gave no answer"; return true; }
     const bool ok = code >= 200 && code < 300;

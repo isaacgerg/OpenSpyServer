@@ -348,7 +348,8 @@ std::string serializeStateJson(const StateSnapshot& st)
 
 std::string_view dashboardHtml()
 {
-    static constexpr std::string_view Html = R"HTML(<!DOCTYPE html>
+    // In pieces, because Visual C++ takes no more than 16 kB in one literal.
+    static const std::string Html = std::string(R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -558,7 +559,8 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
 </dialog>
 <script>
 const $=id=>document.getElementById(id);
-const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+)HTML")
+    + R"HTML(const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 // Every time on the page is shown in one zone, this browser's or UTC, by the button at the top. It is remembered here.
 let utc=false;
 try{utc=localStorage.getItem('times')==='utc';}catch(_){}
@@ -781,7 +783,8 @@ form.addEventListener('submit',async e=>{
   const payload={
     centre_hz:Number(form.elements.centre_hz.value),
     rate:Number(form.elements.rate.value),
-    att_db:Number(form.elements.att_db.value),
+)HTML"
+    + R"HTML(    att_db:Number(form.elements.att_db.value),
     agc:form.elements.agc.value==='true',
     lna:form.elements.lna.value==='true',
     quality:form.elements.quality.value.trim(),
@@ -990,7 +993,8 @@ function renderVisitors(d){
   drawMap();
   const lost=all.filter(v=>v.lat===undefined).length, n=all.length;
   $('visitors-note').textContent=n+(n===1?' address':' addresses')+(!d.locations?'. No location database: see deploy/get-locations.sh':lost?', '+lost+' without a known location':'');
-  setList($('visitors'),n?all.map(v=>'<tr><td>'+esc(v.ip)+'</td><td>'+esc(where(v))+'</td><td>'+esc(what(v))+'</td><td>'+v.count+'</td><td>'+when(v.first)+'</td><td>'+when(v.last)+'</td><td class="act">'+banButton(v.ip)+'</td></tr>').join(''):'<tr><td colspan="7" style="color:var(--muted)">Nobody from outside in the last 24 hours</td></tr>');
+)HTML"
+    + R"HTML(  setList($('visitors'),n?all.map(v=>'<tr><td>'+esc(v.ip)+'</td><td>'+esc(where(v))+'</td><td>'+esc(what(v))+'</td><td>'+v.count+'</td><td>'+when(v.first)+'</td><td>'+when(v.last)+'</td><td class="act">'+banButton(v.ip)+'</td></tr>').join(''):'<tr><td colspan="7" style="color:var(--muted)">Nobody from outside in the last 24 hours</td></tr>');
 }
 function showTip(e){
   const box=$('world').getBoundingClientRect(), k=view.w/box.width, x=view.x+(e.clientX-box.left)*k, y=view.y+(e.clientY-box.top)*k, tip=$('tip');

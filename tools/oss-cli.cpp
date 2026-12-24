@@ -24,7 +24,8 @@ static void usage()
         "  --seconds S       how long to stream (default 10; 0 just prints the server's Info and State)\n"
         "  --out FILE        save the samples as 32-bit float I/Q pairs (.cf32)\n"
         "  --times FILE      save one line per block: sample index, server time (ns since 1970), samples, epoch, flags\n"
-        "  --quiet           print only the summary line\n");
+        "  --quiet           print only the summary line\n"
+        "  --version         print the version and end\n");
 }
 
 static std::string field(const oss::Fields& f, const char* key) { auto* v = oss::find(f, key); return v ? *v : std::string(); }
@@ -32,6 +33,7 @@ static std::string field(const oss::Fields& f, const char* key) { auto* v = oss:
 int main(int argc, char** argv)
 {
     if (argc < 2 || !std::strcmp(argv[1], "--help") || !std::strcmp(argv[1], "-h")) { usage(); return argc < 2 ? 2 : 0; }
+    if (!std::strcmp(argv[1], "--version")) { std::printf("oss-cli %s (protocol %d..%d)\n", OSS_VERSION, oss::ProtocolVersionMin, oss::ProtocolVersionMax); return 0; }
     std::string host = argv[1];
     uint16_t port = oss::DefaultPort;
     if (const size_t colon = host.rfind(':'); colon != std::string::npos) { port = uint16_t(std::atoi(host.c_str() + colon + 1)); host.resize(colon); }

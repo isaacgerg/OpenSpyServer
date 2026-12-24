@@ -2,17 +2,12 @@
 // The format: https://maxmind.github.io/MaxMind-DB/ (a binary tree over the address bits, 16 zero bytes, the records,
 // and at the end a marker and a map that describes the file).
 #include "geodb.h"
+#include "platform.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
-#ifndef _WIN32
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace oss {
 
@@ -118,31 +113,21 @@ Value Value::first() const
 bool GeoDb::open(const std::string& path)
 {
     close();
-#ifndef _WIN32
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    struct stat st{};
-    void* p = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 ? mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
-    ::close(fd);
-    if (p == MAP_FAILED) return false;
-    madvise(p, size_t(st.st_size), MADV_RANDOM);        // a search reads a few places far apart
-    if (openMemory(static_cast<const uint8_t*>(p), size_t(st.st_size))) {
+    size_t size = 0;
+    void* p = platform::mapFile(path, size);
+    if (!p) return false;
+    if (openMemory(static_cast<const uint8_t*>(p), size)) {
         map_ = p;
-        mapSize_ = size_t(st.st_size);
+        mapSize_ = size;
         return true;
     }
-    munmap(p, size_t(st.st_size));
-#else
-    (void)path;                                         // only the server uses this, and it is not built for Windows
-#endif
+    platform::unmapFile(p, size);
     return false;
 }
 
 void GeoDb::close()
 {
-#ifndef _WIN32
-    if (map_) munmap(map_, mapSize_);
-#endif
+    if (map_) platform::unmapFile(map_, mapSize_);
     map_ = nullptr;
     data_ = nullptr;
     size_ = mapSize_ = 0;

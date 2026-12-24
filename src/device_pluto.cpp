@@ -3,6 +3,7 @@
 // and runs without it. Only the receiver is used: the transmitter's oscillator is switched off, and a Pluto that does
 // not do that is not used. A Pluto says that it lost samples, but not how many: that is worked out from the time.
 #include "device.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,9 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <mutex>
-#include <sys/types.h>
 #include <thread>
 
 namespace oss {
@@ -29,7 +28,7 @@ struct IioContext; struct IioScan; struct IioFound; struct IioDevice; struct Iio
 struct IioApi {
     IioScan* (*scan)(const char*, unsigned) = nullptr;
     void (*scanDestroy)(IioScan*) = nullptr;
-    ssize_t (*foundList)(IioScan*, IioFound***) = nullptr;
+    std::ptrdiff_t (*foundList)(IioScan*, IioFound***) = nullptr;
     void (*foundListFree)(IioFound**) = nullptr;
     const char* (*foundText)(const IioFound*) = nullptr;
     const char* (*foundUri)(const IioFound*) = nullptr;
@@ -40,16 +39,16 @@ struct IioApi {
     IioDevice* (*findDevice)(const IioContext*, const char*) = nullptr;
     IioChannel* (*findChannel)(const IioDevice*, const char*, bool) = nullptr;
     void (*enable)(IioChannel*) = nullptr;
-    ssize_t (*read)(const IioChannel*, const char*, char*, size_t) = nullptr;
+    std::ptrdiff_t (*read)(const IioChannel*, const char*, char*, size_t) = nullptr;
     int (*readNumber)(const IioChannel*, const char*, long long*) = nullptr;
-    ssize_t (*write)(const IioChannel*, const char*, const char*) = nullptr;
+    std::ptrdiff_t (*write)(const IioChannel*, const char*, const char*) = nullptr;
     int (*writeNumber)(const IioChannel*, const char*, long long) = nullptr;
     int (*setKernelBuffers)(const IioDevice*, unsigned) = nullptr;
     int (*readRegister)(IioDevice*, uint32_t, uint32_t*) = nullptr;
     int (*writeRegister)(IioDevice*, uint32_t, uint32_t) = nullptr;
     IioBuffer* (*createBuffer)(const IioDevice*, size_t, bool) = nullptr;
     void (*destroyBuffer)(IioBuffer*) = nullptr;
-    ssize_t (*refill)(IioBuffer*) = nullptr;
+    std::ptrdiff_t (*refill)(IioBuffer*) = nullptr;
     void* (*bufferStart)(const IioBuffer*) = nullptr;
 };
 
@@ -62,13 +61,13 @@ const IioApi* iioApi(std::string& error)
     std::lock_guard l(mu);
     if (loaded) return &api;
     void* lib = nullptr;
-    if (const char* own = std::getenv("OSS_IIO_LIB"); own && *own) lib = dlopen(own, RTLD_NOW | RTLD_LOCAL);
-    else for (const char* name : {"libiio.so.0", "libiio.so", "libiio.dylib"})
-        if ((lib = dlopen(name, RTLD_NOW | RTLD_LOCAL))) break;
+    if (const char* own = std::getenv("OSS_IIO_LIB"); own && *own) lib = platform::openLibrary(own);
+    else for (const char* name : {"libiio.so.0", "libiio.so", "libiio.dylib", "libiio.dll"})
+        if ((lib = platform::openLibrary(name))) break;
     if (!lib) { error = "libiio is not installed"; return nullptr; }
     bool all = true;
     auto bind = [&](auto& f, const char* name) {
-        f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(lib, name));
+        f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(platform::symbol(lib, name));
         if (!f && all) { all = false; error = std::string("libiio has no ") + name + " (version 0.x is needed)"; }
     };
     bind(api.scan, "iio_create_scan_context");
@@ -95,7 +94,7 @@ const IioApi* iioApi(std::string& error)
     bind(api.destroyBuffer, "iio_buffer_destroy");
     bind(api.refill, "iio_buffer_refill");
     bind(api.bufferStart, "iio_buffer_start");
-    if (!all) { dlclose(lib); return nullptr; }
+    if (!all) { platform::closeLibrary(lib); return nullptr; }
     loaded = true;
     return &api;
 }
@@ -233,8 +232,8 @@ private:
         bool any = false;
         if (IioScan* scan = api_->scan("usb", 0)) {
             IioFound** list = nullptr;
-            const ssize_t n = api_->foundList(scan, &list);
-            for (ssize_t k = 0; k < n && uri.empty(); k++) {
+            const std::ptrdiff_t n = api_->foundList(scan, &list);
+            for (std::ptrdiff_t k = 0; k < n && uri.empty(); k++) {
                 const char* t = api_->foundText(list[k]);             // "0456:b673 (Analog Devices Inc. PlutoSDR (ADALM-PLUTO)), serial=1044..."
                 const std::string text = t ? t : "";
                 if (text.find("PlutoSDR") == std::string::npos && text.find("0456:b673") == std::string::npos) continue;
@@ -309,7 +308,7 @@ private:
         Losses losses(rate_);
         const float scale = rate_ < ChipMinRate ? 1 / 1024.0f : 1 / 2048.0f;     // keeping one in eight halves the numbers
         while (!stopping_) {
-            const ssize_t bytes = api_->refill(buffer_);
+            const std::ptrdiff_t bytes = api_->refill(buffer_);
             if (bytes <= 0) break;
             const size_t n = size_t(bytes) / (2 * sizeof(int16_t));
             const bool lost = lostSome();

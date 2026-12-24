@@ -2,6 +2,7 @@
 // RTL-SDR receivers, through librtlsdr. The library is loaded when the radio is opened, so the server builds and runs
 // without it. An RTL-SDR does not say when samples were lost.
 #include "device.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <array>
@@ -9,7 +10,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <mutex>
 #include <thread>
 
@@ -47,13 +47,13 @@ const RtlApi* rtlApi(std::string& error)
     std::lock_guard l(mu);
     if (loaded) return &api;
     void* lib = nullptr;
-    if (const char* own = std::getenv("OSS_RTLSDR_LIB"); own && *own) lib = dlopen(own, RTLD_NOW | RTLD_LOCAL);
-    else for (const char* name : {"librtlsdr.so.2", "librtlsdr.so.0", "librtlsdr.so", "librtlsdr.dylib"})
-        if ((lib = dlopen(name, RTLD_NOW | RTLD_LOCAL))) break;
+    if (const char* own = std::getenv("OSS_RTLSDR_LIB"); own && *own) lib = platform::openLibrary(own);
+    else for (const char* name : {"librtlsdr.so.2", "librtlsdr.so.0", "librtlsdr.so", "librtlsdr.dylib", "rtlsdr.dll", "librtlsdr.dll"})
+        if ((lib = platform::openLibrary(name))) break;
     if (!lib) { error = "librtlsdr is not installed"; return nullptr; }
     bool all = true;
     auto bind = [&](auto& f, const char* name) {
-        f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(lib, name));
+        f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(platform::symbol(lib, name));
         if (!f && all) { all = false; error = std::string("librtlsdr has no ") + name; }
     };
     bind(api.deviceCount, "rtlsdr_get_device_count");
@@ -70,7 +70,7 @@ const RtlApi* rtlApi(std::string& error)
     bind(api.resetBuffer, "rtlsdr_reset_buffer");
     bind(api.readAsync, "rtlsdr_read_async");
     bind(api.cancelAsync, "rtlsdr_cancel_async");
-    if (!all) { dlclose(lib); return nullptr; }
+    if (!all) { platform::closeLibrary(lib); return nullptr; }
     loaded = true;
     return &api;
 }

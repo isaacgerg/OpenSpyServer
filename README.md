@@ -162,7 +162,7 @@ The OpenShannon protocol provides four main benefits over uncompressed IQ stream
 | Clients                        | SDR#, SDR++ and others                            | OpenShannon clients, SpyServer clients, and a status web page |
 | Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+, RTL-SDR, SDRplay RSP, ADALM-PLUTO           |
 | Narrow-band and FFT-only modes | Yes                                               | Yes on the SpyServer interface; OpenShannon sends the whole band |
-| Runs on                        | Windows and Linux                                 | Server on Linux; client library and `oss-bridge` on Windows and Linux |
+| Runs on                        | Windows and Linux                                 | Windows, Linux and macOS |
 
 On one TCP port OpenSpyServer serves the compressed OpenShannon
 protocol, a clean-room SpyServer compatibility interface for clients such as SDR#, and an optional browser status
@@ -253,10 +253,39 @@ OpenSpyServer encodes the samples in three steps.
 
 The client undoes the last two steps and gets ordinary complex float samples.
 
-## Getting started
+## Download
 
-A build needs Linux, a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](https://github.com/airspy/airspyhf) for
-the Airspy HF+. The libraries of the [other radios](#rtl-sdr-sdrplay-rsp-and-adalm-pluto) are not needed for the build.
+The latest version is in the [`binaries`](binaries) folder. The files keep their names from one version to the next, so
+these links always give the latest one.
+
+| System | File |
+|---|---|
+| Windows 10 or later, 64-bit | [openspyserver-windows-x64.zip](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-windows-x64.zip) |
+| Linux on a PC, 64-bit | [openspyserver-linux-x64.tar.gz](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-linux-x64.tar.gz) |
+| Raspberry Pi OS and other Linux on ARM, 64-bit | [openspyserver-linux-arm64.tar.gz](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-linux-arm64.tar.gz) |
+| macOS 12 or later, Apple silicon and Intel | [openspyserver-macos.zip](https://github.com/isaacgerg/OpenSpyServer/raw/main/binaries/openspyserver-macos.zip) |
+
+Each file contains the server (`openspyserver`), the [bridge for SDR#](#using-the-local-shim-oss-bridge) (`oss-bridge`)
+and the command-line client (`oss-cli`). Each program prints its version with `--version`:
+
+    ./openspyserver --version
+
+On Windows the version is also in the properties of the file, under Details.
+
+* Support for the Airspy HF+ is built in. The [other radios](#rtl-sdr-sdrplay-rsp-and-adalm-pluto) need their own
+  libraries to be installed.
+* The Linux programs need Raspberry Pi OS 12 (Bookworm), Debian 12, Ubuntu 22.04 or anything newer. The `airspyhf`
+  package of the system gives ordinary users permission to use an Airspy HF+.
+* The programs are not signed. Windows may show a warning the first time. macOS refuses to start a downloaded program
+  until its mark is removed with `xattr -dr com.apple.quarantine openspyserver-macos`.
+* The Windows and macOS programs have been tested with the simulated radio (`--device sim`) only, and the Intel half of
+  the macOS programs has not been run.
+
+## Building from source
+
+A build needs a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](https://github.com/airspy/airspyhf) for the
+Airspy HF+. It works on Linux, macOS and Windows. The libraries of the
+[other radios](#rtl-sdr-sdrplay-rsp-and-adalm-pluto) are not needed for the build.
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j

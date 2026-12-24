@@ -6,9 +6,9 @@
 // (Pipeline) estimates the noise floor, chooses the step and codes each block once, for all clients. The network
 // thread (Server::run) owns the sockets, the clients' queues and the radio's settings.
 #include <algorithm>
-#include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
@@ -18,22 +18,11 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
-#include <fcntl.h>
 #include <map>
 #include <optional>
 #include <mutex>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
 #include <thread>
-#include <unistd.h>
-
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
-#endif
 
 #include <oss/protocol.h>
 #include "announcer.h"
@@ -48,6 +37,7 @@
 #include "health.h"
 #include "listening.h"
 #include "mux.h"
+#include "platform.h"
 #include "quality.h"
 #include "spyserver.h"
 #include "visitors.h"
@@ -76,7 +66,14 @@ constexpr uint64_t ServerCaps = CapTlv | CapPing;
 volatile std::sig_atomic_t quitRequested = 0;
 void onSignal(int) { quitRequested = 1; }
 
+int64_t realtimeNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+#ifdef __GNUC__
 void logLine(const char* level, const char* format, ...) __attribute__((format(printf, 2, 3)));
+#endif
 void logLine(const char* level, const char* format, ...)
 {
     char text[1024];
@@ -85,26 +82,15 @@ void logLine(const char* level, const char* format, ...)
     std::vsnprintf(text, sizeof text, format, args);
     va_end(args);
     for (char* p = text; *p; p++) if (uint8_t(*p) < 0x20 || *p == 0x7f) *p = '?';      // a client's text cannot begin a line of its own
-    timespec now{};
-    clock_gettime(CLOCK_REALTIME, &now);
-    tm parts{};
-    gmtime_r(&now.tv_sec, &parts);
-    std::fprintf(stderr, "%02d:%02d:%02d.%03ld %-7s %s\n", parts.tm_hour, parts.tm_min, parts.tm_sec, now.tv_nsec / 1000000, level, text);
+    const int64_t now = realtimeNs();
+    const tm parts = platform::utcTime(time_t(now / 1'000'000'000));
+    std::fprintf(stderr, "%02d:%02d:%02d.%03ld %-7s %s\n", parts.tm_hour, parts.tm_min, parts.tm_sec, long(now / 1'000'000 % 1000), level, text);
     std::fflush(stderr);
-}
-
-int64_t realtimeNs()
-{
-    timespec t{};
-    clock_gettime(CLOCK_REALTIME, &t);
-    return int64_t(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
 }
 
 double monotonicSeconds()
 {
-    timespec t{};
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return double(t.tv_sec) + double(t.tv_nsec) * 1e-9;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 std::string hzText(double hz)
@@ -242,8 +228,7 @@ private:
             e.samples = std::make_shared<const std::vector<cfloat>>(std::move(b.samples));
             e.index = h.sampleIndex; e.count = h.count; e.epoch = h.epoch; e.lostBefore = h.lostBefore; e.clipped = h.clipped;
             { std::lock_guard l(outMu_); out_.push_back(std::move(e)); }
-            const uint8_t one = 1;
-            if (write(wakeWriteFd_, &one, sizeof one) < 0) {}    // wakes the network thread; a full pipe wakes it too
+            net::wake(wakeWriteFd_);
         }
     }
     std::mutex mu_;
@@ -563,28 +548,27 @@ uint32_t Server::spyGainIndex() const
 
 bool Server::listenOn()
 {
-    listenFd_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (listenFd_ < 0) { logLine("error", "cannot make a socket: %s", std::strerror(errno)); return false; }
-    const int one = 1;
-    setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    listenFd_ = net::open(AF_INET, SOCK_STREAM, 0);
+    if (listenFd_ < 0) { logLine("error", "cannot make a socket: %s", net::errorText(errno).c_str()); return false; }
+    net::keepPort(listenFd_);
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(uint16_t(opt_.port));
     if (inet_pton(AF_INET, opt_.bind.c_str(), &a.sin_addr) != 1) { logLine("error", "'%s' is not an IPv4 address to listen on", opt_.bind.c_str()); return false; }
-    if (bind(listenFd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(listenFd_, 16) != 0) {
-        logLine("error", "cannot listen on %s:%d: %s", opt_.bind.c_str(), opt_.port, std::strerror(errno));
+    if (!net::serve(listenFd_, reinterpret_cast<sockaddr*>(&a), sizeof a)) {
+        logLine("error", "cannot listen on %s:%d: %s", opt_.bind.c_str(), opt_.port, net::errorText(errno).c_str());
         return false;
     }
-    fcntl(listenFd_, F_SETFL, fcntl(listenFd_, F_GETFL, 0) | O_NONBLOCK);
+    net::setNonBlocking(listenFd_);
     socklen_t len = sizeof a;
     getsockname(listenFd_, reinterpret_cast<sockaddr*>(&a), &len);
     opt_.port = ntohs(a.sin_port);
     std::printf("listening on %d\n", opt_.port);
     std::fflush(stdout);
     if (opt_.webPort > 0) {
-        webListenFd_ = socket(AF_INET, SOCK_STREAM, 0);
-        if (webListenFd_ < 0) { logLine("error", "cannot make web socket: %s", std::strerror(errno)); return false; }
-        setsockopt(webListenFd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        webListenFd_ = net::open(AF_INET, SOCK_STREAM, 0);
+        if (webListenFd_ < 0) { logLine("error", "cannot make web socket: %s", net::errorText(errno).c_str()); return false; }
+        net::keepPort(webListenFd_);
         sockaddr_in wa{};
         wa.sin_family = AF_INET;
         wa.sin_port = htons(uint16_t(opt_.webPort));
@@ -592,11 +576,11 @@ bool Server::listenOn()
             logLine("error", "'%s' is not an IPv4 address for --web-bind", opt_.webBind.c_str());
             return false;
         }
-        if (bind(webListenFd_, reinterpret_cast<sockaddr*>(&wa), sizeof wa) != 0 || listen(webListenFd_, 16) != 0) {
-            logLine("error", "cannot listen for web UI on %s:%d: %s", opt_.webBind.c_str(), opt_.webPort, std::strerror(errno));
+        if (!net::serve(webListenFd_, reinterpret_cast<sockaddr*>(&wa), sizeof wa)) {
+            logLine("error", "cannot listen for web UI on %s:%d: %s", opt_.webBind.c_str(), opt_.webPort, net::errorText(errno).c_str());
             return false;
         }
-        fcntl(webListenFd_, F_SETFL, fcntl(webListenFd_, F_GETFL, 0) | O_NONBLOCK);
+        net::setNonBlocking(webListenFd_);
         logLine("info", "OpenSpyServer %s listening on %s:%d (SDR: OSS / SpyServer) and %s:%d (Web UI)",
                 Version, opt_.bind.c_str(), opt_.port, opt_.webBind.c_str(), opt_.webPort);
     } else if (opt_.webPort == 0) {
@@ -613,35 +597,28 @@ void Server::acceptClient(int sockFd, bool httpOnly)
 {
     sockaddr_in a{};
     socklen_t len = sizeof a;
-    const int fd = accept(sockFd, reinterpret_cast<sockaddr*>(&a), &len);
+    const int fd = net::accept(sockFd, reinterpret_cast<sockaddr*>(&a), &len);
     if (fd < 0) {
         if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) acceptAgainAt_ = monotonicSeconds() + 0.2;
         return;
     }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    const int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    net::setNonBlocking(fd);
+    net::setOption(fd, IPPROTO_TCP, TCP_NODELAY, 1);
     const int sndBuf = 4 << 20;
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof sndBuf);
+    net::setOption(fd, SOL_SOCKET, SO_SNDBUF, sndBuf);
     char ip[64] = "?";
     inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip);
     if (std::find(banned_.begin(), banned_.end(), ip) != banned_.end()) {
         logLine("info", "refused %s: banned", ip);
         visitors_.connected(ip, std::time(nullptr));
         visitors_.became(ip, Visitors::Kind::Refused);
-        close(fd);
+        net::close(fd);
         return;
     }
     const double now = monotonicSeconds();
     if (now - routerReadAt_ >= 10) {
         routerReadAt_ = now;
-        router_.clear();
-        if (std::FILE* f = std::fopen("/proc/net/route", "r")) {
-            char text[4096];
-            const size_t n = std::fread(text, 1, sizeof text, f);
-            std::fclose(f);
-            router_ = directory::defaultGateway({text, n});
-        }
+        router_ = platform::defaultGateway();
     }
     std::vector<std::string> outside = opt_.outside;
     if (!router_.empty()) outside.push_back(router_);
@@ -649,7 +626,7 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     if (!home) visitors_.connected(ip, std::time(nullptr));
     if (const auto it = floodedUntil_.find(ip); it != floodedUntil_.end() && now < it->second) {
         if (now - refusalLoggedAt_ >= 10) { refusalLoggedAt_ = now; logLine("warning", "refused %s: it flooded the server a moment ago", ip); }
-        close(fd);
+        net::close(fd);
         return;
     }
     int waiting = 0, same = 0;
@@ -663,7 +640,7 @@ void Server::acceptClient(int sockFd, bool httpOnly)
     if ((!home && same >= MaxWaitingPerAddress) || (waiting >= MaxWaitingConns && !oldest)) {
         if (now - refusalLoggedAt_ >= 10) { refusalLoggedAt_ = now; logLine("warning", "refused %s: too many connections", ip); }
         visitors_.became(ip, Visitors::Kind::Refused);      // a home address is not in the list
-        close(fd);
+        net::close(fd);
         return;
     }
     if (waiting >= MaxWaitingConns) oldest->dead = true;     // whoever has said nothing longest makes room
@@ -842,7 +819,7 @@ void Server::flush(Conn& c)
             if (c.closeAfterFlush) c.dead = true;
             return;
         }
-        const ssize_t sent = send(c.fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+        const long sent = net::send(c.fd, p, n);
         if (sent > 0) {
             c.queue.consumed(size_t(sent));
             c.sentBytes += uint64_t(sent);
@@ -859,7 +836,7 @@ void Server::readFrom(Conn& c)
 {
     uint8_t buf[4096];
     for (;;) {
-        const ssize_t got = recv(c.fd, buf, sizeof buf, MSG_DONTWAIT);
+        const long got = net::recv(c.fd, buf, sizeof buf);
         if (got > 0) {
             if (c.in.size() + size_t(got) > MaxSetBytes + web::MaxHttpHeaderBytes) {
                 logLine("warning", "client %s exceeded input buffer: closing", c.peer.c_str());
@@ -1636,7 +1613,7 @@ bool Server::saveConfig()
     }
     const bool ok = std::fwrite(text.data(), 1, text.size(), fp) == text.size() && std::fflush(fp) == 0;
     std::fclose(fp);
-    if (!ok || std::rename(tmpPath.c_str(), opt_.configPath.c_str()) != 0) {
+    if (!ok || !platform::replaceFile(tmpPath, opt_.configPath)) {
         logLine("warning", "cannot commit saved settings to %s: %s", opt_.configPath.c_str(), std::strerror(errno));
         std::remove(tmpPath.c_str());
         return false;
@@ -1694,8 +1671,7 @@ void Server::updateListing(bool now)
     if (!announcer_) return;
     if (!listing_.enabled) { announcer_->set({}, false); return; }
     directory::Server v;
-    utsname u{};
-    if (uname(&u) == 0) v.operatingSystem = std::string(u.sysname) + " " + u.release + " " + u.machine;
+    v.operatingSystem = platform::systemName();
     v.deviceSerial = info_.listedSerial;
     v.deviceType = info_.listedType;
     v.resolution = info_.listedBits;
@@ -1764,8 +1740,7 @@ std::string Server::usageJson() const
 void Server::keepDay()
 {
     const time_t now = std::time(nullptr);
-    tm parts{};
-    localtime_r(&now, &parts);
+    const tm parts = platform::localTime(now);
     char day[16];
     std::strftime(day, sizeof day, "%Y-%m-%d", &parts);
     if (!budget_.setDay(day)) return;
@@ -1792,7 +1767,7 @@ void saveWhole(const std::string& path, std::string text, std::string& saved)
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) { logLine("warning", "cannot save %s: %s", tmp.c_str(), std::strerror(errno)); return; }
     const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    if ((std::fclose(f) != 0) || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) { logLine("warning", "cannot save %s", path.c_str()); return; }
+    if ((std::fclose(f) != 0) || !ok || !platform::replaceFile(tmp, path)) { logLine("warning", "cannot save %s", path.c_str()); return; }
     saved = std::move(text);
 }
 
@@ -1829,24 +1804,20 @@ void Server::saveListening()
 std::pair<int64_t, int> localDayAndHour()
 {
     const time_t now = std::time(nullptr);
-    tm parts{};
-    localtime_r(&now, &parts);
+    tm parts = platform::localTime(now);
     const int hour = parts.tm_hour;
     parts.tm_isdst = 0;
-    return {int64_t(timegm(&parts)) / 86400, hour};
+    return {int64_t(platform::fromUtc(parts)) / 86400, hour};
 }
 
 /// The hour in UTC in which such an hour of such a day began.
 int utcHourOf(int64_t day, int hour)
 {
     const time_t date = time_t(day * 86400);
-    tm parts{};
-    gmtime_r(&date, &parts);
+    tm parts = platform::utcTime(date);
     parts.tm_hour = hour;
     parts.tm_isdst = -1;
-    const time_t at = mktime(&parts);
-    gmtime_r(&at, &parts);
-    return parts.tm_hour;
+    return platform::utcTime(mktime(&parts)).tm_hour;
 }
 
 /// Adds the seconds since the last time to what each client listens to. Only samples count, not the waterfall.
@@ -2331,7 +2302,7 @@ void Server::dropDead()
             logLine("info", "client %s (%s) disconnected", (*it)->peer.c_str(), (*it)->name.c_str());
             recordEvent((*it)->peer, "disconnected (" + (*it)->name + ")");
         }
-        close((*it)->fd);
+        net::close((*it)->fd);
         if (controller_ == (*it)->id) controller_ = 0;
         it = conns_.erase(it);
         changed = true;
@@ -2373,9 +2344,7 @@ int Server::run()
     else { logLine("error", "--device is airspyhf, rtlsdr, rsp, pluto or sim, not %s", opt_.device.c_str()); return 2; }
     if (!dev_) { logLine("error", "this program was built without libairspyhf: '--device airspyhf' is not available"); return 2; }
     info_ = dev_->info();                       // what is known of its kind before one is opened
-    if (pipe(wakePipe_) != 0) { logLine("error", "cannot create wake pipe: %s", std::strerror(errno)); return 1; }
-    fcntl(wakePipe_[0], F_SETFL, fcntl(wakePipe_[0], F_GETFL, 0) | O_NONBLOCK);
-    fcntl(wakePipe_[1], F_SETFL, fcntl(wakePipe_[1], F_GETFL, 0) | O_NONBLOCK);
+    if (!net::begin() || !net::wakePipe(wakePipe_)) { logLine("error", "cannot create wake pipe: %s", std::strerror(errno)); return 1; }
     pipeline_ = std::make_unique<Pipeline>(wakePipe_[1], opt_.quality);
     {
         std::string error;
@@ -2400,14 +2369,14 @@ int Server::run()
     while (!quitRequested) {
         fds.clear();
         const short accepting = monotonicSeconds() >= acceptAgainAt_ ? short(POLLIN) : short(0);      // not while it has no files left
-        fds.push_back({listenFd_, accepting, 0});
-        fds.push_back({wakePipe_[0], POLLIN, 0});
+        fds.push_back(net::watch(listenFd_, accepting));
+        fds.push_back(net::watch(wakePipe_[0], POLLIN));
         const bool haveWeb = webListenFd_ >= 0;
-        if (haveWeb) fds.push_back({webListenFd_, accepting, 0});
+        if (haveWeb) fds.push_back(net::watch(webListenFd_, accepting));
         const size_t connBase = fds.size();
-        for (auto& c : conns_) fds.push_back({c->fd, short(POLLIN | (c->queue.empty() ? 0 : POLLOUT)), 0});
-        const int ready = poll(fds.data(), nfds_t(fds.size()), 100);
-        if (ready < 0 && errno != EINTR) { logLine("error", "poll: %s", std::strerror(errno)); break; }
+        for (auto& c : conns_) fds.push_back(net::watch(c->fd, short(POLLIN | (c->queue.empty() ? 0 : POLLOUT))));
+        const int ready = net::poll(fds.data(), fds.size(), 100);
+        if (ready < 0 && errno != EINTR) { logLine("error", "poll: %s", net::errorText(errno).c_str()); break; }
         if (ready > 0) {
             const size_t had = conns_.size();
             for (size_t i = 0; i < had; i++) {
@@ -2417,8 +2386,7 @@ int Server::run()
                 if (got & POLLOUT) flush(*conns_[i]);
             }
             if (fds[1].revents & POLLIN) {
-                uint8_t drain[256];
-                while (read(wakePipe_[0], drain, sizeof drain) > 0) {}
+                net::drain(wakePipe_[0]);
                 for (const Encoded& e : pipeline_->take()) distribute(e);
             }
             if (fds[0].revents & POLLIN) acceptClient(listenFd_, false);
@@ -2475,13 +2443,12 @@ int Server::run()
     announcer_.reset();
     stopRadio();
     dev_->close();
-    for (auto& c : conns_) close(c->fd);
+    for (auto& c : conns_) net::close(c->fd);
     conns_.clear();
     pipeline_.reset();
-    close(listenFd_);
-    if (webListenFd_ >= 0) close(webListenFd_);
-    close(wakePipe_[0]);
-    close(wakePipe_[1]);
+    net::close(listenFd_);
+    if (webListenFd_ >= 0) net::close(webListenFd_);
+    net::closeWakePipe(wakePipe_);
     return 0;
 }
 
@@ -2574,10 +2541,14 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "an option has a value that cannot be (see --help)\n");
         return 2;
     }
+#ifdef _WIN32
+    for (const int s : {SIGINT, SIGTERM, SIGBREAK}) std::signal(s, onSignal);
+#else
     struct sigaction sa{};
     sa.sa_handler = onSignal;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
     signal(SIGPIPE, SIG_IGN);
+#endif
     return Server(o).run();
 }

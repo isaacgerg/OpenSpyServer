@@ -3,6 +3,7 @@
 // is opened, if the owner of the machine has installed it, and the server builds without it. An RSP's antenna port A
 // is used, its bias voltage is off, and an RSPduo works as one receiver.
 #include "device.h"
+#include "platform.h"
 #include "sdrplay_abi.h"
 
 #include <algorithm>
@@ -11,7 +12,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <mutex>
 
 namespace oss {
@@ -28,13 +28,13 @@ const ApiTable* rspApi(std::string& error)
     std::lock_guard l(mu);
     if (api.complete()) return &api;
     void* lib = nullptr;
-    if (const char* own = std::getenv("OSS_SDRPLAY_LIB"); own && *own) lib = dlopen(own, RTLD_NOW | RTLD_LOCAL);
+    if (const char* own = std::getenv("OSS_SDRPLAY_LIB"); own && *own) lib = platform::openLibrary(own);
     else for (const char* name : {"libsdrplay_api.so.3", "libsdrplay_api.so", "/usr/local/lib/libsdrplay_api.so.3", "/usr/local/lib/libsdrplay_api.so",
-                                  "/usr/local/lib/libsdrplay_api.dylib"})
-        if ((lib = dlopen(name, RTLD_NOW | RTLD_LOCAL))) break;
+                                  "/usr/local/lib/libsdrplay_api.dylib", "C:\\Program Files\\SDRplay\\API\\x64\\sdrplay_api.dll"})
+        if ((lib = platform::openLibrary(name))) break;
     if (!lib) { error = "the SDRplay API is not installed (version 3, from sdrplay.com)"; return nullptr; }
     ApiTable t;
-    auto bind = [&](auto& f, const char* name) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(lib, name)); };
+    auto bind = [&](auto& f, const char* name) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(platform::symbol(lib, name)); };
     bind(t.Open, "sdrplay_api_Open");
     bind(t.Close, "sdrplay_api_Close");
     bind(t.ApiVersion, "sdrplay_api_ApiVersion");
@@ -48,7 +48,7 @@ const ApiTable* rspApi(std::string& error)
     bind(t.Init, "sdrplay_api_Init");
     bind(t.Uninit, "sdrplay_api_Uninit");
     bind(t.Update, "sdrplay_api_Update");
-    if (!t.complete()) { dlclose(lib); error = "the SDRplay API that is installed is not version 3"; return nullptr; }
+    if (!t.complete()) { platform::closeLibrary(lib); error = "the SDRplay API that is installed is not version 3"; return nullptr; }
     api = t;
     return &api;
 }

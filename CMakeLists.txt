@@ -1,24 +1,19 @@
 cmake_minimum_required(VERSION 3.16)
 # The one place the version is written. The last number goes up by one with every push to GitHub.
-project(OpenSpyServer VERSION 0.2.7 LANGUAGES CXX)
+project(OpenSpyServer VERSION 0.2.8 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
 endif()
-if(WIN32)
-    set(_oss_default_server OFF)
-else()
-    set(_oss_default_server ON)
-endif()
-option(OSS_BUILD_SERVER "Build the server and the command-line client (POSIX: Linux/macOS)" ${_oss_default_server})
+option(OSS_BUILD_SERVER "Build the server and the command-line client" ON)
 option(OSS_BUILD_TESTS "Build the tests" ON)
 option(OSS_SANITIZE "Build with the address and undefined-behaviour sanitisers" OFF)
 
 add_library(oss_warnings INTERFACE)
 if(MSVC)
     target_compile_definitions(oss_warnings INTERFACE _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES NOMINMAX)
-    target_compile_options(oss_warnings INTERFACE /W4 /wd4100 /wd4244 /wd4267)
+    target_compile_options(oss_warnings INTERFACE /utf-8 /W4 /wd4100 /wd4244 /wd4267)
 else()
     target_compile_options(oss_warnings INTERFACE -Wall -Wextra)
     if(OSS_SANITIZE)
@@ -34,39 +29,54 @@ target_link_libraries(oss PRIVATE oss_warnings)
 set_target_properties(oss PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The server's parts that need no sockets and no radio (tested on their own).
-add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp src/budget.cpp src/visitors.cpp src/listening.cpp src/geodb.cpp src/worldmap.cpp)
-target_link_libraries(oss_parts PUBLIC oss PRIVATE oss_warnings)
+add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp src/budget.cpp src/visitors.cpp src/listening.cpp src/geodb.cpp src/worldmap.cpp src/platform.cpp)
+target_link_libraries(oss_parts PUBLIC oss PRIVATE oss_warnings ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_link_libraries(oss_parts PUBLIC ws2_32 iphlpapi)
+endif()
+
+# On Windows the version is also in the file's properties.
+function(oss_windows_version target what)
+    if(WIN32)
+        set(OSS_PROGRAM ${target})
+        set(OSS_PROGRAM_TEXT "${what}")
+        configure_file(tools/version.rc.in ${target}.rc @ONLY)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc)
+    endif()
+endfunction()
 
 # Cross-platform SpyServer-to-OpenSpyServer bridge (works on Linux, WSL, and Windows).
 add_executable(oss-bridge tools/oss-bridge.cpp)
 target_link_libraries(oss-bridge PRIVATE oss_parts oss oss_warnings)
 target_compile_definitions(oss-bridge PRIVATE OSS_VERSION="${PROJECT_VERSION}")
-if(WIN32)
-    target_link_libraries(oss-bridge PRIVATE ws2_32)
-endif()
+oss_windows_version(oss-bridge "OpenSpyServer bridge for SDR#")
 
 if(OSS_BUILD_SERVER)
     find_package(Threads REQUIRED)
     # libairspyhf: the Airspy HF+ family. Without it the server still builds, for the other radios.
     find_path(AIRSPYHF_INCLUDE_DIR libairspyhf/airspyhf.h)
     find_library(AIRSPYHF_LIBRARY airspyhf)
+    set(AIRSPYHF_NEEDS "" CACHE STRING "What a static libairspyhf needs besides: libusb and the libraries under it")
     add_library(oss_client STATIC src/client.cpp)
-    target_link_libraries(oss_client PUBLIC oss PRIVATE oss_warnings)
+    target_link_libraries(oss_client PUBLIC oss PRIVATE oss_parts oss_warnings)
     set(_oss_server_sources src/server.cpp src/announcer.cpp src/device_sim.cpp src/device_rtlsdr.cpp src/device_rsp.cpp src/device_pluto.cpp src/health.cpp)
     add_executable(openspyserver ${_oss_server_sources})
-    target_link_libraries(openspyserver PRIVATE oss_parts oss oss_warnings Threads::Threads ${CMAKE_DL_LIBS})   # librtlsdr, the SDRplay API and libiio are loaded by the program itself
+    target_link_libraries(openspyserver PRIVATE oss_parts oss oss_warnings Threads::Threads)   # librtlsdr, the SDRplay API and libiio are loaded by the program itself
     target_compile_definitions(openspyserver PRIVATE OSS_VERSION="${PROJECT_VERSION}")
+    oss_windows_version(openspyserver "OpenSpyServer")
     if(AIRSPYHF_INCLUDE_DIR AND AIRSPYHF_LIBRARY)
         message(STATUS "libairspyhf: ${AIRSPYHF_LIBRARY}")
         target_sources(openspyserver PRIVATE src/device_airspyhf.cpp)
         target_include_directories(openspyserver PRIVATE ${AIRSPYHF_INCLUDE_DIR})
-        target_link_libraries(openspyserver PRIVATE ${AIRSPYHF_LIBRARY})
+        target_link_libraries(openspyserver PRIVATE ${AIRSPYHF_LIBRARY} ${AIRSPYHF_NEEDS})
         target_compile_definitions(openspyserver PRIVATE OSS_HAVE_AIRSPYHF)
     else()
         message(STATUS "libairspyhf not found: building without the Airspy HF+")
     endif()
     add_executable(oss-cli tools/oss-cli.cpp)
     target_link_libraries(oss-cli PRIVATE oss_client oss oss_warnings)
+    target_compile_definitions(oss-cli PRIVATE OSS_VERSION="${PROJECT_VERSION}")
+    oss_windows_version(oss-cli "OpenSpyServer command-line client")
     install(TARGETS openspyserver oss-cli oss-bridge RUNTIME DESTINATION bin)
 endif()
 
@@ -80,16 +90,18 @@ if(OSS_BUILD_TESTS)
     oss_test(test_codec)
     oss_test(test_protocol)
     oss_test(test_parts oss_parts)
-    if(OSS_BUILD_SERVER)
+    if(OSS_BUILD_SERVER AND NOT WIN32)                    # these start programs the POSIX way
         oss_test(test_server oss_client)
         target_compile_definitions(test_server PRIVATE
             OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>"
             OSS_BRIDGE_PATH="$<TARGET_FILE:oss-bridge>")
         add_dependencies(test_server openspyserver oss-bridge)
 
-        oss_test(test_security)
-        target_compile_definitions(test_security PRIVATE OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>")
-        add_dependencies(test_security openspyserver)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")            # it calls from 127.0.0.2 and further, which only Linux has by itself
+            oss_test(test_security)
+            target_compile_definitions(test_security PRIVATE OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>")
+            add_dependencies(test_security openspyserver)
+        endif()
 
         # Every kind of radio: the server with stand-ins for their libraries. The HF+'s library is linked and not loaded,
         # so its stand-in is part of a second server program.
