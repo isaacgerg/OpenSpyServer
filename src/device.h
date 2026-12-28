@@ -20,7 +20,7 @@ struct DeviceInfo {
     bool agc = false, lna = false;      ///< has an AGC that can be switched; has a preamplifier
     int bits = 24;                      ///< of a sample
     float finestStep = 1.0f / float(1 << 23);   ///< rounding finer than this would keep nothing the radio measures
-    uint32_t spyType = 2;               ///< the kind of radio in the SpyServer protocol: 2 is the HF+, 3 the RTL-SDR
+    uint32_t spyType = 2;               ///< the kind of radio in the SpyServer protocol: 1 is the Airspy R2 and Mini, 2 the HF+, 3 the RTL-SDR
     std::string listedType = "AirspyHF+";   ///< its name in Airspy's directory; empty: it cannot be listed
     int listedBits = 16;
 };
@@ -46,6 +46,8 @@ public:
 std::unique_ptr<Device> makeSimDevice(const std::string& options);
 /// The Airspy HF+ family through libairspyhf. nullptr when this program was built without the library.
 std::unique_ptr<Device> makeAirspyHfDevice(uint64_t serial);
+/// The Airspy R2 and Mini: the first one, or the one with this serial number (0: any). libairspy is loaded by open().
+std::unique_ptr<Device> makeAirspyDevice(uint64_t serial);
 /// An RTL-SDR, an SDRplay RSP and an ADALM-PLUTO: the first one, or the one with this serial number. Their libraries are
 /// loaded by open(). A Pluto's can also be a libiio address, such as ip:192.168.2.1.
 std::unique_ptr<Device> makeRtlSdrDevice(const std::string& serial);

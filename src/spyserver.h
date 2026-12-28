@@ -72,6 +72,7 @@ enum SettingType : uint32_t {
 };
 
 enum DeviceType : uint32_t {
+    DeviceAirspyOne = 1,                // the Airspy R2 and Mini
     DeviceAirspyHf  = 2,
     DeviceRtlSdr    = 3,
 };

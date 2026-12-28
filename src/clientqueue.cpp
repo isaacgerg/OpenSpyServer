@@ -12,7 +12,7 @@ void ClientQueue::push(Item item)
         bool any = false;
         for (size_t i = 0; i < items_.size(); i++) {
             Item& it = items_[i];
-            const bool inFlight = i == 0 && sentOfFront_ > 0;
+            const bool inFlight = i == 0 && (sentOfFront_ > 0 || frontStarted_);
             if (!it.iq || inFlight) { kept.push_back(std::move(it)); continue; }
             if (!any) { d.firstIndex = it.index; d.epoch = it.epoch; any = true; }
             d.count += it.count;
@@ -20,8 +20,8 @@ void ClientQueue::push(Item item)
             waitingBytes_ -= it.bytes->size();
             waitingIqBytes_ -= it.bytes->size();
         }
+        items_ = std::move(kept);      // what was kept was moved there, whether or not anything went
         if (any) {
-            items_ = std::move(kept);
             uint8_t body[DropNoticeSize];
             writeDropNotice(body, d);
             Item notice;
@@ -54,6 +54,7 @@ void ClientQueue::consumed(size_t bytes)
         if (items_.front().iq) waitingSamples_ -= items_.front().count;
         items_.pop_front();
         sentOfFront_ = 0;
+        frontStarted_ = false;
     }
 }
 

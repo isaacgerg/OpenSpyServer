@@ -289,6 +289,7 @@ std::string serializeStateJson(const StateSnapshot& st)
     j += "\"fft_size\":" + std::to_string(st.fftSize) + ",";
     j += "\"fft_fps\":" + std::to_string(st.fftFps) + ",";
     j += "\"allow_control\":" + std::string(st.allowControl ? "true" : "false") + ",";
+    j += "\"hide_serial\":" + std::string(st.hideSerial ? "true" : "false") + ",";
     j += "\"read_only\":" + std::string(st.readOnly ? "true" : "false") + ",";
     j += "\"auth_required\":" + std::string(st.authRequired ? "true" : "false") + ",";
     j += "\"radio_lost\":" + std::to_string(st.radioLost) + ",";
@@ -472,6 +473,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <label>FFT Size<select name="fft_size"><option value="512">512</option><option value="1024">1024</option><option value="2048">2048</option><option value="4096">4096</option><option value="8192">8192</option><option value="16384">16384</option><option value="32768">32768</option><option value="65536">65536</option></select></label>
     <label>FFT FPS<input name="fft_fps" type="number" min="1" max="60" step="1"></label>
     <label>Client Control<select name="allow_control"><option value="true">Allowed</option><option value="false">Locked</option></select></label>
+    <label title="Keep the radio's serial number from SDR clients and from pages outside the home network">Serial Number<select name="hide_serial"><option value="true">Hidden</option><option value="false">Shown</option></select></label>
     <label id="tok-wrap" style="display:none">Auth Token<input id="token" type="password" placeholder="Bearer token"></label>
     <button id="apply" type="submit">Apply</button>
   </form>
@@ -494,6 +496,24 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <div class="msg" id="dir-status"></div>
   <div class="msg" id="dir-place"></div>
   <div class="msg">Everything typed here is public, and so is this network's internet address. An approximate location is enough.</div>
+</section>
+<section id="mcp-panel" style="display:none">
+  <h2>AI Assistant (MCP)</h2>
+  <form id="mcp" class="form">
+    <label>MCP endpoint<select name="mcp_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
+    <button type="submit">Apply</button>
+  </form>
+  <div class="msg" id="mcp-status"></div>
+  <div class="msg">When on, an AI assistant such as Claude can read what the radio can do, look at the band (a picture and a list of signals), record IQ samples to study, and see who is connected and how the server is used. It answers only the home network, or others with the auth token, and it retunes the radio only for those who may change settings here.</div>
+</section>
+<section id="ws-panel" style="display:none">
+  <h2>Browser Clients (WebSocket)</h2>
+  <form id="wsf" class="form">
+    <label>Browser clients<select name="websocket_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
+    <button type="submit">Apply</button>
+  </form>
+  <div class="msg" id="ws-status"></div>
+  <div class="msg">When on, programs that run in a web browser (such as WebAssembly ones) can connect at /ws and get the OpenShannon stream in WebSocket frames. Anyone may connect, from any web page; each is treated as a listener from outside, wherever it is, so the limits for outside listeners and the daily budget apply, and it tunes only if listeners from outside may tune. A page served over https needs wss://: put a proxy such as Caddy or Nginx in front, and name it with --trusted-proxy.</div>
 </section>
 <section>
   <h2>Activity Log <span class="zone"></span></h2>
@@ -656,6 +676,7 @@ function render(s){
     form.elements.fft_size.value=String(s.fft_size);
     form.elements.fft_fps.value=s.fft_fps;
     form.elements.allow_control.value=String(s.allow_control);
+    form.elements.hide_serial.value=String(s.hide_serial);
   }
   const fmtRate=mbps=>mbps>=1?mbps.toFixed(2)+' Mbps':(mbps*1000).toFixed(0)+' kbps';
   const tb=$('clients');
@@ -792,7 +813,8 @@ form.addEventListener('submit',async e=>{
     buffer_seconds:Number(form.elements.buffer_seconds.value),
     fft_size:Number(form.elements.fft_size.value),
     fft_fps:Number(form.elements.fft_fps.value),
-    allow_control:form.elements.allow_control.value==='true'
+    allow_control:form.elements.allow_control.value==='true',
+    hide_serial:form.elements.hide_serial.value==='true'
   };
   const headers={'Content-Type':'application/json'};
   const tok=$('token').value.trim();
@@ -1038,6 +1060,50 @@ async function pollVisitors(){
 }
 pollVisitors();setInterval(pollVisitors,10000);
 pollDirectory();setInterval(pollDirectory,3000);
+const mform=$('mcp');
+let mdirty=false;
+mform.addEventListener('input',()=>{mdirty=true;});
+function renderMcp(d){
+  $('mcp-panel').style.display='';
+  if(!mdirty)mform.elements.mcp_enabled.value=String(d.mcp_enabled);
+  const url=location.protocol+'//'+location.host+'/mcp';
+  $('mcp-status').textContent=!d.mcp_enabled?'Off.':'On at '+url+(d.running?' ('+d.running+' tool'+(d.running>1?'s':'')+' listening now)':'')+
+    '. To add it to Claude Code: claude mcp add --transport http openspyserver '+url+(d.token?' --header "Authorization: Bearer TOKEN"':'');
+}
+async function pollMcp(){
+  try{const r=await fetch('/api/mcp',{headers:dirHeaders()});if(r.ok)renderMcp(await r.json());}catch(_){}
+}
+mform.addEventListener('submit',async e=>{
+  e.preventDefault();
+  try{
+    const r=await fetch('/api/mcp',{method:'POST',headers:dirHeaders(),body:JSON.stringify({mcp_enabled:mform.elements.mcp_enabled.value})});
+    const d=await r.json();
+    if(r.ok){mdirty=false;renderMcp(d);}else $('mcp-status').textContent='Not applied: '+d.error;
+  }catch(err){$('mcp-status').textContent='Request failed: '+err;}
+});
+pollMcp();setInterval(pollMcp,3000);
+const wform=$('wsf');
+let wdirty=false;
+wform.addEventListener('input',()=>{wdirty=true;});
+function renderWs(d){
+  $('ws-panel').style.display='';
+  if(!wdirty)wform.elements.websocket_enabled.value=String(d.websocket_enabled);
+  const host=location.hostname+':'+d.port;
+  $('ws-status').textContent=!d.websocket_enabled?'Off.':'On at ws://'+host+'/ws'+(d.web_port!==d.port?' and ws://'+location.host+'/ws':'')+
+    ' ('+d.clients+' connected now). Browser clients '+(d.outside_tune?'may tune, as listeners from outside may.':'listen only, as listeners from outside do.');
+}
+async function pollWs(){
+  try{const r=await fetch('/api/websocket',{headers:dirHeaders()});if(r.ok)renderWs(await r.json());}catch(_){}
+}
+wform.addEventListener('submit',async e=>{
+  e.preventDefault();
+  try{
+    const r=await fetch('/api/websocket',{method:'POST',headers:dirHeaders(),body:JSON.stringify({websocket_enabled:wform.elements.websocket_enabled.value})});
+    const d=await r.json();
+    if(r.ok){wdirty=false;renderWs(d);}else $('ws-status').textContent='Not applied: '+d.error;
+  }catch(err){$('ws-status').textContent='Request failed: '+err;}
+});
+pollWs();setInterval(pollWs,3000);
 const es=new EventSource('/events');
 es.onmessage=e=>{try{render(JSON.parse(e.data));}catch(_){}};
 es.onerror=()=>{$('status').textContent='Reconnecting...';$('status').className='badge';};

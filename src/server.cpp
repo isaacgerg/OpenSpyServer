@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <mutex>
@@ -37,6 +38,8 @@
 #include "health.h"
 #include "listening.h"
 #include "logfile.h"
+#include "mcp.h"
+#include "websocket.h"
 #include "mux.h"
 #include "platform.h"
 #include "quality.h"
@@ -56,6 +59,8 @@ constexpr int MaxHttpConns = 32;               // from the home network
 constexpr int MaxOutsideHttpConns = 8;
 constexpr double HttpTimeoutSec = 10.0;        // for a request and its answer
 constexpr double StalledPageSec = 30.0;        // an open page that takes nothing
+constexpr double McpTimeoutSec = 900.0;        // an MCP tool that listens to the radio
+constexpr size_t MaxMcpJobs = 2;               // MCP tools that listen to the radio at once
 constexpr int MaxWaitingConns = 64;            // connections that are no listener's: from outside, and as many from home
 constexpr int MaxListenersPerAddress = 2;      // from one outside address
 constexpr int MaxWaitingPerAddress = 8;        //     and from one outside address
@@ -144,6 +149,7 @@ struct Options {
     double directorySeconds = 15;       // as often as SpyServer does
     std::vector<std::string> outside;   // addresses in the home network that pass strangers on
     std::vector<std::string> webHosts;  // further names the web page is reached by
+    std::vector<std::string> trustedProxies;  // whose X-Forwarded-For names the browser client behind it
     double idleSeconds = 120;           // a client from outside that listens to nothing for so long is closed; 0: never
 };
 
@@ -281,8 +287,19 @@ struct Conn {
 
     // HTTP / SSE state
     bool isSse = false;
+    bool mcpWaiting = false;         // its MCP request runs in a thread of its own
+    std::FILE* sendFile = nullptr;   // a recording it downloads, sent piece by piece
+    uint64_t sendFileLeft = 0;
     bool seesAddresses = true;       // its page shows who listens and the log
     bool httpOnlyPort = false;
+    bool httpOnSdrPort = false;      // a web request to the SDR port when the page has a port of its own: only /ws
+    // A browser client: the OpenShannon messages in WebSocket frames
+    bool ws = false;
+    std::vector<uint8_t> wsHead;     // the frame header of the message going out, while it goes
+    size_t wsHeadAt = 0;
+    std::vector<uint8_t> wsData;     // what its frames carried, not read yet
+    bool wsInMessage = false;        // a message in pieces has begun
+    bool wsRenegotiate = false;      // it had Info at once; its first Hello may still ask for another version
     Dwell dwell;                     // how long it has listened where it is
     double overSince = 0;            // when it began to ask for a wide stream with its daily budget used up; 0 if it does not
     std::string address() const { return peer.substr(0, peer.rfind(':')); }
@@ -294,6 +311,18 @@ struct Conn {
     TrafficHistory traffic;
 
     bool isSdrClient() const { return proto == WireProtocol::Oss || proto == WireProtocol::SpyServer; }
+    Conn() = default;
+    Conn(const Conn&) = delete;
+    Conn& operator=(const Conn&) = delete;
+    ~Conn() { if (sendFile) std::fclose(sendFile); }
+};
+
+/// An MCP request that talks to the radio, in a thread of its own.
+struct McpJob {
+    uint64_t conn = 0;
+    std::thread thread;
+    std::atomic<bool> done{false};
+    std::string answer;
 };
 
 class Server {
@@ -317,6 +346,14 @@ private:
     bool mayCommand(Conn& c);
     void closeIdle(double now);
     void pushString(Conn& c, const std::string& s) { push(c, std::vector<uint8_t>(s.begin(), s.end())); }
+    /// Bytes that go out as they are, not in a WebSocket frame of their own: the handshake's answer and control frames.
+    void pushRaw(Conn& c, std::vector<uint8_t> bytes)
+    {
+        Item it;
+        it.raw = true;
+        it.bytes = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+        c.queue.push(std::move(it));
+    }
     void notice(Conn& c, const char* level, const std::string& text) { push(c, textMessage(Msg::Notice, {{"level", level}, {"text", text}})); }
     void sendInfo(Conn& c);
     void sendState(Conn& c, uint32_t epoch);
@@ -361,6 +398,16 @@ private:
     bool overBudget(Conn& c, uint32_t rate, double now);
     void updateListing(bool now);
     bool webAllowed(Conn& c, const web::HttpRequest& req, bool changes);
+    void handleMcp(Conn& c, const web::HttpRequest& req);
+    void upgradeWebSocket(Conn& c, const web::HttpRequest& req);
+    void readWebSocket(Conn& c);
+    void wsClose(Conn& c, uint16_t code);
+    bool admitSdr(Conn& c, WireProtocol detected);
+    std::string wsJson() const;
+    void serveRecording(Conn& c, const web::HttpRequest& req, const std::string& name);
+    void finishMcpJobs();
+    bool refillFile(Conn& c);
+    std::string mcpJson() const;
     bool mayControl(const Conn& c) const { return c.isSdrClient() && !c.dead && (c.home || listing_.outsideTune); }
     void chooseController();
     int outsideCount(const std::string& address = {}) const;
@@ -401,6 +448,7 @@ private:
     bool infoKnown_ = false;
     Tuning tuning_;
     bool allowControl_ = true;
+    bool hideSerial_ = true;         // the radio's serial number is kept from clients and from pages outside the home network
     uint32_t fftSize_ = 1024;
     uint32_t fftFps_ = 20;
     std::vector<cfloat> fftHistory_; // rolling tail up to 65536 samples for large SpyServer FFTs
@@ -416,6 +464,10 @@ private:
     int radioFailures_ = 0;          // starts that failed in a row
     std::vector<std::unique_ptr<Conn>> conns_;
     uint64_t nextId_ = 1, controller_ = 0;
+    bool wsEnabled_ = false;         // browser (WebSocket) clients, switched on the status page
+    bool mcpEnabled_ = false;        // the MCP endpoint, switched on the status page
+    std::string mcpFilesDir_;
+    std::vector<std::unique_ptr<McpJob>> mcpJobs_;
     // Telemetry & activity log
     uint64_t radioLost_ = 0, rfClipped_ = 0;
     uint64_t codedBytesWindow_ = 0, samplesWindow_ = 0;
@@ -501,7 +553,9 @@ void Server::closeIdle(double now)
         if (c->proto == WireProtocol::Pending) {
             if (now - c->acceptedAt >= HandshakeTimeoutSec) why = "handshake timed out";
         } else if (c->proto == WireProtocol::Http) {
-            if (!c->isSse && now - c->acceptedAt >= HttpTimeoutSec) why = "web request timed out";
+            if (!c->isSse && !c->mcpWaiting && !c->sendFile && now - c->acceptedAt >= HttpTimeoutSec) why = "web request timed out";
+            if (c->mcpWaiting && now - c->acceptedAt >= McpTimeoutSec) why = "MCP request took too long";
+            if (c->sendFile && !c->queue.empty() && now - c->lastSent >= StalledPageSec) why = "download takes nothing";
             if (c->isSse && !c->queue.empty() && now - c->lastSent >= StalledPageSec) why = "web page takes nothing";
         } else {
             const bool listens = c->streaming && (c->proto == WireProtocol::Oss || c->spy.wantsIq() || c->spy.wantsFft());
@@ -675,7 +729,7 @@ void Server::sendInfo(Conn& c)
         std::string rates, att;
         for (uint32_t r : info_.rates) rates += (rates.empty() ? "" : ",") + std::to_string(r);
         for (float a : info_.attSteps) att += (att.empty() ? "" : ",") + numberText(a);
-        f.insert(f.end(), {{"device", info_.name}, {"serial", info_.serial}, {"firmware", info_.firmware}, {"library", info_.library},
+        f.insert(f.end(), {{"device", info_.name}, {"serial", hideSerial_ ? std::string() : info_.serial}, {"firmware", info_.firmware}, {"library", info_.library},
                            {"rates", rates}, {"min_hz", hzText(info_.minHz)}, {"max_hz", hzText(info_.maxHz)}, {"att_db", att},
                            {"agc", info_.agc ? "1" : "0"}, {"lna", info_.lna ? "1" : "0"},
                            {"kind", info_.kind}, {"bits", std::to_string(info_.bits)}});
@@ -738,7 +792,7 @@ void Server::sendSpyDeviceInfo(Conn& c)
 {
     spy::DeviceInfoMsg info;
     info.deviceType = info_.spyType;
-    info.serial = infoKnown_ ? uint32_t(std::strtoul(info_.serial.c_str(), nullptr, 16)) : 0;
+    info.serial = infoKnown_ && !hideSerial_ ? uint32_t(std::strtoul(info_.serial.c_str(), nullptr, 16)) : 0;
     info.maxSampleRate = tuning_.rate;
     info.maxBandwidth = uint32_t(double(tuning_.rate) * 0.86);
     info.decimationStages = 9;
@@ -822,7 +876,27 @@ void Server::flush(Conn& c)
     while (!c.dead) {
         auto [p, n] = c.queue.front();
         if (!p) {
+            if (refillFile(c)) continue;
             if (c.closeAfterFlush) c.dead = true;
+            return;
+        }
+        if (c.ws && !c.queue.frontRaw() && !c.queue.frontStarted()) {
+            c.wsHead = ws::frameHeader(ws::Binary, n);      // one OpenShannon message a frame
+            c.wsHeadAt = 0;
+            c.queue.startFront();                           // from now on it is not left out
+        }
+        if (!c.wsHead.empty()) {
+            const long sent = net::send(c.fd, c.wsHead.data() + c.wsHeadAt, c.wsHead.size() - c.wsHeadAt);
+            if (sent > 0) {
+                c.wsHeadAt += size_t(sent);
+                c.sentBytes += uint64_t(sent);
+                c.lastSent = monotonicSeconds();
+                if (c.wsHeadAt == c.wsHead.size()) c.wsHead.clear();
+                continue;
+            }
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            if (sent < 0 && errno == EINTR) continue;
+            c.dead = true;
             return;
         }
         const long sent = net::send(c.fd, p, n);
@@ -858,6 +932,8 @@ void Server::readFrom(Conn& c)
         return;
     }
 
+    if (c.ws) { readWebSocket(c); return; }
+
     // A SpyServer ping with no Hello before it: how Airspy's directory checks that a server can be reached. It is
     // answered, and takes no listener's place.
     static constexpr uint8_t PingHeader[spy::CommandHeaderSize] = {spy::CmdPing, 0, 0, 0, 8, 0, 0, 0};
@@ -885,55 +961,9 @@ void Server::readFrom(Conn& c)
             c.dead = true;
             return;
         }
-        if (!c.httpOnlyPort && detected == WireProtocol::Http && opt_.webPort >= 0) {
-            logLine("warning", "client %s sent HTTP to SDR-only port: closing", c.peer.c_str());
-            c.dead = true;
-            return;
-        }
+        if (!c.httpOnlyPort && detected == WireProtocol::Http && opt_.webPort >= 0) c.httpOnSdrPort = true;      // only /ws
         if (detected == WireProtocol::Oss || detected == WireProtocol::SpyServer) {
-            if (sdrClientCount() >= opt_.maxClients) {
-                if (detected == WireProtocol::Oss) {
-                    notice(c, "error", "this server already has its " + std::to_string(opt_.maxClients) + " clients");
-                    c.closeAfterFlush = true;
-                    flush(c);
-                } else {
-                    c.dead = true;
-                }
-                visit(c, Visitors::Kind::Refused);
-                logLine("warning", "refused %s: already %d clients", c.peer.c_str(), opt_.maxClients);
-                return;
-            }
-            const bool sameFull = !c.home && outsideCount(c.address()) >= MaxListenersPerAddress;
-            if (sameFull || (!c.home && outsideCount() >= outsideLimit())) {
-                if (detected == WireProtocol::Oss) {
-                    notice(c, "error", sameFull ? "your address already has as many listeners as it may" : "this server has no more places for listeners from outside");
-                    c.closeAfterFlush = true;
-                    flush(c);
-                } else {
-                    c.dead = true;
-                }
-                visit(c, Visitors::Kind::Refused);
-                logLine("warning", "refused %s: already %d clients from %s", c.peer.c_str(), sameFull ? MaxListenersPerAddress : outsideCount(),
-                        sameFull ? "its address" : "outside");
-                return;
-            }
-            if (detected == WireProtocol::Oss && !c.home && budget_.spent(c.address()) && budget_.wide(tuning_.rate)) {
-                notice(c, "error", "the daily budget of full-band samples for your address is used up");
-                c.closeAfterFlush = true;
-                flush(c);
-                visit(c, Visitors::Kind::Refused);
-                logLine("info", "refused %s: daily budget used up", c.peer.c_str());
-                return;
-            }
-            c.proto = detected;
-            visit(c, Visitors::Kind::Client);
-            budget_.seen(c.address(), c.name, !c.home, std::time(nullptr));
-            if (controller_ == 0 && mayControl(c)) controller_ = c.id;
-            logLine("info", "client %s classified as %s%s", c.peer.c_str(),
-                    detected == WireProtocol::Oss ? "OpenShannon" : "SpyServer",
-                    canControl(c) ? " (controls the radio)" : " (listens only)");
-            recordEvent(c.peer, std::string("connected as ") + (detected == WireProtocol::Oss ? "OpenShannon" : "SpyServer") +
-                                    (canControl(c) ? " (controller)" : " (listener)"));
+            if (!admitSdr(c, detected)) return;
         } else if (detected == WireProtocol::Http) {
             if (httpClientCount(c.home) >= (c.home ? MaxHttpConns : MaxOutsideHttpConns)) {
                 visit(c, Visitors::Kind::Refused);
@@ -952,22 +982,188 @@ void Server::readFrom(Conn& c)
     else if (c.proto == WireProtocol::Http) readHttp(c);
 }
 
-void Server::readOss(Conn& c)
+/// Takes an SDR client in, or refuses it when there is no place for it (an OpenShannon one is told why).
+bool Server::admitSdr(Conn& c, WireProtocol detected)
+{
+    if (sdrClientCount() >= opt_.maxClients) {
+        if (detected == WireProtocol::Oss) {
+            notice(c, "error", "this server already has its " + std::to_string(opt_.maxClients) + " clients");
+            c.closeAfterFlush = true;
+            flush(c);
+        } else {
+            c.dead = true;
+        }
+        visit(c, Visitors::Kind::Refused);
+        logLine("warning", "refused %s: already %d clients", c.peer.c_str(), opt_.maxClients);
+        return false;
+    }
+    const bool sameFull = !c.home && outsideCount(c.address()) >= MaxListenersPerAddress;
+    if (sameFull || (!c.home && outsideCount() >= outsideLimit())) {
+        if (detected == WireProtocol::Oss) {
+            notice(c, "error", sameFull ? "your address already has as many listeners as it may" : "this server has no more places for listeners from outside");
+            c.closeAfterFlush = true;
+            flush(c);
+        } else {
+            c.dead = true;
+        }
+        visit(c, Visitors::Kind::Refused);
+        logLine("warning", "refused %s: already %d clients from %s", c.peer.c_str(), sameFull ? MaxListenersPerAddress : outsideCount(),
+                sameFull ? "its address" : "outside");
+        return false;
+    }
+    if (detected == WireProtocol::Oss && !c.home && budget_.spent(c.address()) && budget_.wide(tuning_.rate)) {
+        notice(c, "error", "the daily budget of full-band samples for your address is used up");
+        c.closeAfterFlush = true;
+        flush(c);
+        visit(c, Visitors::Kind::Refused);
+        logLine("info", "refused %s: daily budget used up", c.peer.c_str());
+        return false;
+    }
+    c.proto = detected;
+    visit(c, Visitors::Kind::Client);
+    budget_.seen(c.address(), c.name, !c.home, std::time(nullptr));
+    if (controller_ == 0 && mayControl(c)) controller_ = c.id;
+    logLine("info", "client %s classified as %s%s", c.peer.c_str(),
+            detected == WireProtocol::Oss ? (c.ws ? "OpenShannon over WebSocket" : "OpenShannon") : "SpyServer",
+            canControl(c) ? " (controls the radio)" : " (listens only)");
+    recordEvent(c.peer, std::string("connected as ") + (detected == WireProtocol::Oss ? (c.ws ? "OpenShannon over WebSocket" : "OpenShannon") : "SpyServer") +
+                            (canControl(c) ? " (controller)" : " (listener)"));
+    return true;
+}
+
+/// A browser asks to become an OpenShannon client over WebSocket (RFC 6455). It is always treated as a client from
+/// outside, wherever it is: any web page can open a WebSocket to any address, so where it comes from proves nothing.
+void Server::upgradeWebSocket(Conn& c, const web::HttpRequest& req)
+{
+    auto header = [&](const char* k) { const auto it = req.headers.find(k); return it == req.headers.end() ? std::string() : it->second; };
+    auto lower = [](std::string s) { for (auto& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch))); return s; };
+    auto trim = [](std::string s) {
+        const size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    auto refuse = [&](int code, const char* text, const std::string& body, const char* extra = nullptr) {
+        pushString(c, web::httpResponse(code, text, "text/plain", body, extra));
+        c.closeAfterFlush = true;
+        flush(c);
+    };
+    if (!wsEnabled_) return refuse(404, "Not Found", "browser (WebSocket) clients are off; they are switched on in the status page");
+    const std::string key = trim(header("sec-websocket-key"));
+    if (req.method != "GET" || lower(header("upgrade")) != "websocket" || lower(header("connection")).find("upgrade") == std::string::npos || key.empty())
+        return refuse(400, "Bad Request", "a WebSocket upgrade is expected here");
+    if (trim(header("sec-websocket-version")) != "13") return refuse(426, "Upgrade Required", "WebSocket version 13 only", "Sec-WebSocket-Version: 13\r\n");
+
+    // Behind a proxy that is trusted, the browser is the last address it put in X-Forwarded-For.
+    const std::string via = c.address();
+    std::string ip = via;
+    if (std::find(opt_.trustedProxies.begin(), opt_.trustedProxies.end(), via) != opt_.trustedProxies.end()) {
+        const std::string list = header("x-forwarded-for");
+        const std::string last = trim(list.substr(list.rfind(',') == std::string::npos ? 0 : list.rfind(',') + 1));
+        in_addr parsed{};
+        if (!last.empty() && inet_pton(AF_INET, last.c_str(), &parsed) == 1) ip = last;
+    }
+    if (ip != via) {
+        visitors_.connected(ip, std::time(nullptr));
+        if (std::find(banned_.begin(), banned_.end(), ip) != banned_.end()) {
+            logLine("info", "refused %s (through %s): banned", ip.c_str(), via.c_str());
+            visitors_.became(ip, Visitors::Kind::Refused);
+            return refuse(403, "Forbidden", "banned");
+        }
+        if (const auto it = floodedUntil_.find(ip); it != floodedUntil_.end() && monotonicSeconds() < it->second) return refuse(429, "Too Many Requests", "wait a moment");
+        c.peer = ip + c.peer.substr(c.peer.rfind(':'));
+    }
+    c.home = false;
+
+    std::string protocol;      // openspyserver.v1 when it offers it; none when it offers nothing (or only others)
+    for (std::string offered = header("sec-websocket-protocol"); !offered.empty();) {
+        const size_t comma = offered.find(',');
+        if (trim(offered.substr(0, comma)) == "openspyserver.v1") protocol = "openspyserver.v1";
+        offered = comma == std::string::npos ? "" : offered.substr(comma + 1);
+    }
+    const std::string answer = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+                               ws::acceptKey(key) + "\r\n" + (protocol.empty() ? "" : "Sec-WebSocket-Protocol: " + protocol + "\r\n") + "\r\n";
+    pushRaw(c, std::vector<uint8_t>(answer.begin(), answer.end()));
+    c.ws = true;
+    c.isSse = false;
+    if (!admitSdr(c, WireProtocol::Oss)) { flush(c); return; }
+    // The upgrade said what it is, so it has Info at once, as version 1 until its first Hello asks for more.
+    c.ossProto = 1;
+    c.ossCaps = 0;
+    c.ossHandshakeDone = true;
+    c.wsRenegotiate = true;
+    sendInfo(c);
+    sendStateNow(c);
+    if (!c.in.empty()) readWebSocket(c);
+    flush(c);
+}
+
+/// Unpacks a browser client's frames: binary ones carry its OpenShannon messages; pings are answered.
+void Server::readWebSocket(Conn& c)
 {
     size_t used = 0;
     while (!c.dead && !c.closeAfterFlush) {
+        ws::Frame f;
+        size_t n = 0;
+        uint16_t code = 0;
+        const ws::Parse p = ws::parseFrame(c.in.data() + used, c.in.size() - used, MaxSetBytes + MsgHeaderSize, f, n, code);
+        if (p == ws::Parse::NeedMore) break;
+        if (p == ws::Parse::Bad) {
+            logLine("warning", "browser client %s sent a bad WebSocket frame: closing", c.peer.c_str());
+            wsClose(c, code);
+            break;
+        }
+        used += n;
+        if (f.opcode == ws::Ping) {
+            if (!mayCommand(c)) return;
+            pushRaw(c, ws::frame(ws::Pong, f.payload.data(), f.payload.size()));
+        } else if (f.opcode == ws::Close) {
+            pushRaw(c, ws::closeFrame(ws::Normal));
+            c.closeAfterFlush = true;
+        } else if (f.opcode == ws::Text || (f.opcode == ws::Continuation) != c.wsInMessage) {
+            if (f.opcode == ws::Text) logLine("warning", "browser client %s sent a text frame: closing", c.peer.c_str());
+            wsClose(c, f.opcode == ws::Text ? ws::Unsupported : ws::ProtocolError);
+        } else if (f.opcode == ws::Binary || f.opcode == ws::Continuation) {
+            c.wsData.insert(c.wsData.end(), f.payload.begin(), f.payload.end());
+            c.wsInMessage = !f.fin;
+            if (c.wsData.size() > MaxSetBytes + MsgHeaderSize) wsClose(c, ws::TooBig);
+        }
+    }
+    c.in.erase(c.in.begin(), c.in.begin() + long(used));
+    if (!c.wsData.empty() && !c.dead && !c.closeAfterFlush && c.proto == WireProtocol::Oss) readOss(c);
+    flush(c);
+}
+
+void Server::wsClose(Conn& c, uint16_t code)
+{
+    pushRaw(c, ws::closeFrame(code));
+    c.closeAfterFlush = true;
+}
+
+std::string Server::wsJson() const
+{
+    int clients = 0;
+    for (const auto& c : conns_) if (c->ws && !c->dead && c->proto == WireProtocol::Oss) clients++;
+    return std::string("{\"websocket_enabled\":") + (wsEnabled_ ? "true" : "false") + ",\"clients\":" + std::to_string(clients) +
+           ",\"port\":" + std::to_string(opt_.port) + ",\"web_port\":" + std::to_string(opt_.webPort > 0 ? opt_.webPort : opt_.port) +
+           ",\"outside_tune\":" + (listing_.outsideTune ? "true" : "false") + "}";
+}
+
+void Server::readOss(Conn& c)
+{
+    std::vector<uint8_t>& in = c.ws ? c.wsData : c.in;      // a browser client's messages came in its frames
+    size_t used = 0;
+    while (!c.dead && !c.closeAfterFlush) {
         MsgHeader h{};
-        const Parse p = readMsgHeader(c.in.data() + used, c.in.size() - used, h);
+        const Parse p = readMsgHeader(in.data() + used, in.size() - used, h);
         if (p == Parse::NeedMore) break;
         if (p == Parse::Bad || h.length > MaxSetBytes) {
             logLine("warning", "client %s sent malformed OSS frame: closing", c.peer.c_str());
             c.dead = true;
             return;
         }
-        if (c.in.size() - used < MsgHeaderSize + h.length) break;
+        if (in.size() - used < MsgHeaderSize + h.length) break;
 
         if (!mayCommand(c)) return;
-        const uint8_t* bodyPtr = c.in.data() + used + MsgHeaderSize;
+        const uint8_t* bodyPtr = in.data() + used + MsgHeaderSize;
         size_t bodyLen = h.length;
         if (h.flags & MsgFlagHasTlv) {
             std::vector<Tlv> tlvs;
@@ -1011,6 +1207,24 @@ void Server::readOss(Conn& c)
             handleSet(c, f);
             flush(c);
         } else {
+            if (c.wsRenegotiate && (h.type == Msg::Set || h.type == Msg::Hello)) {
+                // A browser client had Info at once; its first message may ask for another version or more.
+                c.wsRenegotiate = false;
+                const Negotiation neg = negotiateProtocol(parseFields(std::string_view(reinterpret_cast<const char*>(bodyPtr), bodyLen)),
+                                                          ProtocolVersionMin, ProtocolVersionMax, ServerCaps);
+                if (!neg.ok) {
+                    notice(c, "error", neg.error);
+                    c.closeAfterFlush = true;
+                    flush(c);
+                    return;
+                }
+                if (neg.proto != c.ossProto || neg.caps != c.ossCaps) {
+                    c.ossProto = neg.proto;
+                    c.ossCaps = neg.caps;
+                    sendInfo(c);
+                    sendStateNow(c);
+                }
+            }
             if (h.type == Msg::Set || h.type == Msg::Hello) {
                 handleSet(c, parseFields(std::string_view(reinterpret_cast<const char*>(bodyPtr), bodyLen)));
             } else if (h.type == Msg::Ping) {
@@ -1019,7 +1233,7 @@ void Server::readOss(Conn& c)
         }
         used += MsgHeaderSize + h.length;
     }
-    c.in.erase(c.in.begin(), c.in.begin() + long(used));
+    in.erase(in.begin(), in.begin() + long(used));
 }
 
 void Server::readSpyServer(Conn& c)
@@ -1213,6 +1427,17 @@ void Server::readHttp(Conn& c)
         return;
     }
     c.in.erase(c.in.begin(), c.in.begin() + long(consumed));
+    // A browser client: the web page that opened it may be any site's, so it is let in from anywhere, as an outsider.
+    const auto upgrade = req.headers.find("upgrade");
+    if (req.path == "/ws" || req.path.rfind("/ws?", 0) == 0 || (req.path == "/" && upgrade != req.headers.end())) {
+        upgradeWebSocket(c, req);
+        return;
+    }
+    if (c.httpOnSdrPort) {
+        logLine("warning", "client %s sent HTTP to SDR-only port: closing", c.peer.c_str());
+        c.dead = true;
+        return;
+    }
     if (!web::fromOwnPage(req, opt_.webHosts)) {
         pushString(c, web::httpResponse(403, "Forbidden", "application/json",
                                         "{\"error\":\"asked by another site, or under a name this server does not know (see --web-host)\"}"));
@@ -1249,6 +1474,45 @@ void Server::readHttp(Conn& c)
             }
             c.closeAfterFlush = true;
         }
+    } else if (req.path == "/mcp" || req.path.rfind("/mcp?", 0) == 0) {
+        handleMcp(c, req);
+    } else if (req.method == "GET" && req.path.rfind("/mcp/files/", 0) == 0) {
+        serveRecording(c, req, req.path.substr(11));
+    } else if (req.method == "GET" && req.path == "/api/websocket") {
+        if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", wsJson()));
+        c.closeAfterFlush = true;
+    } else if (req.method == "POST" && req.path == "/api/websocket") {
+        const auto type = req.headers.find("content-type");
+        std::map<std::string, std::string> kv;
+        if (!webAllowed(c, req, true)) {
+        } else if (type == req.headers.end() || type->second.rfind("application/json", 0) != 0 || !web::parseFlatJsonObject(req.body, kv) ||
+                   (kv["websocket_enabled"] != "true" && kv["websocket_enabled"] != "false")) {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"send {\\\"websocket_enabled\\\": true or false}\"}"));
+        } else {
+            wsEnabled_ = kv["websocket_enabled"] == "true";
+            if (!wsEnabled_) for (auto& other : conns_) if (other->ws) other->dead = true;
+            const bool saved = saveConfig();
+            recordEvent(c.peer, std::string("browser (WebSocket) clients ") + (wsEnabled_ ? "on" : "off") + (saved ? "" : " (save failed)"));
+            pushString(c, web::httpResponse(200, "OK", "application/json", wsJson()));
+        }
+        c.closeAfterFlush = true;
+    } else if (req.method == "GET" && req.path == "/api/mcp") {
+        if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", mcpJson()));
+        c.closeAfterFlush = true;
+    } else if (req.method == "POST" && req.path == "/api/mcp") {
+        const auto type = req.headers.find("content-type");
+        std::map<std::string, std::string> kv;
+        if (!webAllowed(c, req, true)) {
+        } else if (type == req.headers.end() || type->second.rfind("application/json", 0) != 0 || !web::parseFlatJsonObject(req.body, kv) ||
+                   (kv["mcp_enabled"] != "true" && kv["mcp_enabled"] != "false")) {
+            pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"send {\\\"mcp_enabled\\\": true or false}\"}"));
+        } else {
+            mcpEnabled_ = kv["mcp_enabled"] == "true";
+            const bool saved = saveConfig();
+            recordEvent(c.peer, std::string("MCP endpoint ") + (mcpEnabled_ ? "on" : "off") + (saved ? "" : " (save failed)"));
+            pushString(c, web::httpResponse(200, "OK", "application/json", mcpJson()));
+        }
+        c.closeAfterFlush = true;
     } else if (req.method == "GET" && req.path == "/api/directory") {
         if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", directoryJson()));
         c.closeAfterFlush = true;
@@ -1364,7 +1628,8 @@ web::StateSnapshot Server::buildSnapshot(bool addresses) const
     web::StateSnapshot s;
     s.serverVersion = std::string("OpenSpyServer ") + Version;
     s.deviceName = infoKnown_ ? info_.name : "";
-    s.serial = infoKnown_ ? info_.serial : "";
+    s.serial = infoKnown_ && (!hideSerial_ || addresses) ? info_.serial : "";      // the home network sees it
+    s.hideSerial = hideSerial_;
     s.firmware = infoKnown_ ? info_.firmware : "";
     s.station = opt_.station;
     s.antenna = opt_.antenna;
@@ -1405,7 +1670,7 @@ web::StateSnapshot Server::buildSnapshot(bool addresses) const
         web::ClientSnapshot cs;
         cs.id = c->id;
         cs.peer = addresses ? c->peer : "hidden";
-        cs.protocol = c->proto == WireProtocol::SpyServer ? "SpyServer" : ("OpenShannon v" + std::to_string(c->ossProto));
+        cs.protocol = c->proto == WireProtocol::SpyServer ? "SpyServer" : ("OpenShannon v" + std::to_string(c->ossProto) + (c->ws ? " (WebSocket)" : ""));
         cs.name = c->name;
         cs.tunedHz = takesSamples(*c) ? tunedHz(*c) : 0;
         cs.inBand = inBand(*c);
@@ -1473,6 +1738,7 @@ bool Server::applySettingsMap(const std::map<std::string, std::string>& kv, std:
     Quality q = pipeline_->quality();
     Coding newCoding = pipeline_->coding();
     bool newAllowControl = allowControl_;
+    bool newHideSerial = hideSerial_;
     double v = 0;
 
     if (auto it = kv.find("centre_hz"); it != kv.end()) {
@@ -1519,6 +1785,9 @@ bool Server::applySettingsMap(const std::map<std::string, std::string>& kv, std:
     if (auto it = kv.find("allow_control"); it != kv.end()) {
         if (!parseBool(it->second, newAllowControl)) { error = "invalid allow_control"; return false; }
     }
+    if (auto it = kv.find("hide_serial"); it != kv.end()) {
+        if (!parseBool(it->second, newHideSerial)) { error = "invalid hide_serial"; return false; }
+    }
     if (auto it = kv.find("buffer_seconds"); it != kv.end()) {
         if (!parseNum(it->second, v) || v < 0.1 || v > 60.0) { error = "buffer_seconds must be 0.1..60"; return false; }
         opt_.bufferSeconds = v;
@@ -1539,6 +1808,7 @@ bool Server::applySettingsMap(const std::map<std::string, std::string>& kv, std:
     if (codingChanged) pipeline_->setCoding(newCoding);
     const bool controlChanged = newAllowControl != allowControl_;
     allowControl_ = newAllowControl;
+    hideSerial_ = newHideSerial;
 
     held_.reset();
     apply(t, q);
@@ -1567,6 +1837,8 @@ void Server::loadConfig()
     std::string err;
     if (std::string why; !applyDirectoryMap(kv, why)) logLine("warning", "could not apply the saved directory listing: %s", why.c_str());
     if (std::string why; !applyBudgetMap(kv, why)) logLine("warning", "could not apply the saved daily budget: %s", why.c_str());
+    mcpEnabled_ = kv["mcp_enabled"] == "1";
+    wsEnabled_ = kv["websocket_enabled"] == "1";
     for (size_t at = 0; at < kv["banned"].size();) {
         const std::string& list = kv["banned"];
         const size_t end = std::min(list.find(',', at), list.size());
@@ -1600,6 +1872,7 @@ bool Server::saveConfig()
         {"fft_size", std::to_string(fftSize_)},
         {"fft_fps", std::to_string(fftFps_)},
         {"allow_control", allowControl_ ? "1" : "0"},
+        {"hide_serial", hideSerial_ ? "1" : "0"},
         {"directory_enabled", listing_.enabled ? "1" : "0"},
         {"directory_antenna", listing_.antenna},
         {"directory_location", listing_.location},
@@ -1609,6 +1882,8 @@ bool Server::saveConfig()
         {"directory_outside_max", std::to_string(listing_.outsideMax)},
         {"directory_outside_tune", listing_.outsideTune ? "1" : "0"},
         {"directory_outside_tunes_per_sec", numberText(listing_.outsideTunesPerSec)},
+        {"mcp_enabled", mcpEnabled_ ? "1" : "0"},
+        {"websocket_enabled", wsEnabled_ ? "1" : "0"},
     };
     const std::string text = encodeFields(f);
     const std::string tmpPath = opt_.configPath + ".tmp";
@@ -1942,6 +2217,114 @@ bool Server::webAllowed(Conn& c, const web::HttpRequest& req, bool changes)
     }
     c.closeAfterFlush = true;
     return false;
+}
+
+std::string Server::mcpJson() const
+{
+    return std::string("{\"mcp_enabled\":") + (mcpEnabled_ ? "true" : "false") + ",\"running\":" + std::to_string(mcpJobs_.size()) +
+           ",\"read_only\":" + (opt_.webReadOnly ? "true" : "false") + ",\"token\":" + (opt_.webToken.empty() ? "false" : "true") +
+           ",\"web_port\":" + std::to_string(opt_.webPort > 0 ? opt_.webPort : opt_.port) + "}";
+}
+
+/// The MCP endpoint: one JSON-RPC message a POST, answered with one JSON reply (the Streamable HTTP transport, without
+/// the optional event stream). Tools that listen to the radio run in a thread of their own, and the answer goes out when
+/// they end; the rest is answered at once.
+void Server::handleMcp(Conn& c, const web::HttpRequest& req)
+{
+    auto answer = [&](int code, const char* text, const std::string& body, const char* extra = nullptr) {
+        pushString(c, web::httpResponse(code, text, "application/json", body, extra));
+        c.closeAfterFlush = true;
+    };
+    if (!mcpEnabled_) { answer(404, "Not Found", "{\"error\":\"the MCP endpoint is off; it is switched on in the status page\"}"); return; }
+    if (!webAllowed(c, req, false)) return;
+    if (req.method != "POST") { answer(405, "Method Not Allowed", "{\"error\":\"POST one JSON-RPC message here\"}", "Allow: POST\r\n"); return; }
+    mcp::Call call;
+    std::string error;
+    if (!mcp::parse(req.body, call, error)) { answer(400, "Bad Request", mcp::errorAnswer(nullptr, -32700, error)); return; }
+    if (call.notification) { answer(202, "Accepted", ""); return; }
+    if (mcp::isTool(call, "clients")) {
+        answer(200, "OK", mcp::toolAnswer(call.id, mcp::clients(web::serializeStateJson(buildSnapshot(c.seesAddresses)), usageJson())));
+        return;
+    }
+    if (mcp::isTool(call, "usage")) {
+        const int days = mcp::usageDays(call);
+        answer(200, "OK", mcp::toolAnswer(call.id, mcp::usage(visitorsJson(), listeningJson(days), days)));
+        return;
+    }
+    if (!mcp::needsRadio(call)) { answer(200, "OK", mcp::answer(call)); return; }
+    if (mcpJobs_.size() >= MaxMcpJobs) {
+        answer(200, "OK", mcp::toolAnswer(call.id, {"busy: " + std::to_string(MaxMcpJobs) + " radio tools are running already; try again when one ends", {}, true}));
+        return;
+    }
+    mcp::RadioAccess a;
+    a.host = opt_.bind == "0.0.0.0" ? "127.0.0.1" : opt_.bind;
+    a.port = uint16_t(opt_.port);
+    const bool token = !opt_.webToken.empty() && web::extractAuthToken(req) == opt_.webToken;
+    a.mayTune = !opt_.webReadOnly && (opt_.webToken.empty() ? c.home : token);
+    a.filesDir = mcpFilesDir_;
+    const auto host = req.headers.find("host");
+    a.filesUrl = "http://" + (host != req.headers.end() && !host->second.empty() ? host->second : a.host + ":" + std::to_string(opt_.webPort > 0 ? opt_.webPort : opt_.port)) + "/mcp/files";
+    a.needsToken = !opt_.webToken.empty() && !c.home;
+    auto job = std::make_unique<McpJob>();
+    job->conn = c.id;
+    McpJob* j = job.get();
+    const int wake = wakePipe_[1];
+    job->thread = std::thread([j, call, a, wake] {
+        j->answer = mcp::toolAnswer(call.id, mcp::runRadioTool(call, a));
+        j->done.store(true);
+        net::wake(wake);
+    });
+    mcpJobs_.push_back(std::move(job));
+    c.mcpWaiting = true;
+    logLine("info", "MCP from %s: %s", c.peer.c_str(), call.tool.c_str());
+}
+
+void Server::finishMcpJobs()
+{
+    for (auto it = mcpJobs_.begin(); it != mcpJobs_.end();) {
+        McpJob& j = **it;
+        if (!j.done.load()) { ++it; continue; }
+        j.thread.join();
+        for (auto& c : conns_) {
+            if (c->id != j.conn || c->dead) continue;
+            c->mcpWaiting = false;
+            pushString(*c, web::httpResponse(200, "OK", "application/json", j.answer));
+            c->closeAfterFlush = true;
+            flush(*c);
+            break;
+        }
+        it = mcpJobs_.erase(it);
+    }
+}
+
+/// A recording made by capture_iq, sent piece by piece as the asker takes it.
+void Server::serveRecording(Conn& c, const web::HttpRequest& req, const std::string& name)
+{
+    c.closeAfterFlush = true;
+    if (!mcpEnabled_) { pushString(c, web::httpResponse(404, "Not Found", "text/plain", "the MCP endpoint is off")); return; }
+    if (!webAllowed(c, req, false)) return;
+    std::FILE* f = mcp::safeFileName(name) ? std::fopen((mcpFilesDir_ + "/" + name).c_str(), "rb") : nullptr;
+    if (!f) { pushString(c, web::httpResponse(404, "Not Found", "text/plain", "no such recording (the server keeps the last few)")); return; }
+    std::fseek(f, 0, SEEK_END);
+    const long size = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    const bool meta = name.size() > 11 && name.compare(name.size() - 11, 11, ".sigmf-meta") == 0;
+    pushString(c, "HTTP/1.1 200 OK\r\nContent-Type: " + std::string(meta ? "application/json" : "application/octet-stream") +
+                  "\r\nContent-Length: " + std::to_string(size < 0 ? 0 : size) + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    c.sendFile = f;
+    c.sendFileLeft = uint64_t(size < 0 ? 0 : size);
+}
+
+bool Server::refillFile(Conn& c)
+{
+    if (!c.sendFile) return false;
+    std::vector<uint8_t> piece(size_t(std::min<uint64_t>(c.sendFileLeft, 256u << 10)));
+    const size_t got = piece.empty() ? 0 : std::fread(piece.data(), 1, piece.size(), c.sendFile);
+    if (got == 0) { std::fclose(c.sendFile); c.sendFile = nullptr; c.sendFileLeft = 0; return false; }
+    piece.resize(got);
+    c.sendFileLeft -= got;
+    push(c, std::move(piece));
+    return true;
 }
 
 uint32_t Server::newEpoch()
@@ -2343,11 +2726,12 @@ void Server::chooseController()
 int Server::run()
 {
     if (opt_.device.rfind("sim", 0) == 0) dev_ = makeSimDevice(opt_.device);
+    else if (opt_.device == "airspy") dev_ = makeAirspyDevice(std::strtoull(opt_.serial.c_str(), nullptr, 16));
     else if (opt_.device == "rtlsdr") dev_ = makeRtlSdrDevice(opt_.serial);
     else if (opt_.device == "rsp") dev_ = makeRspDevice(opt_.serial);
     else if (opt_.device == "pluto") dev_ = makePlutoDevice(opt_.serial);
     else if (opt_.device == "airspyhf") dev_ = makeAirspyHfDevice(std::strtoull(opt_.serial.c_str(), nullptr, 16));
-    else { logLine("error", "--device is airspyhf, rtlsdr, rsp, pluto or sim, not %s", opt_.device.c_str()); return 2; }
+    else { logLine("error", "--device is airspyhf, airspy, rtlsdr, rsp, pluto or sim, not %s", opt_.device.c_str()); return 2; }
     if (!dev_) { logLine("error", "this program was built without libairspyhf: '--device airspyhf' is not available"); return 2; }
     info_ = dev_->info();                       // what is known of its kind before one is opened
     if (!net::begin() || !net::wakePipe(wakePipe_)) { logLine("error", "cannot create wake pipe: %s", std::strerror(errno)); return 1; }
@@ -2364,6 +2748,12 @@ int Server::run()
     openLocations();
     newEpoch();
     if (!listenOn()) return 1;
+    {
+        std::error_code ec;
+        const std::filesystem::path base = opt_.configPath.empty() ? std::filesystem::temp_directory_path(ec) / ("openspyserver-" + std::to_string(opt_.port))
+                                                                   : std::filesystem::path(opt_.configPath).parent_path();
+        mcpFilesDir_ = (base / "mcp-recordings").string();
+    }
     announcer_ = std::make_unique<directory::Announcer>(opt_.directoryHost, opt_.directoryPort, opt_.directorySeconds,
         [](bool ok, const std::string& text) { logLine(ok ? "info" : "warning", "directory listing: %s", text.c_str()); });
     updateListing(true);
@@ -2399,6 +2789,7 @@ int Server::run()
             if (haveWeb && (fds[2].revents & POLLIN)) acceptClient(webListenFd_, true);
         }
         const double now = monotonicSeconds();
+        finishMcpJobs();
         closeIdle(now);
         applyHeld(now);
         dropDead();
@@ -2451,8 +2842,11 @@ int Server::run()
     dev_->close();
     for (auto& c : conns_) net::close(c->fd);
     conns_.clear();
-    pipeline_.reset();
     net::close(listenFd_);
+    listenFd_ = -1;
+    for (auto& j : mcpJobs_) j->thread.join();       // their connections are closed: they end at once
+    mcpJobs_.clear();
+    pipeline_.reset();
     if (webListenFd_ >= 0) net::close(webListenFd_);
     net::closeWakePipe(wakePipe_);
     return 0;
@@ -2461,13 +2855,13 @@ int Server::run()
 void usage()
 {
     std::printf(
-        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+, RTL-SDR, SDRplay RSP or ADALM-PLUTO to network clients, compressed,\n"
+        "OpenSpyServer %s: streams the full IQ band of an Airspy HF+, Airspy R2 or Mini, RTL-SDR, SDRplay RSP or ADALM-PLUTO to network clients, compressed,\n"
         "with SpyServer compatibility and a real-time web dashboard on the same port.\n\n"
         "  --port N             TCP port (default %d; 0 picks a free one and prints 'listening on N')\n"
         "  --bind ADDRESS       IPv4 address to listen on (default 0.0.0.0 = all interfaces)\n"
-        "  --device NAME        airspyhf (default), rtlsdr, rsp, pluto, or sim for a simulated radio\n"
+        "  --device NAME        airspyhf (default), airspy (R2 or Mini), rtlsdr, rsp, pluto, or sim for a simulated radio\n"
         "  --serial TEXT        which radio of that kind to use if there are several (default: the first one found)\n"
-        "  --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp and pluto 2000000)\n"
+        "  --rate N             sample rate until a client picks one (default 768000; airspy 2500000, rtlsdr 2048000, rsp and pluto 2000000)\n"
         "  --centre HZ          centre frequency until a client picks one (default 7200000, or 100000000 if the radio has no HF)\n"
         "  --quality Q          floor:N (round N dB below the noise floor; default floor:6) or bits:N (fixed N-bit samples)\n"
         "  --buffer-seconds S   how much to queue for a slow client before dropping samples (default 5)\n"
@@ -2478,6 +2872,8 @@ void usage()
         "  --web-token TOKEN    require Bearer / X-Auth-Token for POST /api/settings\n"
         "  --web-readonly       disable live settings mutations via the web UI\n"
         "  --web-host NAME      a further name the web page is reached by, such as radio.example.org (may be repeated)\n"
+        "  --trusted-proxy ADDRESS  a proxy (such as Caddy or Nginx for wss://) whose X-Forwarded-For names the browser\n"
+        "                       client behind it (may be repeated)\n"
         "  --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)\n"
         "  --log PATH           where the log is kept as well (default: the system's place for logs; none = no file)\n"
         "  --config PATH        load/save Web UI settings across restarts\n"
@@ -2520,6 +2916,7 @@ int main(int argc, char** argv)
         else if (a == "--web-token") o.webToken = value();
         else if (a == "--web-readonly") o.webReadOnly = true;
         else if (a == "--web-host") o.webHosts.push_back(value());
+        else if (a == "--trusted-proxy") o.trustedProxies.push_back(value());
         else if (a == "--idle-seconds") o.idleSeconds = std::atof(value().c_str());
         else if (a == "--config") o.configPath = value();
         else if (a == "--log") { logPath = value(); logGiven = true; }
@@ -2543,6 +2940,7 @@ int main(int argc, char** argv)
             o.quality = *q;
         } else { std::fprintf(stderr, "unknown option %s (see --help)\n", a.c_str()); return 2; }
     }
+    if (!rateGiven && o.device == "airspy") o.rate = 2500000;          // a Mini has 3000000 instead, which it is moved to
     if (!rateGiven && o.device == "rtlsdr") o.rate = 2048000;
     if (!rateGiven && (o.device == "rsp" || o.device == "pluto")) o.rate = 2000000;
     if (o.port < 0 || o.port > 65535 || o.maxClients < 1 || o.bufferSeconds <= 0 || o.settleMs < 0 || o.rate == 0 ||

@@ -29,7 +29,7 @@ target_link_libraries(oss PRIVATE oss_warnings)
 set_target_properties(oss PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The server's parts that need no sockets and no radio (tested on their own).
-add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp src/budget.cpp src/visitors.cpp src/listening.cpp src/geodb.cpp src/worldmap.cpp src/platform.cpp src/logfile.cpp)
+add_library(oss_parts STATIC src/floor.cpp src/quality.cpp src/blocker.cpp src/clientqueue.cpp src/mux.cpp src/spyserver.cpp src/webui.cpp src/directory.cpp src/budget.cpp src/visitors.cpp src/listening.cpp src/geodb.cpp src/worldmap.cpp src/platform.cpp src/logfile.cpp src/websocket.cpp)
 target_link_libraries(oss_parts PUBLIC oss PRIVATE oss_warnings ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(oss_parts PUBLIC ws2_32 iphlpapi)
@@ -59,10 +59,11 @@ if(OSS_BUILD_SERVER)
     set(AIRSPYHF_NEEDS "" CACHE STRING "What a static libairspyhf needs besides: libusb and the libraries under it")
     add_library(oss_client STATIC src/client.cpp)
     target_link_libraries(oss_client PUBLIC oss PRIVATE oss_parts oss_warnings)
-    set(_oss_server_sources src/server.cpp src/announcer.cpp src/device_sim.cpp src/device_rtlsdr.cpp src/device_rsp.cpp src/device_pluto.cpp src/health.cpp)
+    set(_oss_server_sources src/server.cpp src/mcp.cpp src/announcer.cpp src/device_sim.cpp src/device_airspy.cpp src/device_rtlsdr.cpp src/device_rsp.cpp src/device_pluto.cpp src/health.cpp)
     add_executable(openspyserver ${_oss_server_sources})
-    target_link_libraries(openspyserver PRIVATE oss_parts oss oss_warnings Threads::Threads)   # librtlsdr, the SDRplay API and libiio are loaded by the program itself
+    target_link_libraries(openspyserver PRIVATE oss_client oss_parts oss oss_warnings Threads::Threads)   # libairspy, librtlsdr, the SDRplay API and libiio are loaded by the program itself
     target_compile_definitions(openspyserver PRIVATE OSS_VERSION="${PROJECT_VERSION}")
+    set_source_files_properties(src/mcp.cpp PROPERTIES COMPILE_DEFINITIONS OSS_VERSION="${PROJECT_VERSION}")
     oss_windows_version(openspyserver "OpenSpyServer")
     if(AIRSPYHF_INCLUDE_DIR AND AIRSPYHF_LIBRARY)
         message(STATUS "libairspyhf: ${AIRSPYHF_LIBRARY}")
@@ -107,10 +108,10 @@ if(OSS_BUILD_TESTS)
         # so its stand-in is part of a second server program.
         add_executable(openspyserver_fakehf ${_oss_server_sources} src/device_airspyhf.cpp tests/fake_airspyhf.cpp)
         target_include_directories(openspyserver_fakehf BEFORE PRIVATE tests/fakehf)
-        target_link_libraries(openspyserver_fakehf PRIVATE oss_parts oss oss_warnings Threads::Threads ${CMAKE_DL_LIBS})
+        target_link_libraries(openspyserver_fakehf PRIVATE oss_client oss_parts oss oss_warnings Threads::Threads ${CMAKE_DL_LIBS})
         target_compile_definitions(openspyserver_fakehf PRIVATE OSS_VERSION="${PROJECT_VERSION}" OSS_HAVE_AIRSPYHF)
         oss_test(test_radios oss_client)
-        foreach(fake fake_rtlsdr fake_sdrplay fake_iio)
+        foreach(fake fake_airspy fake_rtlsdr fake_sdrplay fake_iio)
             add_library(${fake} MODULE tests/${fake}.cpp)
             target_link_libraries(${fake} PRIVATE oss_warnings Threads::Threads)
             target_include_directories(${fake} PRIVATE src)
@@ -119,10 +120,18 @@ if(OSS_BUILD_TESTS)
         target_compile_definitions(test_radios PRIVATE
             OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>"
             FAKE_HF_SERVER="$<TARGET_FILE:openspyserver_fakehf>"
+            FAKE_AIRSPY="$<TARGET_FILE:fake_airspy>"
             FAKE_RTLSDR="$<TARGET_FILE:fake_rtlsdr>"
             FAKE_SDRPLAY="$<TARGET_FILE:fake_sdrplay>"
             FAKE_IIO="$<TARGET_FILE:fake_iio>")
         add_dependencies(test_radios openspyserver openspyserver_fakehf)
+
+        oss_test(test_mcp)
+        target_compile_definitions(test_mcp PRIVATE OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>")
+        add_dependencies(test_mcp openspyserver)
+        oss_test(test_websocket oss_parts)
+        target_compile_definitions(test_websocket PRIVATE OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>")
+        add_dependencies(test_websocket openspyserver)
 
         oss_test(test_composite oss_client)
         target_compile_definitions(test_composite PRIVATE

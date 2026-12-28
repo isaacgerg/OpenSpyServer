@@ -1,6 +1,7 @@
 # OpenSpyServer
 
-OpenSpyServer streams the full IQ band of an Airspy HF+, an RTL-SDR, an SDRplay RSP or an ADALM-PLUTO over the network.
+OpenSpyServer streams the full IQ band of an Airspy HF+, an Airspy R2 or Mini, an RTL-SDR, an SDRplay RSP or an ADALM-PLUTO over
+the network.
 It is a drop-in, open-source replacement for SpyServer with extra features, including a web interface, client management
 tools, and support for more efficient IQ streaming protocols.
 
@@ -23,7 +24,7 @@ and the command-line client (`oss-cli`). Each program prints its version with `-
 
 On Windows the version is also in the properties of the file, under Details.
 
-* Support for the Airspy HF+ is built in. The [other radios](#rtl-sdr-sdrplay-rsp-and-adalm-pluto) need their own
+* Support for the Airspy HF+ is built in. The [other radios](#airspy-r2-and-mini-rtl-sdr-sdrplay-rsp-and-adalm-pluto) need their own
   libraries to be installed.
 * The Linux programs need Raspberry Pi OS 12 (Bookworm), Debian 12, Ubuntu 22.04 or anything newer. The `airspyhf`
   package of the system gives ordinary users permission to use an Airspy HF+.
@@ -43,7 +44,7 @@ The server runs on the machine that has the radio, and the listening program can
        cd openspyserver-linux-arm64
        ./openspyserver
 
-   On Windows the command is `openspyserver.exe` in a Command Prompt. For [another radio](#rtl-sdr-sdrplay-rsp-and-adalm-pluto),
+   On Windows the command is `openspyserver.exe` in a Command Prompt. For [another radio](#airspy-r2-and-mini-rtl-sdr-sdrplay-rsp-and-adalm-pluto),
    its name is added, such as `--device rtlsdr`. With `--device sim` the server runs without a radio, on simulated signals.
 2. SDR# connects to `sdr://HOST:5555`, where `HOST` is the name or address of that machine.
 3. The status page is at `http://HOST:5555/` in a browser. It shows the band and who is connected, and it changes the
@@ -165,6 +166,48 @@ and longitude in degrees, with south and west negative, and the panel shows how 
 connect from the same outside address at once. The line below the form shows whether Airspy's directory accepted the
 last listing update, and the error if it did not.
 
+### Browser clients (WebSocket)
+
+Programs that run in a web browser, such as WebAssembly ones, can connect at `ws://HOST:PORT/ws`, on the SDR port and on the web page's port. Each binary WebSocket frame carries one whole OpenShannon message, in both directions, with the usual 8-byte header. The server sends Info as soon as the upgrade is done, and the stream starts when the client sends `streaming=1` in a Set. The subprotocol `openspyserver.v1` is answered when it is offered, and a client that offers none is let in too. Text frames close the connection with code 1003, and pings are answered.
+
+It is off until it is switched on under **Browser Clients (WebSocket)** on the status page, and the switch is kept in the `--config` file. Any web page may open a WebSocket to any address, so a browser client is always treated as a listener from outside, even from the home network. The limits for outside listeners and the daily budget apply to it, and it tunes only when listeners from outside may tune. A slow browser tab loses IQ blocks the same way a slow TCP client does, with a Dropped message and IqGap on the next block.
+
+A page served over https may only open `wss://`. Put a proxy such as Caddy or Nginx in front to provide TLS, and name it with `--trusted-proxy ADDRESS` so the server reads each browser's real address from the proxy's X-Forwarded-For header. For example, with Caddy on the same machine:
+
+```
+radio.example.org {
+    reverse_proxy /ws 127.0.0.1:5555
+}
+```
+
+and `--trusted-proxy 127.0.0.1` on the server.
+
+### AI assistants (MCP)
+
+The server can answer an AI assistant such as Claude through the Model Context Protocol, at `http://HOST:5555/mcp`.
+It is off by default and is switched on in the **AI Assistant (MCP)** panel of the status page. With it on, the
+assistant can be asked things like "what is on 40 m right now?" and look for itself. It has five tools:
+
+| Tool | What it does |
+|---|---|
+| `radio_info` | What the radio is and can do: model, frequency range, sample rates, attenuator steps, AGC, preamp, bits, and its settings now |
+| `spectrum` | Listens for a few seconds and returns a picture (averaged spectrum above a waterfall) and a list of the signals found, with frequency, bandwidth, strength above the noise and how steadily each was there |
+| `capture_iq` | Records the whole band or a narrower piece of it (shifted to 0 Hz and decimated) as a SigMF recording, for the assistant to study with its own code. The server keeps the last 10, at `/mcp/files/` |
+| `clients` | Who is connected now: name, protocol, address and rough location, frequency, data rate, daily budget, and recent events |
+| `usage` | The outside visitors of the last 24 hours, and listening time by hour and frequency band over 7, 30 or 90 days |
+
+`spectrum` and `capture_iq` can retune the radio first, which changes it for everyone listening. The endpoint
+follows the same rules as the status page: it answers the home network, and others only with `--web-token`.
+It retunes only for those who could change the settings on the page, so not in `--web-readonly` mode. It
+connects to the radio as an ordinary client named "MCP (AI assistant)", so it appears in the list of clients
+while a tool runs, and it cannot tune when client control is locked.
+
+To add it to Claude Code:
+
+    claude mcp add --transport http openspyserver http://HOST:5555/mcp
+
+When the server has a `--web-token`, add `--header "Authorization: Bearer TOKEN"`.
+
 ## Using the server
 
 The server is started on the machine with the radio:
@@ -197,16 +240,22 @@ compressed stream crosses Wi-Fi.
 
 <img src="docs/img/bridge.png" alt="OpenSpyServer Bridge web GUI showing 7.75 Mbps Wi-Fi input translated to 49.17 Mbps Float32 Full IQ for SDR# on localhost with zero drops" width="800">
 
-### RTL-SDR, SDRplay RSP and ADALM-PLUTO
+### Airspy R2 and Mini, RTL-SDR, SDRplay RSP and ADALM-PLUTO
 
 The kind of radio is chosen when the server is started:
 
+    ./openspyserver --device airspy
     ./openspyserver --device rtlsdr
     ./openspyserver --device rsp
     ./openspyserver --device pluto
 
-The ADALM-PLUTO has been tested with a real one. So far the RTL-SDR and the RSP have been tested with stand-ins for their
-libraries only.
+The ADALM-PLUTO has been tested with a real one. So far the Airspy R2 and Mini, the RTL-SDR and the RSP have been tested
+with stand-ins for their libraries only.
+
+* An Airspy R2 or Mini needs libairspy, which is in the `airspy` package on Debian and Raspberry Pi OS. The server offers
+  the rates the radio has: 2.5 and 10 MS/s on an R2, 3 and 6 MS/s on a Mini. It tunes from 24 MHz to 1.8 GHz. The
+  attenuation setting steps down through libairspy's 22 linearity gains, about a decibel or two each; the AGC turns on
+  the LNA and mixer AGCs. The bias tee is left off. Airspy's directory is not offered for these radios yet.
 
 * An RTL-SDR needs librtlsdr, which is in the `rtl-sdr` package on Debian and Raspberry Pi OS. The server offers 0.25 to
   2.4 MS/s. An RTL-SDR Blog V3 or V4 also receives from 500 kHz to 24 MHz. An RTL-SDR does not report lost samples, so the
@@ -247,9 +296,9 @@ on a different `--port`.
     --bind ADDRESS       address to listen on (default 0.0.0.0)
     --web-port N         separate TCP port for the web page (0 disables HTTP; omit to share --port)
     --web-bind ADDRESS   address for --web-port (default 0.0.0.0)
-    --device NAME        airspyhf (default), rtlsdr, rsp, pluto, or sim for a simulated radio
+    --device NAME        airspyhf (default), airspy (R2 or Mini), rtlsdr, rsp, pluto, or sim for a simulated radio
     --serial TEXT        which radio of that kind, if there are several
-    --rate N             sample rate until a client picks one (default 768000; rtlsdr 2048000, rsp and pluto 2000000)
+    --rate N             sample rate until a client picks one (default 768000; airspy 2500000, rtlsdr 2048000, rsp and pluto 2000000)
     --centre HZ          centre frequency until a client picks one (default 7200000, or 100000000 without HF)
     --quality Q          floor:N or bits:N (default floor:6)
     --buffer-seconds S   how much to hold for a slow client before dropping (default 5)
@@ -311,7 +360,7 @@ cost about three to four times as much, and the extra bits describe noise.
 | Timestamps                     | None                                              | UTC time of the first sample of every block             |
 | Server health                  | Not reported                                      | CPU temperature, Pi under-voltage and throttling, Wi-Fi signal, clock sync and queue depth, once a second |
 | Clients                        | SDR#, SDR++ and others                            | OpenShannon clients, SpyServer clients, and a status web page |
-| Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+, RTL-SDR, SDRplay RSP, ADALM-PLUTO           |
+| Radios                         | Airspy R2 and Mini, HF+, RTL-SDR                  | Airspy HF+, R2 and Mini, RTL-SDR, SDRplay RSP, ADALM-PLUTO |
 | Narrow-band and FFT-only modes | Yes                                               | Yes on the SpyServer interface; OpenShannon sends the whole band |
 | Runs on                        | Windows and Linux                                 | Windows, Linux and macOS |
 
@@ -436,7 +485,7 @@ The OpenShannon protocol provides four main benefits over uncompressed IQ stream
 
 A build needs a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](https://github.com/airspy/airspyhf) for the
 Airspy HF+. It works on Linux, macOS and Windows. The libraries of the
-[other radios](#rtl-sdr-sdrplay-rsp-and-adalm-pluto) are not needed for the build.
+[other radios](#airspy-r2-and-mini-rtl-sdr-sdrplay-rsp-and-adalm-pluto) are not needed for the build.
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j

@@ -110,6 +110,7 @@ struct StateSnapshot {
     uint32_t fftSize = 1024;
     uint32_t fftFps = 20;
     bool allowControl = true;
+    bool hideSerial = true;
     bool readOnly = false;
     bool authRequired = false;
     uint64_t budgetSamples = 0;

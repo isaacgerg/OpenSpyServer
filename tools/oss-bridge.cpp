@@ -767,7 +767,7 @@ void Bridge::flushLocal(LocalConn& c)
 void Bridge::sendSpyDeviceInfo(LocalConn& c)
 {
     spy::DeviceInfoMsg info;
-    info.deviceType = up_.kind == "rtlsdr" ? spy::DeviceRtlSdr : spy::DeviceAirspyHf;
+    info.deviceType = up_.kind == "rtlsdr" ? spy::DeviceRtlSdr : up_.kind == "airspy" ? spy::DeviceAirspyOne : spy::DeviceAirspyHf;
     info.serial = uint32_t(std::strtoul(up_.serial.c_str(), nullptr, 16));
     info.maxSampleRate = up_.rate ? up_.rate : 768000u;
     info.maxBandwidth = uint32_t(double(info.maxSampleRate) * 0.86);
