@@ -150,6 +150,7 @@ struct Options {
     std::vector<std::string> outside;   // addresses in the home network that pass strangers on
     std::vector<std::string> webHosts;  // further names the web page is reached by
     std::vector<std::string> trustedProxies;  // whose X-Forwarded-For names the browser client behind it
+    std::vector<std::string> wsOrigins;       // the web sites whose pages may open /ws; none: any
     double idleSeconds = 120;           // a client from outside that listens to nothing for so long is closed; 0: never
 };
 
@@ -408,7 +409,10 @@ private:
     void finishMcpJobs();
     bool refillFile(Conn& c);
     std::string mcpJson() const;
-    bool mayControl(const Conn& c) const { return c.isSdrClient() && !c.dead && (c.home || listing_.outsideTune); }
+    bool mayControl(const Conn& c) const
+    {
+        return c.isSdrClient() && !c.dead && (c.ws ? wsTune_ && listing_.outsideTune : c.home || listing_.outsideTune);
+    }
     void chooseController();
     int outsideCount(const std::string& address = {}) const;
     Tuning wantedTuning(const Conn& c) const { return held_ && held_->id == c.id ? held_->tuning : tuning_; }
@@ -465,6 +469,7 @@ private:
     std::vector<std::unique_ptr<Conn>> conns_;
     uint64_t nextId_ = 1, controller_ = 0;
     bool wsEnabled_ = false;         // browser (WebSocket) clients, switched on the status page
+    bool wsTune_ = false;            // and whether they may tune (only when listeners from outside may)
     bool mcpEnabled_ = false;        // the MCP endpoint, switched on the status page
     std::string mcpFilesDir_;
     std::vector<std::unique_ptr<McpJob>> mcpJobs_;
@@ -1047,6 +1052,20 @@ void Server::upgradeWebSocket(Conn& c, const web::HttpRequest& req)
         flush(c);
     };
     if (!wsEnabled_) return refuse(404, "Not Found", "browser (WebSocket) clients are off; they are switched on in the status page");
+    if (!opt_.wsOrigins.empty()) {
+        std::string origin = lower(trim(header("origin")));
+        while (!origin.empty() && origin.back() == '/') origin.pop_back();
+        bool known = false;
+        for (std::string o : opt_.wsOrigins) {
+            o = lower(o);
+            while (!o.empty() && o.back() == '/') o.pop_back();
+            known = known || o == origin;
+        }
+        if (!known) {
+            logLine("info", "refused a browser client from %s: its page is from %s", c.peer.c_str(), origin.empty() ? "nowhere said" : origin.c_str());
+            return refuse(403, "Forbidden", "pages of this site may not connect here");
+        }
+    }
     const std::string key = trim(header("sec-websocket-key"));
     if (req.method != "GET" || lower(header("upgrade")) != "websocket" || lower(header("connection")).find("upgrade") == std::string::npos || key.empty())
         return refuse(400, "Bad Request", "a WebSocket upgrade is expected here");
@@ -1144,7 +1163,8 @@ std::string Server::wsJson() const
     for (const auto& c : conns_) if (c->ws && !c->dead && c->proto == WireProtocol::Oss) clients++;
     return std::string("{\"websocket_enabled\":") + (wsEnabled_ ? "true" : "false") + ",\"clients\":" + std::to_string(clients) +
            ",\"port\":" + std::to_string(opt_.port) + ",\"web_port\":" + std::to_string(opt_.webPort > 0 ? opt_.webPort : opt_.port) +
-           ",\"outside_tune\":" + (listing_.outsideTune ? "true" : "false") + "}";
+           ",\"outside_tune\":" + (listing_.outsideTune ? "true" : "false") +
+           ",\"websocket_tune\":" + (wsTune_ ? "true" : "false") + "}";
 }
 
 void Server::readOss(Conn& c)
@@ -1486,10 +1506,16 @@ void Server::readHttp(Conn& c)
         std::map<std::string, std::string> kv;
         if (!webAllowed(c, req, true)) {
         } else if (type == req.headers.end() || type->second.rfind("application/json", 0) != 0 || !web::parseFlatJsonObject(req.body, kv) ||
-                   (kv["websocket_enabled"] != "true" && kv["websocket_enabled"] != "false")) {
+                   (kv["websocket_enabled"] != "true" && kv["websocket_enabled"] != "false") ||
+                   (kv.count("websocket_tune") && kv["websocket_tune"] != "true" && kv["websocket_tune"] != "false")) {
             pushString(c, web::httpResponse(400, "Bad Request", "application/json", "{\"error\":\"send {\\\"websocket_enabled\\\": true or false}\"}"));
         } else {
             wsEnabled_ = kv["websocket_enabled"] == "true";
+            if (kv.count("websocket_tune")) {
+                wsTune_ = kv["websocket_tune"] == "true";
+                for (auto& other : conns_)
+                    if (other->ws && other->id == controller_ && !mayControl(*other)) controller_ = 0;
+            }
             if (!wsEnabled_) for (auto& other : conns_) if (other->ws) other->dead = true;
             const bool saved = saveConfig();
             recordEvent(c.peer, std::string("browser (WebSocket) clients ") + (wsEnabled_ ? "on" : "off") + (saved ? "" : " (save failed)"));
@@ -1839,6 +1865,7 @@ void Server::loadConfig()
     if (std::string why; !applyBudgetMap(kv, why)) logLine("warning", "could not apply the saved daily budget: %s", why.c_str());
     mcpEnabled_ = kv["mcp_enabled"] == "1";
     wsEnabled_ = kv["websocket_enabled"] == "1";
+    wsTune_ = kv["websocket_tune"] == "1";
     for (size_t at = 0; at < kv["banned"].size();) {
         const std::string& list = kv["banned"];
         const size_t end = std::min(list.find(',', at), list.size());
@@ -1884,6 +1911,7 @@ bool Server::saveConfig()
         {"directory_outside_tunes_per_sec", numberText(listing_.outsideTunesPerSec)},
         {"mcp_enabled", mcpEnabled_ ? "1" : "0"},
         {"websocket_enabled", wsEnabled_ ? "1" : "0"},
+        {"websocket_tune", wsTune_ ? "1" : "0"},
     };
     const std::string text = encodeFields(f);
     const std::string tmpPath = opt_.configPath + ".tmp";
@@ -2874,6 +2902,8 @@ void usage()
         "  --web-host NAME      a further name the web page is reached by, such as radio.example.org (may be repeated)\n"
         "  --trusted-proxy ADDRESS  a proxy (such as Caddy or Nginx for wss://) whose X-Forwarded-For names the browser\n"
         "                       client behind it (may be repeated)\n"
+        "  --ws-allow-origin ORIGIN  only pages of this site (such as https://example.org) may connect at /ws (may be\n"
+        "                       repeated; default: any)\n"
         "  --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)\n"
         "  --log PATH           where the log is kept as well (default: the system's place for logs; none = no file)\n"
         "  --config PATH        load/save Web UI settings across restarts\n"
@@ -2917,6 +2947,7 @@ int main(int argc, char** argv)
         else if (a == "--web-readonly") o.webReadOnly = true;
         else if (a == "--web-host") o.webHosts.push_back(value());
         else if (a == "--trusted-proxy") o.trustedProxies.push_back(value());
+        else if (a == "--ws-allow-origin") o.wsOrigins.push_back(value());
         else if (a == "--idle-seconds") o.idleSeconds = std::atof(value().c_str());
         else if (a == "--config") o.configPath = value();
         else if (a == "--log") { logPath = value(); logGiven = true; }

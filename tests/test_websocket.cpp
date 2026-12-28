@@ -67,7 +67,7 @@ struct WsClient {
     {
         fd = connectTo(port);
         sendAll(fd, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://example.org\r\n" + extra + "\r\n");
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" + (extra.find("Origin:") == std::string::npos ? "Origin: https://example.org\r\n" : "") + extra + "\r\n");
         while (handshake.find("\r\n\r\n") == std::string::npos && fill(5000)) {}
         const size_t end = handshake.find("\r\n\r\n");
         if (end != std::string::npos) { in = handshake.substr(end + 4); handshake.resize(end + 4); }
@@ -258,6 +258,19 @@ TEST(theSerialNumberIsHiddenUntilShown)
     WsClient c(server.port());
     CHECK(c.next(m) == 2 && ossType(m) == 1);
     CHECK(m.find("\nserial=\n") == std::string::npos && m.find("\nserial=") != std::string::npos);
+}
+
+TEST(websocketTakesOnlyTheAllowedSites)
+{
+    ServerProcess server({"--ws-allow-origin", "https://gergltd.com"});
+    switchOn(server.port());
+    WsClient other(server.port());                                   // its page is from https://example.org
+    CHECK(other.handshake.find("403 Forbidden") != std::string::npos);
+    WsClient none(server.port(), "", "/ws");
+    CHECK(none.handshake.find("403 Forbidden") != std::string::npos);
+    CHECK(server.log().find("its page is from https://example.org") != std::string::npos);
+    WsClient ours(server.port(), "Origin: https://GergLtd.com/\r\n");
+    CHECK(ours.handshake.find("101 Switching Protocols") != std::string::npos);
 }
 
 TEST(websocketBehindATrustedProxyIsTheBrowsersAddressAndWorksOnTheSdrPort)

@@ -510,6 +510,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <h2>Browser Clients (WebSocket)</h2>
   <form id="wsf" class="form">
     <label>Browser clients<select name="websocket_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
+    <label>Browser clients may tune<select name="websocket_tune"><option value="false">No, they only listen</option><option value="true">When listeners from outside may</option></select></label>
     <button type="submit">Apply</button>
   </form>
   <div class="msg" id="ws-status"></div>
@@ -1087,10 +1088,10 @@ let wdirty=false;
 wform.addEventListener('input',()=>{wdirty=true;});
 function renderWs(d){
   $('ws-panel').style.display='';
-  if(!wdirty)wform.elements.websocket_enabled.value=String(d.websocket_enabled);
+  if(!wdirty){wform.elements.websocket_enabled.value=String(d.websocket_enabled);wform.elements.websocket_tune.value=String(d.websocket_tune);}
   const host=location.hostname+':'+d.port;
   $('ws-status').textContent=!d.websocket_enabled?'Off.':'On at ws://'+host+'/ws'+(d.web_port!==d.port?' and ws://'+location.host+'/ws':'')+
-    ' ('+d.clients+' connected now). Browser clients '+(d.outside_tune?'may tune, as listeners from outside may.':'listen only, as listeners from outside do.');
+    ' ('+d.clients+' connected now). Browser clients '+(d.websocket_tune&&d.outside_tune?'may tune, as listeners from outside may.':'only listen.');
 }
 async function pollWs(){
   try{const r=await fetch('/api/websocket',{headers:dirHeaders()});if(r.ok)renderWs(await r.json());}catch(_){}
@@ -1098,7 +1099,7 @@ async function pollWs(){
 wform.addEventListener('submit',async e=>{
   e.preventDefault();
   try{
-    const r=await fetch('/api/websocket',{method:'POST',headers:dirHeaders(),body:JSON.stringify({websocket_enabled:wform.elements.websocket_enabled.value})});
+    const r=await fetch('/api/websocket',{method:'POST',headers:dirHeaders(),body:JSON.stringify({websocket_enabled:wform.elements.websocket_enabled.value,websocket_tune:wform.elements.websocket_tune.value})});
     const d=await r.json();
     if(r.ok){wdirty=false;renderWs(d);}else $('ws-status').textContent='Not applied: '+d.error;
   }catch(err){$('ws-status').textContent='Request failed: '+err;}
