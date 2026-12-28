@@ -185,11 +185,11 @@ Ids from 64 up are reserved for lossy representations.
 
 **Wrapper** (byte 46).
 
-| Id | Name | Exact or lossy | Since protocol |
-|---:|------|----------------|----------------|
-| 0  | none | exact          | 1              |
-| 1  | zstd | exact          | 2              |
-| 2  | xz   | exact          | 2              |
+| Id | Name | Exact or lossy | Since protocol                |
+|---:|------|----------------|-------------------------------|
+| 0  | none | exact          | 1                             |
+| 1  | zstd | exact          | 2 (id reserved, not yet sent) |
+| 2  | xz   | exact          | 2 (id reserved, not yet sent) |
 
 A block with 0 in bytes 45 and 46 is what every server before these bytes had a meaning sends.
 

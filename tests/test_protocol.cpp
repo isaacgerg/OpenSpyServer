@@ -268,15 +268,27 @@ static uint64_t fnv1a(const std::vector<uint8_t>& b)
     return h;
 }
 
+// Input for golden bytes: the standard fixes what mt19937 produces, and each I and Q follows from it exactly. (What
+// std::normal_distribution makes of it differs from one standard library to another.)
+static std::vector<cfloat> goldenBlock(size_t n, unsigned seed)
+{
+    std::mt19937 g(seed);
+    auto next = [&g] { return float(int32_t(g() >> 16) - 32768) * 0x1p-21f; };
+    std::vector<cfloat> x(n);
+    for (auto& s : x) { const float i = next(); const float q = next(); s = {i, q}; }
+    return x;
+}
+
 TEST(todaysBlocksAreUnchanged)
 {
-    const auto x = noiseBlock(8192, 0.01f, 7);
+    const auto x = goldenBlock(8192, 7);
     oss::IqHeader h; h.count = 8192; h.step = 1.0f / 1024;
-    // size and FNV-1a 64 hash of each whole message, recorded before the header could name a coder or a wrapper
+    // size and FNV-1a 64 hash of each whole message, recorded before the header could name a coder or a wrapper.
+    // Auto and Transform give a transform block here, so their bytes also depend on the FFT's floating-point result.
     struct Was { oss::Coding coding; size_t bytes; uint64_t hash; };
-    for (const auto& was : {Was{oss::Coding::Auto, 11432, 0xe54ef405118f2664ull},
-                            Was{oss::Coding::Samples, 11445, 0xdc26498e764b3db8ull},
-                            Was{oss::Coding::Transform, 11432, 0xe54ef405118f2664ull}}) {
+    for (const auto& was : {Was{oss::Coding::Auto, 11081, 0x334354a765a908d4ull},
+                            Was{oss::Coding::Samples, 11348, 0x54bda9d279a4a7f7ull},
+                            Was{oss::Coding::Transform, 11081, 0x334354a765a908d4ull}}) {
         const auto m = oss::encodeIq(h, x.data(), was.coding);
         CHECK_MSG(m.size() == was.bytes && fnv1a(m) == was.hash, "coding %d: %zu bytes", int(was.coding), m.size());
         CHECK(m == oss::packIq(oss::quantiseIq(h, x.data(), was.coding)));

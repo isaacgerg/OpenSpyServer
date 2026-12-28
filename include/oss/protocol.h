@@ -128,6 +128,7 @@ constexpr uint32_t MaxBlockSamples = 1u << 18;
 
 /// The most bytes any integer coder produces for a block of count samples. A wrapped payload claiming more is refused.
 constexpr size_t maxCoderBytes(uint32_t count) { return 2 * size_t(count) * 7 + count / 128 + 64; }
+static_assert(IqHeaderSize + maxCoderBytes(MaxBlockSamples) <= MaxPayload);
 
 /// A compressor put around the coder's output. This library has none of its own; the caller supplies them.
 struct Wrapper {
