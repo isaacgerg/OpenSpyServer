@@ -94,6 +94,14 @@ library is in this repository, and [the protocol is documented](docs/PROTOCOL.md
 * Bans, the daily budgets, the listening times, the visitors, the directory listing and the radio settings are kept
   across restarts when `--config` is given.
 * `oss-bridge` receives the compressed stream on a PC and passes it to SDR# there as ordinary SpyServer samples.
+* Programs that run in a web browser, such as WebAssembly ones, can connect over [WebSocket](#browser-clients-websocket)
+  at `/ws` and get the same OpenShannon stream. This is off by default. Browser clients are always treated as listeners
+  from outside and only listen unless the owner allows them to tune. `--ws-allow-origin` limits them to the pages of
+  chosen sites.
+* An [AI assistant](#ai-assistants-mcp) such as Claude can use the radio through the Model Context Protocol. It can
+  look at the band, record IQ samples, and see who is connected and how the server is used. This is off by default and
+  answers only the home network.
+* The radio's serial number is hidden from clients and from pages outside the home network by default.
 
 ## Status page
 
@@ -126,9 +134,11 @@ for each address, which asks before it bans, and the Remove button lifts the ban
 
 ### Radio settings
 
-<img src="docs/img/webui-control.png" alt="Live Radio Control panel with center frequency, sample rate, attenuation, AGC, preamplifier, quality, coding, buffer and FFT settings" width="800">
+<img src="docs/img/webui-control.png" alt="Live Radio Control panel with center frequency, sample rate, attenuation, AGC, preamplifier, quality, coding, buffer, FFT, client control and serial number settings" width="800">
 
 These settings take effect while clients are listening. Client Control decides whether clients may tune the radio.
+Serial Number decides whether clients and pages outside the home network are told the serial number of the radio.
+It is hidden by default: SpyServer clients are sent 0, and OpenShannon clients an empty serial.
 
 ### Listening by hour and frequency
 
@@ -168,6 +178,8 @@ last listing update, and the error if it did not.
 
 ### Browser clients (WebSocket)
 
+<img src="docs/img/webui-websocket.png" alt="Browser Clients (WebSocket) panel with browser clients switched on, browser clients only listening, and the address they connect to" width="800">
+
 Programs that run in a web browser, such as WebAssembly ones, can connect at `ws://HOST:PORT/ws`, on the SDR port and on the web page's port. Each binary WebSocket frame carries one whole OpenShannon message, in both directions, with the usual 8-byte header. The server sends Info as soon as the upgrade is done, and the stream starts when the client sends `streaming=1` in a Set. The subprotocol `openspyserver.v1` is answered when it is offered, and a client that offers none is let in too. Text frames close the connection with code 1003, and pings are answered.
 
 It is off until it is switched on under **Browser Clients (WebSocket)** on the status page, and the switch is kept in the `--config` file. Any web page may open a WebSocket to any address, so a browser client is always treated as a listener from outside, even from the home network. The limits for outside listeners and the daily budget apply to it. Browser clients only listen unless **Browser clients may tune** is set on the status page, and even then only when listeners from outside may tune. `--ws-allow-origin https://example.org` (which may be repeated) lets only pages of those sites connect. A slow browser tab loses IQ blocks the same way a slow TCP client does, with a Dropped message and IqGap on the next block.
@@ -183,6 +195,8 @@ radio.example.org {
 and `--trusted-proxy 127.0.0.1` on the server.
 
 ### AI assistants (MCP)
+
+<img src="docs/img/webui-mcp.png" alt="AI Assistant (MCP) panel with the endpoint switched on, its address, and the command that adds it to Claude Code" width="800">
 
 The server can answer an AI assistant such as Claude through the Model Context Protocol, at `http://HOST:5555/mcp`.
 It is off by default and is switched on in the **AI Assistant (MCP)** panel of the status page. With it on, the

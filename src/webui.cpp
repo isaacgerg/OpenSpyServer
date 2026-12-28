@@ -514,7 +514,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <button type="submit">Apply</button>
   </form>
   <div class="msg" id="ws-status"></div>
-  <div class="msg">When on, programs that run in a web browser (such as WebAssembly ones) can connect at /ws and get the OpenShannon stream in WebSocket frames. Anyone may connect, from any web page; each is treated as a listener from outside, wherever it is, so the limits for outside listeners and the daily budget apply, and it tunes only if listeners from outside may tune. A page served over https needs wss://: put a proxy such as Caddy or Nginx in front, and name it with --trusted-proxy.</div>
+  <div class="msg">When on, programs that run in a web browser (such as WebAssembly ones) can connect at /ws and get the OpenShannon stream in WebSocket frames. Anyone may connect, from any web page; each is treated as a listener from outside, wherever it is, so the limits for outside listeners and the daily budget apply. They only listen unless they may tune here, and even then only if listeners from outside may tune. --ws-allow-origin lets only pages of the sites it names connect. A page served over https needs wss://: put a proxy such as Caddy or Nginx in front, and name it with --trusted-proxy.</div>
 </section>
 <section>
   <h2>Activity Log <span class="zone"></span></h2>
