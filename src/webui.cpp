@@ -381,10 +381,12 @@ button{background:var(--accent);border-color:var(--accent);color:#fff;font-weigh
 button:disabled{opacity:.5;cursor:not-allowed}
 .msg{margin-top:10px;font-size:12px;color:var(--muted)}
 .logbox{max-height:240px;overflow-y:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
-.logrow{display:grid;grid-template-columns:72px 145px 1fr;gap:10px;padding:2px 0;border-bottom:1px solid rgba(42,53,66,.45)}
+.logrow{display:grid;grid-template-columns:72px 250px 1fr;gap:10px;padding:2px 0;border-bottom:1px solid rgba(42,53,66,.45)}
 .logrow:last-child{border-bottom:none}
 .logts{color:var(--muted)}
 .logip{color:var(--accent)}
+.logip small{display:block;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.live-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#2fbf4a;box-shadow:0 0 5px 3px rgba(61,220,92,.55);margin-right:8px;vertical-align:middle}
 .bar{display:inline-block;width:80px;height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin-right:8px;vertical-align:middle}
 .bar i{display:block;height:100%}
 .btn-sm{padding:3px 8px;font-size:12px;background:#dc2626;border-color:#dc2626}
@@ -405,7 +407,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
 .mapbox{position:relative}
 #world.zoomed{cursor:grab}
 #world .halo{animation:halo 2s ease-in-out infinite}
-@keyframes halo{50%{fill-opacity:.14;stroke-opacity:.5}}
+@keyframes halo{50%{opacity:.6}}
 .tip{position:absolute;display:none;pointer-events:none;max-width:320px;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 10px;font-size:12px;z-index:2;overflow-wrap:anywhere}
 .tip small{color:var(--muted)}
 .hours{display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start}
@@ -566,7 +568,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <div class="tip" id="tip"></div>
   </div>
   <div class="legend">
-    <span><span class="swatch" style="background:#2fbf4a;border-radius:50%;box-shadow:0 0 0 3px rgba(47,191,74,.35)"></span>Streaming now</span>
+    <span><span class="swatch" style="background:#2fbf4a;border-radius:50%;box-shadow:0 0 5px 3px rgba(61,220,92,.55)"></span>Streaming now</span>
     <span><span class="swatch" style="background:#3987e5;border-radius:50%"></span>SDR client</span>
     <span><span class="swatch" style="background:#d95926;border-radius:50%"></span>Turned away, not recognized, or web page only</span>
     <span id="visitors-note"></span>
@@ -584,7 +586,11 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
 <script>
 const $=id=>document.getElementById(id);
 )HTML")
-    + R"HTML(const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    + R"HTML(const places=new Map();                                     // address -> where it is, from the clients and the visitors
+const ipOf=p=>p.lastIndexOf(':')>0?p.slice(0,p.lastIndexOf(':')).replace(/^\[|\]$/g,''):p;
+function placeOf(ip){return places.get(ip)||(atHome(ip)?'Home network':'');}
+function placeLine(ip){const p=placeOf(ip);return p?'<br><small>'+esc(p)+'</small>':'';}
+const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 // Every time on the page is shown in one zone, this browser's or UTC, by the button at the top. It is remembered here.
 let utc=false;
 try{utc=localStorage.getItem('times')==='utc';}catch(_){}
@@ -611,7 +617,7 @@ $('clock').addEventListener('click',()=>{
 });
 function renderLog(events){
   got.events=events;
-  setList($('log'),events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+clock(e.time,withSeconds)+'</span><span class="logip">'+esc(e.ip)+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
+  setList($('log'),events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+clock(e.time,withSeconds)+'</span><span class="logip">'+esc(e.ip)+(e.ip&&placeOf(e.ip)?'<small>'+esc(placeOf(e.ip))+'</small>':'')+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
 }
 const form=$('settings');
 let dirty=false, ratesInit=false;
@@ -644,7 +650,8 @@ function setList(el,html){
 function render(s){
   $('title').textContent=s.server||'OpenSpyServer';
   const now=new Set((s.clients||[]).filter(c=>c.streaming&&!c.home&&c.peer!=='hidden').map(c=>c.peer.slice(0,c.peer.lastIndexOf(':'))));
-  if([...now].join()!==[...live].join()){live=now;if(spots.length)drawMap();}
+  for(const c of s.clients||[])if(c.peer!=='hidden'&&(c.home||c.place))places.set(ipOf(c.peer),c.home?'Home network':c.place);
+  if([...now].join()!==[...live].join()){live=now;if(spots.length)drawMap();if(got.usage)renderUsage(got.usage);}
   $('sub').textContent=[s.device||'No device',s.serial?('SN '+s.serial):'',s.station].filter(Boolean).join(' · ');
   const st=$('status');
   st.textContent=s.radio_running?'Radio Streaming':'Radio Idle';
@@ -789,7 +796,7 @@ function renderTrafficChart(clients){
       out+='<polyline fill="none" stroke="'+col+'" stroke-width="2" points="'+pts.join(' ')+'"/>';
     }
     const fmt=c.tx_mbps>=1?c.tx_mbps.toFixed(2)+' Mbps':(c.tx_mbps*1000).toFixed(0)+' kbps';
-    legItems.push('<span><span class="swatch" style="background:'+col+'"></span>'+esc(c.peer)+' · '+esc(c.protocol)+' ('+esc(c.name)+') — <strong style="color:var(--fg)">'+fmt+'</strong></span>');
+    legItems.push('<span><span class="swatch" style="background:'+col+'"></span>'+esc(c.peer)+(placeOf(ipOf(c.peer))?' · '+esc(placeOf(ipOf(c.peer))):'')+' · '+esc(c.protocol)+' ('+esc(c.name)+') — <strong style="color:var(--fg)">'+fmt+'</strong></span>');
   });
   svg.innerHTML=out;
   leg.innerHTML=legItems.join('');
@@ -880,7 +887,7 @@ function renderUsage(d){
   $('usage-panel').style.display='';
   bform.rate=d.rate;
   if(!bdirty){bform.elements.free.value=d.budget_free_rate/1e3;bform.elements.daily.value=d.budget_samples/1e9;budgetHours();}
-  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td>'+esc(u.ip)+'</td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+clock(u.last,withSeconds)+'</td><td class="act"><button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button>'+banButton(u.ip)+'</td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
+  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td><span style="white-space:nowrap">'+(live.has(u.ip)?'<span class="live-dot" title="Streaming now"></span>':'')+esc(u.ip)+'</span>'+placeLine(u.ip)+'</td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+clock(u.last,withSeconds)+'</td><td class="act"><button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button>'+banButton(u.ip)+'</td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
 }
 async function pollUsage(){
   try{const r=await fetch('/api/usage',{headers:dirHeaders()});if(r.ok)renderUsage(await r.json());}catch(_){}
@@ -899,7 +906,7 @@ bform.addEventListener('submit',e=>{
 pollUsage();setInterval(pollUsage,3000);
 function renderBans(d){
   banned.clear();for(const ip of d.banned)banned.add(ip);
-  setList($('bans'),!d.banned.length?'<tr><td style="color:var(--muted)">Nobody is banned</td></tr>':d.banned.map(ip=>'<tr><td>'+esc(ip)+'</td><td><button type="button" class="btn-sm" onclick="setBan(\''+esc(ip)+'\',false)">Remove</button></td></tr>').join(''));
+  setList($('bans'),!d.banned.length?'<tr><td style="color:var(--muted)">Nobody is banned</td></tr>':d.banned.map(ip=>'<tr><td>'+esc(ip)+placeLine(ip)+'</td><td><button type="button" class="btn-sm" onclick="setBan(\''+esc(ip)+'\',false)">Remove</button></td></tr>').join(''));
 }
 async function pollBans(){
   try{const r=await fetch('/api/bans',{headers:dirHeaders()});if(r.ok)renderBans(await r.json());}catch(_){}
@@ -1007,16 +1014,17 @@ function drawMap(){
   $('world').classList.toggle('zoomed',k<1);
   for(const s of spots)s.live=s.list.some(v=>live.has(v.ip));
   const order=spots.slice().sort((a,b)=>(a.live-b.live)||(a.client-b.client));       // streaming on top
-  $('dots').innerHTML=order.map(s=>{
+  $('dots').innerHTML='<defs><radialGradient id="halo-glow"><stop offset="0" stop-color="#4ef06c" stop-opacity="1"/><stop offset="0.2" stop-color="#3ddc5c" stop-opacity="0.75"/><stop offset="0.5" stop-color="#2fbf4a" stop-opacity="0.3"/><stop offset="1" stop-color="#2fbf4a" stop-opacity="0"/></radialGradient></defs>'+order.map(s=>{
     const c='cx="'+s.x.toFixed(2)+'" cy="'+s.y.toFixed(2)+'"';
-    const halo=s.live?'<circle class="halo" '+c+' r="'+(s.r*3.2*k).toFixed(3)+'" fill="#2fbf4a" fill-opacity="0.3" stroke="#3ddc5c" stroke-opacity="0.9" stroke-width="'+(2*k).toFixed(3)+'"/>':'';
-    return halo+'<circle '+c+' r="'+(s.r*k).toFixed(3)+'" fill="'+(s.live?'#2fbf4a':s.client?'#3987e5':'#d95926')+'" stroke="#0f1419" stroke-width="'+(1.5*k).toFixed(3)+'"/>';
+    const halo=s.live?'<circle class="halo" '+c+' r="'+(s.r*6*k).toFixed(3)+'" fill="url(#halo-glow)"/>':'';
+    return halo+'<circle '+c+' r="'+(s.r*k).toFixed(3)+'" fill="'+(s.live?'#2fbf4a':s.client?'#3987e5':'#d95926')+'"'+(s.live?'':' stroke="#0f1419" stroke-width="'+(1.5*k).toFixed(3)+'"')+'/>';
   }).join('');
 }
 function renderVisitors(d){
   got.visitors=d;
   $('visitors-panel').style.display='';
   known=d.visitors;
+  for(const v of known)if(v.country||v.city)places.set(v.ip,where(v));
   const all=d.visitors.sort((a,b)=>b.last-a.last), at={};
   for(const v of all)if(v.lat!==undefined){
     const key=v.lat.toFixed(1)+','+v.lon.toFixed(1);        // one dot for each place
