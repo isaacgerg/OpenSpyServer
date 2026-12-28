@@ -404,6 +404,8 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
 #world{height:auto;aspect-ratio:920/363}
 .mapbox{position:relative}
 #world.zoomed{cursor:grab}
+#world .halo{animation:halo 2s ease-in-out infinite}
+@keyframes halo{50%{fill-opacity:.14;stroke-opacity:.5}}
 .tip{position:absolute;display:none;pointer-events:none;max-width:320px;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 10px;font-size:12px;z-index:2;overflow-wrap:anywhere}
 .tip small{color:var(--muted)}
 .hours{display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start}
@@ -564,6 +566,7 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <div class="tip" id="tip"></div>
   </div>
   <div class="legend">
+    <span><span class="swatch" style="background:#2fbf4a;border-radius:50%;box-shadow:0 0 0 3px rgba(47,191,74,.35)"></span>Streaming now</span>
     <span><span class="swatch" style="background:#3987e5;border-radius:50%"></span>SDR client</span>
     <span><span class="swatch" style="background:#d95926;border-radius:50%"></span>Turned away, not recognized, or web page only</span>
     <span id="visitors-note"></span>
@@ -640,6 +643,8 @@ function setList(el,html){
 }
 function render(s){
   $('title').textContent=s.server||'OpenSpyServer';
+  const now=new Set((s.clients||[]).filter(c=>c.streaming&&!c.home&&c.peer!=='hidden').map(c=>c.peer.slice(0,c.peer.lastIndexOf(':'))));
+  if([...now].join()!==[...live].join()){live=now;if(spots.length)drawMap();}
   $('sub').textContent=[s.device||'No device',s.serial?('SN '+s.serial):'',s.station].filter(Boolean).join(' · ');
   const st=$('status');
   st.textContent=s.radio_running?'Radio Streaming':'Radio Idle';
@@ -992,6 +997,7 @@ const what=v=>v.kind==='client'?(v.name||KINDS.client):KINDS[v.kind];
 const where=v=>[v.city,v.region!==v.city?v.region:'',v.country].filter(Boolean).join(', ')||'Unknown';
 const when=t=>clock(t,{weekday:'short'});
 let spots=[];
+let live=new Set();                                         // the outside addresses that stream now
 const view={x:0,y:0,w:920};                                 // the part of the map that is shown, 920 by 363 in all
 function drawMap(){
   const k=view.w/920;                                       // dots keep their size on the screen
@@ -999,7 +1005,13 @@ function drawMap(){
   view.y=Math.max(0,Math.min(363*(1-k),view.y));
   $('world').setAttribute('viewBox',[view.x,view.y,view.w,363*k].map(n=>n.toFixed(3)).join(' '));
   $('world').classList.toggle('zoomed',k<1);
-  $('dots').innerHTML=spots.map(s=>'<circle cx="'+s.x.toFixed(2)+'" cy="'+s.y.toFixed(2)+'" r="'+(s.r*k).toFixed(3)+'" fill="'+(s.client?'#3987e5':'#d95926')+'" stroke="#0f1419" stroke-width="'+(1.5*k).toFixed(3)+'"/>').join('');
+  for(const s of spots)s.live=s.list.some(v=>live.has(v.ip));
+  const order=spots.slice().sort((a,b)=>(a.live-b.live)||(a.client-b.client));       // streaming on top
+  $('dots').innerHTML=order.map(s=>{
+    const c='cx="'+s.x.toFixed(2)+'" cy="'+s.y.toFixed(2)+'"';
+    const halo=s.live?'<circle class="halo" '+c+' r="'+(s.r*3.2*k).toFixed(3)+'" fill="#2fbf4a" fill-opacity="0.3" stroke="#3ddc5c" stroke-opacity="0.9" stroke-width="'+(2*k).toFixed(3)+'"/>':'';
+    return halo+'<circle '+c+' r="'+(s.r*k).toFixed(3)+'" fill="'+(s.live?'#2fbf4a':s.client?'#3987e5':'#d95926')+'" stroke="#0f1419" stroke-width="'+(1.5*k).toFixed(3)+'"/>';
+  }).join('');
 }
 function renderVisitors(d){
   got.visitors=d;
