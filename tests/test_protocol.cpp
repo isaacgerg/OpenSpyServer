@@ -408,7 +408,6 @@ TEST(packingFallsBackWhenItCannotHelp)
     oss::IqHeader h; h.count = 1024; h.step = 0.001f;
     const auto q = oss::quantiseIq(h, x.data());
     const auto plain = oss::packIq(q);
-    CHECK(oss::packIq(q, oss::CoderArith) == plain);                                  // no such coder yet
     CHECK(oss::packIq(q, 7) == plain);
     CHECK(oss::packIq(q, oss::CoderRice, oss::WrapZstd) == plain);                    // no packing
     CHECK(oss::packIq(q, oss::CoderRice, oss::WrapXz, &packing) == plain);            // not in it

@@ -23,7 +23,7 @@ else()
 endif()
 
 # The part a client needs: the message format and the sample coder. No dependencies.
-add_library(oss STATIC src/codec.cpp src/protocol.cpp)
+add_library(oss STATIC src/codec.cpp src/arith.cpp src/protocol.cpp)
 target_include_directories(oss PUBLIC include)
 target_link_libraries(oss PRIVATE oss_warnings)
 set_target_properties(oss PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -159,7 +159,7 @@ byte in the header:
 | 41     | 1    | u8   | Flags. Bit 0: there is a gap before this block. Bit 1: the radio lost samples just before it |
 | 42     | 1    | u8   | Representation 2 only: log2 of the transform size                               |
 | 43     | 2    | u16  | Channel id, 0 (reserved for more than one channel per client)                   |
-| 45     | 1    | u8   | Integer coder: 0 = Rice                                                         |
+| 45     | 1    | u8   | Integer coder: 0 = Rice, 1 = arithmetic                                         |
 | 46     | 1    | u8   | Wrapper: 0 = none, 1 = zstd, 2 = xz                                             |
 | 47     | 1    |      | Reserved, 0                                                                     |
 
@@ -181,7 +181,7 @@ Ids from 64 up are reserved for lossy representations.
 | Id | Name  | Exact or lossy | Since protocol                |
 |---:|-------|----------------|-------------------------------|
 | 0  | rice  | exact          | 1                             |
-| 1  | arith | exact          | 2 (id reserved, not yet sent) |
+| 1  | arith | exact          | 2                             |
 
 **Wrapper** (byte 46).
 
@@ -252,6 +252,113 @@ the bit length of the chunk's median and keeps the best.
 
 A decoder must check it never reads past the end of the payload, and must reject a block with an impossible sample
 count, step (not finite, or not positive), representation, transform size, integer coder or wrapper.
+
+### Coder 1: arithmetic
+
+An adaptive binary arithmetic coder. It uses integer arithmetic only, and an encoder has no choices to make: every
+implementation turns the same integers into the same bytes. Each block is coded on its own, and every probability
+starts again at its initial value at the start of each block.
+
+The integers are coded in order, v[0] to v[n−1], where n = 2 × count. For the integer at index i, comp = i mod 2
+(0 for I or Re, 1 for Q or Im) and j = i / 2 (rounded down) is its sample, or its bin counted through the block.
+
+**Neighbours.** Each integer has two neighbours a and b. They are earlier integers of the same component, so a
+decoder already has them. A neighbour that does not exist is 0.
+
+* Representation 1 (samples): a is from sample j−1 and b from sample j−2. Byte 42 is not used.
+* Representation 2 (transform), with pieces of N = 2^(byte 42) bins, p = j / N (rounded down) the piece and
+  k = j mod N the bin in it:
+  * a is bin k−1 of piece p (0 if k = 0);
+  * b is bin k of piece p−1 if p > 0; in the first piece, b is bin k−2 of piece 0 (0 if k < 2).
+
+The **class** of an integer is c = min(15, bit length of (|a| + |b|)), where the bit length of 0 is 0, of 1 is 1, of
+2 and 3 is 2, and so on. The sum can be as large as 2^31 − 2.
+
+**Probabilities.** A probability is an 11-bit number: the chance, out of 2048, that the next bit coded with it is 0.
+There are three sets of them, all starting at 1024:
+
+    zero[2][16]           indexed [comp][c]
+    prefix[2][16][21]     indexed [comp][c][position]
+    mant[2][16][21]       indexed [comp][c][position]
+
+**One integer v** is coded as a run of bits. "bit(x, P)" codes the bit x with the probability P, which then adapts.
+"direct(x)" codes a bit that is as likely 0 as 1.
+
+    bit(v != 0, zero[comp][c])
+    if v != 0:
+        direct(v < 0)
+        m = |v|                                  1 .. 2^30 − 1
+        L = bit length of m, minus 1             0 .. 29
+        for t = 0 .. L−1:  bit(1, prefix[comp][c][min(t, 20)])
+        bit(0, prefix[comp][c][min(L, 20)])
+        if L > 0:
+            bit(the bit of m just below its top bit, mant[comp][c][min(L, 20)])
+            for each of the other L−1 low bits of m, highest first:  direct(that bit)
+
+A decoder that reads 30 one-bits of the prefix must reject the block.
+
+**Range coder.** This is the binary range coder of LZMA. In both pseudocodes below, `>>` and `<<` are shifts that
+discard the bits falling off the end, and every variable is unsigned with the width given.
+
+Encoder:
+
+    low: 64 bits = 0;   range: 32 bits = 0xFFFFFFFF;   cache: 8 bits = 0;   cacheSize = 1
+
+    bit(b, P):
+        bound = (range >> 11) * P
+        if b == 0:  range = bound;                  P = P + ((2048 - P) >> 5)
+        else:       low = low + bound;  range = range - bound;  P = P - (P >> 5)
+        normalise()
+
+    direct(b):
+        range = range >> 1
+        if b:  low = low + range
+        normalise()
+
+    normalise():
+        while range < 2^24:  range = range << 8;  shiftLow()
+
+    shiftLow():
+        if low < 0xFF000000 or low >= 2^32:
+            carry = low >> 32                                     (0 or 1)
+            output the byte (cache + carry) mod 256
+            repeat cacheSize − 1 times:  output the byte (0xFF + carry) mod 256
+            cacheSize = 0
+            cache = (low >> 24) mod 256
+        cacheSize = cacheSize + 1
+        low = (low mod 2^24) << 8
+
+After the last integer the encoder calls shiftLow() five times. The bytes output are the coder's output. The first
+is always 0.
+
+Decoder:
+
+    range: 32 bits = 0xFFFFFFFF
+    code: 32 bits = the first 5 bytes as a big-endian number, keeping the low 32 bits
+    reject the block if the first byte is not 0
+
+    bit(P):
+        bound = (range >> 11) * P
+        if code < bound:  range = bound;                                P = P + ((2048 - P) >> 5);  b = 0
+        else:             code = code - bound;  range = range - bound;  P = P - (P >> 5);           b = 1
+        normalise();  return b
+
+    direct():
+        range = range >> 1
+        if code >= range:  code = code - range;  b = 1
+        else:              b = 0
+        normalise();  return b
+
+    normalise():
+        while range < 2^24:  range = range << 8;  code = (code << 8) | the next byte
+
+A decoder must reject the block if it needs a byte past the end of the coder's output, including one of the first 5.
+A block as an encoder made it is used up exactly; a decoder need not check for bytes left over.
+
+**Bound and fallback.** The output of a coder is never more than 2 × count × 7 + count / 128 + 64 bytes. If an
+arithmetic coder's output for a block would be longer, the encoder sends that block with coder 0 (Rice) instead,
+and byte 45 says so. Real signals come nowhere near the bound. A client that accepts coder 1 must therefore still
+decode coder 0.
 
 ## Dropped (server to client)
 

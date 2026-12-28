@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <oss/arith.h>
 #include <oss/codec.h>
+#include <oss/protocol.h>
 
 using oss::cfloat;
 
@@ -142,4 +144,123 @@ TEST(fftPutsAToneInItsBinAndInverseUndoesIt)
     double worst = 0;
     for (size_t i = 0; i < n; i++) worst = std::max(worst, std::abs(x[i] / double(n) - original[i]));
     CHECK_MSG(worst < 1e-12, "worst %g", worst);
+}
+
+// ---- the arithmetic coder (coder 1)
+static bool arithRoundTrips(const std::vector<int32_t>& v, uint32_t pieceLog2, size_t* bytes = nullptr)
+{
+    std::vector<uint8_t> code;
+    oss::arithEncode(v.data(), v.size(), pieceLog2, code);
+    if (bytes) *bytes = code.size();
+    std::vector<int32_t> back(v.size(), 12345);
+    return oss::arithDecode(code.data(), code.size(), back.data(), back.size(), pieceLog2) && back == v;
+}
+
+TEST(arithGivesBackNoiseOfEverySize)
+{
+    for (double sigma : {0.3, 1.0, 2.0, 37.0, 900.0, 250000.0}) {
+        CHECK_MSG(arithRoundTrips(gaussianInts(10007, sigma, 1), 0), "samples, sigma %g", sigma);
+        CHECK_MSG(arithRoundTrips(gaussianInts(8192, sigma, 13), 11), "transform, sigma %g", sigma);
+    }
+}
+
+TEST(arithGivesBackTheExtremes)
+{
+    const std::vector<int32_t> v = {0, 1, -1, oss::MaxQuantised, -oss::MaxQuantised, 7, -8, 1 << 20, -(1 << 20), 0, 0, 3};
+    for (uint32_t log2 : {0u, 1u, 11u}) CHECK_MSG(arithRoundTrips(v, log2), "piece 2^%u", log2);
+    for (uint32_t log2 : {0u, 8u, 11u}) {
+        CHECK_MSG(arithRoundTrips(std::vector<int32_t>(4096, 0), log2), "zeros, piece 2^%u", log2);
+        for (size_t n : {size_t(0), size_t(1), size_t(2)})
+            CHECK_MSG(arithRoundTrips(gaussianInts(n, 3.0, 14), log2), "n %zu, piece 2^%u", n, log2);
+    }
+}
+
+TEST(arithAppendsToWhatIsThere)
+{
+    const auto v = gaussianInts(1000, 5.0, 15);
+    std::vector<uint8_t> alone, after = {1, 2, 3};
+    oss::arithEncode(v.data(), v.size(), 0, alone);
+    oss::arithEncode(v.data(), v.size(), 0, after);
+    CHECK(after.size() == 3 + alone.size() && after[0] == 1 && after[2] == 3);
+    CHECK(std::equal(alone.begin(), alone.end(), after.begin() + 3));
+}
+
+TEST(arithNeverReadsOutsideItsInput)
+{
+    const auto v = gaussianInts(8192, 2.0, 16);
+    std::vector<uint8_t> code;
+    oss::arithEncode(v.data(), v.size(), 11, code);
+    std::vector<int32_t> back(v.size());
+    // each truncation in its own allocation, so that the address sanitiser sees one byte too far
+    for (size_t cut = 0; cut < code.size(); cut++) {
+        const std::vector<uint8_t> part(code.begin(), code.begin() + long(cut));
+        CHECK_MSG(!oss::arithDecode(part.data(), part.size(), back.data(), back.size(), 11), "cut at %zu of %zu", cut, code.size());
+    }
+    std::mt19937 g(17);
+    for (int trial = 0; trial < 2000; trial++) {
+        auto bad = code;
+        bad[g() % bad.size()] ^= uint8_t(1 + g() % 255);
+        oss::arithDecode(bad.data(), bad.size(), back.data(), back.size(), 11);
+    }
+    auto bad = code; bad[0] = 1;                                        // the first byte is always 0
+    CHECK(!oss::arithDecode(bad.data(), bad.size(), back.data(), back.size(), 11));
+    const std::vector<uint8_t> ones = [] { std::vector<uint8_t> b(1000, 0xFF); b[0] = 0; return b; }();
+    CHECK(!oss::arithDecode(ones.data(), ones.size(), back.data(), back.size(), 0));     // more than 29 prefix ones
+}
+
+TEST(arithBeatsRiceOnNoise)
+{
+    const auto v = gaussianInts(200000, 2.0, 5);
+    std::vector<uint8_t> rice;
+    oss::riceEncode(v.data(), v.size(), rice);
+    for (uint32_t log2 : {0u, 11u}) {
+        size_t bytes = 0;
+        CHECK(arithRoundTrips(v, log2, &bytes));
+        const double bits = 8.0 * double(bytes) / 200000, riceBits = 8.0 * double(rice.size()) / 200000;
+        std::printf("    sigma 2, piece 2^%u: arith %.3f bits a value, Rice %.3f\n", log2, bits, riceBits);
+        CHECK_MSG(double(bytes) < 0.99 * double(rice.size()), "%zu bytes against Rice's %zu", bytes, rice.size());
+        CHECK_MSG(bits < 3.25, "%.3f bits a value", bits);
+    }
+}
+
+static bool packsAsArith(const oss::QuantisedBlock& q, uint8_t expectCoder)
+{
+    const auto m = oss::packIq(q, oss::CoderArith);
+    if (m.size() <= oss::MsgHeaderSize + oss::IqHeaderSize || m[oss::MsgHeaderSize + 45] != expectCoder) return false;
+    oss::IqHeader h;
+    std::vector<int32_t> ints;
+    return oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, h, ints)
+        && h.coder == expectCoder && ints == q.ints;
+}
+
+TEST(arithBlocksDecodeThroughDecodeIq)
+{
+    std::mt19937 g(18);
+    std::normal_distribution<float> d(0, 0.01f);
+    std::vector<cfloat> x(4096);
+    for (auto& s : x) s = {d(g), d(g)};
+    oss::IqHeader h; h.count = 4096; h.step = 0.004f;
+    for (auto coding : {oss::Coding::Samples, oss::Coding::Transform}) {
+        const auto q = oss::quantiseIq(h, x.data(), coding);
+        CHECK(packsAsArith(q, oss::CoderArith));
+        // byte 42 means nothing in a samples block: the neighbours must not depend on it
+        if (coding == oss::Coding::Samples) {
+            auto m = oss::packIq(q, oss::CoderArith);
+            m[oss::MsgHeaderSize + 42] = 11;
+            oss::IqHeader back;
+            std::vector<int32_t> ints;
+            CHECK(oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, back, ints) && ints == q.ints);
+        }
+    }
+}
+
+TEST(arithFallsBackToRiceWhenItWouldBeTooBig)
+{
+    oss::QuantisedBlock q;
+    q.header.count = 4096; q.header.step = 0.01f;
+    q.ints.resize(8192);
+    for (size_t i = 0; i < q.ints.size(); i++) q.ints[i] = i % 2 ? -oss::MaxQuantised : oss::MaxQuantised;
+    std::vector<uint8_t> code;
+    oss::arithEncode(q.ints.data(), q.ints.size(), 0, code);
+    CHECK(packsAsArith(q, code.size() <= oss::maxCoderBytes(q.header.count) ? oss::CoderArith : oss::CoderRice));
 }

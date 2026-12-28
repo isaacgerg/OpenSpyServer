@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include <oss/protocol.h>
+#include <oss/arith.h>
 
 #include <algorithm>
 #include <bit>
@@ -285,6 +286,8 @@ void transformPieces(std::vector<std::complex<double>>& w, size_t size, bool inv
         for (size_t i = 0; i < size; i++) w[at + i] *= scale;
     }
 }
+/// The piece size the arithmetic coder takes its neighbours from. A samples block has none, whatever byte 42 says.
+uint32_t pieceLog2Of(const IqHeader& h) { return h.codec == CodecTransformRice ? h.transformLog2 : 0; }
 /// What a run of rounded numbers will cost to code, near enough to compare two runs: the sum of their lengths in bits.
 uint64_t sizeOf(const std::vector<int32_t>& q)
 {
@@ -329,12 +332,16 @@ std::vector<uint8_t> packIq(const QuantisedBlock& q, uint8_t coder, uint8_t wrap
 {
     constexpr size_t at = MsgHeaderSize + IqHeaderSize;
     IqHeader h = q.header;
-    h.coder = CoderRice;            // the only coder there is so far, whatever was asked for
+    h.coder = CoderRice;
     h.wrap = WrapNone;
-    (void)coder;
     std::vector<uint8_t> m(at);
     m.reserve(at + size_t(h.count) * 2);
-    riceEncode(q.ints.data(), q.ints.size(), m);
+    if (coder == CoderArith) {
+        arithEncode(q.ints.data(), q.ints.size(), pieceLog2Of(h), m);
+        if (m.size() - at <= maxCoderBytes(h.count)) h.coder = CoderArith;
+        else m.resize(at);
+    }
+    if (h.coder == CoderRice) riceEncode(q.ints.data(), q.ints.size(), m);
 
     const Wrapper* w = packing && wrap != WrapNone ? packing->find(wrap) : nullptr;
     const size_t coded = m.size() - at;
@@ -362,7 +369,7 @@ bool decodeIqInts(const uint8_t* payload, size_t n, IqHeader& h, std::vector<int
     if (h.codec == CodecTransformRice) {
         if (h.transformLog2 < MinTransformLog2 || h.transformLog2 > MaxTransformLog2 || h.count % (uint32_t(1) << h.transformLog2) != 0) return false;
     } else if (h.codec != CodecRice) return false;
-    if (h.coder != CoderRice) return false;
+    if (h.coder != CoderRice && h.coder != CoderArith) return false;
 
     const uint8_t* data = payload + IqHeaderSize;
     size_t bytes = n - IqHeaderSize;
@@ -378,6 +385,7 @@ bool decodeIqInts(const uint8_t* payload, size_t n, IqHeader& h, std::vector<int
         bytes = length;
     }
     ints.resize(2 * size_t(h.count));
+    if (h.coder == CoderArith) return arithDecode(data, bytes, ints.data(), ints.size(), pieceLog2Of(h));
     return riceDecode(data, bytes, ints.data(), ints.size());
 }
 
