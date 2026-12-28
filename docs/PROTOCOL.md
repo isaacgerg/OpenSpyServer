@@ -95,7 +95,7 @@ and Q.
   band and a noisy band cost about the same number of bits. `floor:0` raises the noise floor by 0.35 dB, `floor:6`
   by 0.09 dB and `floor:12` by 0.02 dB.
 * `bits:N`, with N from 4 to 24. The step is fixed at 2^(1−N) of full scale, regardless of the band. `bits:16` is
-  the step of ordinary 16-bit samples (1/32768) and `bits:12` that of 12-bit samples. These always use codec 1.
+  the step of ordinary 16-bit samples (1/32768) and `bits:12` that of 12-bit samples. These always use representation 1.
 
 ## Info (server to client)
 
@@ -138,7 +138,12 @@ A rate change restarts the sample index from 0.
 
 ## Iq (server to client)
 
-A 48-byte header followed by the coded samples.
+A 48-byte header followed by the coded samples. A block says how it was packed in three layers, each with its own
+byte in the header:
+
+* the **representation** (byte 40): how 2 × count integers become samples;
+* the **integer coder** (byte 45): how those integers become bytes;
+* the **wrapper** (byte 46): a general-purpose compressor around the coder's output, if any.
 
 | Offset | Size | Type | Field                                                                           |
 |-------:|-----:|------|---------------------------------------------------------------------------------|
@@ -150,19 +155,67 @@ A 48-byte header followed by the coded samples.
 | 28     | 4    | f32  | Noise floor of the band: power of one complex sample of noise, in dB relative to full scale |
 | 32     | 4    | u32  | Number of samples in the block at or above full scale (the radio was overloaded) |
 | 36     | 4    | u32  | Number of samples the radio lost immediately before this block                  |
-| 40     | 1    | u8   | Codec: 1 = samples, 2 = transform                                               |
+| 40     | 1    | u8   | Representation: 1 = samples, 2 = transform                                      |
 | 41     | 1    | u8   | Flags. Bit 0: there is a gap before this block. Bit 1: the radio lost samples just before it |
-| 42     | 1    | u8   | Codec 2 only: log2 of the transform size                                        |
-| 43     | 5    |      | Reserved, 0                                                                     |
+| 42     | 1    | u8   | Representation 2 only: log2 of the transform size                               |
+| 43     | 2    | u16  | Channel id, 0 (reserved for more than one channel per client)                   |
+| 45     | 1    | u8   | Integer coder: 0 = Rice                                                         |
+| 46     | 1    | u8   | Wrapper: 0 = none, 1 = zstd, 2 = xz                                             |
+| 47     | 1    |      | Reserved, 0                                                                     |
 
 The block size is the smallest power of two that covers at least 10 ms of samples.
 
-### Codec 1: samples
+### The three layers
+
+**Representation** (byte 40). "Exact" means it gives back the values the server rounded to the step.
+
+| Id | Name      | Exact or lossy | Since protocol |
+|---:|-----------|----------------|----------------|
+| 1  | samples   | exact          | 1              |
+| 2  | transform | exact          | 1              |
+
+Ids from 64 up are reserved for lossy representations.
+
+**Integer coder** (byte 45).
+
+| Id | Name  | Exact or lossy | Since protocol                |
+|---:|-------|----------------|-------------------------------|
+| 0  | rice  | exact          | 1                             |
+| 1  | arith | exact          | 2 (id reserved, not yet sent) |
+
+**Wrapper** (byte 46).
+
+| Id | Name | Exact or lossy | Since protocol |
+|---:|------|----------------|----------------|
+| 0  | none | exact          | 1              |
+| 1  | zstd | exact          | 2              |
+| 2  | xz   | exact          | 2              |
+
+A block with 0 in bytes 45 and 46 is what every server before these bytes had a meaning sends.
+
+A decoder works from the outside in: it unwraps the payload (byte 46), decodes 2 × count integers (byte 45) and
+makes samples from them (byte 40). It must reject a block with any id it does not know or cannot decode.
+
+**Wrapped payload.** With wrapper 0 the payload is the integer coder's output. With wrapper 1 or 2 it is:
+
+| Offset | Size | Field                                                                              |
+|-------:|-----:|------------------------------------------------------------------------------------|
+| 0      | 4    | u32, little-endian: L, the length of the integer coder's output                    |
+| 4      | rest | One complete zstd frame (wrapper 1) or one complete .xz stream (wrapper 2) of those L bytes |
+
+A decoder must reject the block if L is 0, if L is more than 2 × count × 7 + count / 128 + 64 (integer division),
+or if decompressing does not give exactly L bytes. The bound holds for every integer coder, and it limits the memory
+a block can make a decoder use. Each block is wrapped on its own.
+
+**Adding a method** takes a new id in its layer's table, a new name in the lists with which client and server say
+what they can do, and new test vectors. The meaning of an id never changes once it has been sent.
+
+### Representation 1: samples
 
 The payload holds, for each sample in order, the two integers `round(I / step)` and `round(Q / step)`. This gives
-2 × count integers, which are Rice coded as described below. A decoder multiplies each integer by the step.
+2 × count integers, which the integer coder packs. A decoder multiplies each integer by the step.
 
-### Codec 2: transform
+### Representation 2: transform
 
 The block is split into consecutive pieces of N = 2^(byte 42) samples. N is between 256 and 65536, and the sample
 count is always a whole number of pieces. Each piece is transformed with a scaled DFT:
@@ -170,18 +223,18 @@ count is always a whole number of pieces. Each piece is transformed with a scale
     X[k] = (1/√N) · Σ x[n] · e^(−2πj·k·n/N),   k = 0 .. N−1
 
 Then `round(Re X[k] / step)` and `round(Im X[k] / step)` are coded for k = 0 to N−1, one piece after another, as a
-single run of 2 × count integers with the same Rice code. A decoder multiplies each integer by the step and applies
+single run of 2 × count integers for the integer coder. A decoder multiplies each integer by the step and applies
 the inverse transform:
 
     x[n] = (1/√N) · Σ X[k] · e^(+2πj·k·n/N)
 
 Because of the 1/√N scaling, rounding in the frequency domain adds exactly the same noise power as rounding the
 samples would, spread evenly over the piece. The benefit is that a strong carrier or narrowband signal puts its large
-values into a few bins instead of into every sample. With `coding=auto` the server picks whichever codec gives the
+values into a few bins instead of into every sample. With `coding=auto` the server picks whichever representation gives the
 smaller block. On HF that is nearly always the transform; a band dominated by sharp impulses comes out smaller as
 samples.
 
-### Rice code
+### Integer coder 0: Rice code
 
 The integers are coded in chunks of 256 (the last chunk can be shorter). Bits are written most-significant first,
 and the final byte of the payload is padded with zero bits.
@@ -198,7 +251,7 @@ Integer magnitudes are at most 2^30 − 1. An encoder may choose k in any way. T
 the bit length of the chunk's median and keeps the best.
 
 A decoder must check it never reads past the end of the payload, and must reject a block with an impossible sample
-count, step (not finite, or not positive), codec or transform size.
+count, step (not finite, or not positive), representation, transform size, integer coder or wrapper.
 
 ## Dropped (server to client)
 

@@ -232,7 +232,8 @@ void writeIqHeader(uint8_t* p, const IqHeader& h)
     p[41] = h.flags;
     p[42] = h.transformLog2;
     put16(p + 43, h.channelId);
-    p[45] = h.subCodec;
+    p[45] = h.coder;
+    p[46] = h.wrap;
 }
 
 bool readIqHeader(const uint8_t* p, size_t n, IqHeader& h)
@@ -250,7 +251,8 @@ bool readIqHeader(const uint8_t* p, size_t n, IqHeader& h)
     h.flags = p[41];
     h.transformLog2 = p[42];
     h.channelId = get16(p + 43);
-    h.subCodec = p[45];
+    h.coder = p[45];
+    h.wrap = p[46];
     return true;
 }
 
@@ -292,14 +294,23 @@ uint64_t sizeOf(const std::vector<int32_t>& q)
 }
 }
 
-std::vector<uint8_t> encodeIq(const IqHeader& h, const cfloat* x, Coding coding)
+const Wrapper* Packing::find(uint8_t id) const
+{
+    for (const auto& w : wrappers) if (w.id == id) return &w;
+    return nullptr;
+}
+
+QuantisedBlock quantiseIq(const IqHeader& h, const cfloat* x, Coding coding)
 {
     const size_t n = h.count;
     const uint8_t log2 = transformLog2For(n);
-    std::vector<int32_t> q;
-    IqHeader out = h;
+    QuantisedBlock block{h, {}};
+    IqHeader& out = block.header;
+    std::vector<int32_t>& q = block.ints;
     out.codec = CodecRice;
     out.transformLog2 = 0;
+    out.coder = CoderRice;
+    out.wrap = WrapNone;
     if (coding != Coding::Transform || !log2) {
         q.resize(2 * n);
         quantise(x, n, h.step, q.data());
@@ -311,23 +322,69 @@ std::vector<uint8_t> encodeIq(const IqHeader& h, const cfloat* x, Coding coding)
         quantise(w.data(), n, h.step, transformed.data());
         if (coding == Coding::Transform || sizeOf(transformed) < sizeOf(q)) { q.swap(transformed); out.codec = CodecTransformRice; out.transformLog2 = log2; }
     }
-    std::vector<uint8_t> m(MsgHeaderSize + IqHeaderSize);
-    m.reserve(m.size() + n * 2);
-    writeIqHeader(m.data() + MsgHeaderSize, out);
-    riceEncode(q.data(), q.size(), m);
+    return block;
+}
+
+std::vector<uint8_t> packIq(const QuantisedBlock& q, uint8_t coder, uint8_t wrap, const Packing* packing)
+{
+    constexpr size_t at = MsgHeaderSize + IqHeaderSize;
+    IqHeader h = q.header;
+    h.coder = CoderRice;            // the only coder there is so far, whatever was asked for
+    h.wrap = WrapNone;
+    (void)coder;
+    std::vector<uint8_t> m(at);
+    m.reserve(at + size_t(h.count) * 2);
+    riceEncode(q.ints.data(), q.ints.size(), m);
+
+    const Wrapper* w = packing && wrap != WrapNone ? packing->find(wrap) : nullptr;
+    const size_t coded = m.size() - at;
+    std::vector<uint8_t> packed;
+    if (w && coded <= maxCoderBytes(h.count) && w->compress(m.data() + at, coded, packed) && 4 + packed.size() < coded) {
+        h.wrap = wrap;
+        m.resize(at + 4);
+        put32(m.data() + at, uint32_t(coded));
+        m.insert(m.end(), packed.begin(), packed.end());
+    }
+    writeIqHeader(m.data() + MsgHeaderSize, h);
     writeMsgHeader(m.data(), Msg::Iq, uint32_t(m.size() - MsgHeaderSize));
     return m;
 }
 
-bool decodeIq(const uint8_t* payload, size_t n, IqHeader& h, std::vector<cfloat>& samples)
+std::vector<uint8_t> encodeIq(const IqHeader& h, const cfloat* x, Coding coding)
+{
+    return packIq(quantiseIq(h, x, coding));
+}
+
+bool decodeIqInts(const uint8_t* payload, size_t n, IqHeader& h, std::vector<int32_t>& ints, const Packing* packing)
 {
     if (!readIqHeader(payload, n, h)) return false;
     if (h.count > MaxBlockSamples || !std::isfinite(h.step) || !(h.step > 0)) return false;
     if (h.codec == CodecTransformRice) {
         if (h.transformLog2 < MinTransformLog2 || h.transformLog2 > MaxTransformLog2 || h.count % (uint32_t(1) << h.transformLog2) != 0) return false;
     } else if (h.codec != CodecRice) return false;
-    std::vector<int32_t> q(2 * size_t(h.count));
-    if (!riceDecode(payload + IqHeaderSize, n - IqHeaderSize, q.data(), q.size())) return false;
+    if (h.coder != CoderRice) return false;
+
+    const uint8_t* data = payload + IqHeaderSize;
+    size_t bytes = n - IqHeaderSize;
+    std::vector<uint8_t> unwrapped;
+    if (h.wrap != WrapNone) {
+        const Wrapper* w = packing ? packing->find(h.wrap) : nullptr;
+        if (!w || bytes < 4) return false;
+        const size_t length = get32(data);
+        if (length == 0 || length > maxCoderBytes(h.count)) return false;
+        unwrapped.resize(length);
+        if (!w->decompress(data + 4, bytes - 4, unwrapped.data(), length)) return false;
+        data = unwrapped.data();
+        bytes = length;
+    }
+    ints.resize(2 * size_t(h.count));
+    return riceDecode(data, bytes, ints.data(), ints.size());
+}
+
+bool decodeIq(const uint8_t* payload, size_t n, IqHeader& h, std::vector<cfloat>& samples, const Packing* packing)
+{
+    std::vector<int32_t> q;
+    if (!decodeIqInts(payload, n, h, q, packing)) return false;
     samples.resize(h.count);
     if (h.codec == CodecRice) {
         dequantise(q.data(), h.count, h.step, samples.data());

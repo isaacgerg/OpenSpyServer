@@ -87,6 +87,10 @@ std::string formatHexCaps(uint64_t caps);
 bool parseHexCaps(std::string_view text, uint64_t& out);
 
 // ---- IQ blocks ----
+// A block names how it is packed in three layers: the representation (IqHeader::codec, how the integers become
+// samples), the integer coder (IqHeader::coder) and the wrapper around the coder's output (IqHeader::wrap).
+constexpr uint8_t CoderRice = 0, CoderArith = 1;
+constexpr uint8_t WrapNone = 0, WrapZstd = 1, WrapXz = 2;
 constexpr uint8_t CodecRice = 1;            ///< samples rounded to the step, then Rice coded
 constexpr uint8_t CodecTransformRice = 2;   ///< the block's DFT rounded to the step, then Rice coded
 /// A block is transformed in consecutive pieces of 2^transformLog2 samples (see IqHeader).
@@ -112,19 +116,54 @@ struct IqHeader {
     uint8_t flags = 0;
     uint8_t transformLog2 = 0;  ///< CodecTransformRice only: log2 of the transform size
     uint16_t channelId = 0;     ///< bytes 43..44 (CapMultiDdc; 0 in v1)
-    uint8_t subCodec = 0;       ///< byte 45 (CapCodecV2; 0 in v1)
+    uint8_t coder = CoderRice;  ///< byte 45: the integer coder
+    uint8_t wrap = WrapNone;    ///< byte 46: the wrapper
 };
 constexpr size_t IqHeaderSize = 48;
 void writeIqHeader(uint8_t* p, const IqHeader& h);
 bool readIqHeader(const uint8_t* p, size_t n, IqHeader& h);
 
-/// Builds a complete Iq message from x[0..h.count), rounded to h.step. Sets h.codec and h.transformLog2 itself.
-/// A block that can't be split into whole pieces of at least 256 samples is always coded as samples.
-std::vector<uint8_t> encodeIq(const IqHeader& h, const cfloat* x, Coding coding = Coding::Auto);
-/// Decodes an Iq message payload. Returns false if it is malformed. Never reads outside payload[0..n).
-bool decodeIq(const uint8_t* payload, size_t n, IqHeader& h, std::vector<cfloat>& samples);
 /// Maximum number of samples in a block.
 constexpr uint32_t MaxBlockSamples = 1u << 18;
+
+/// The most bytes any integer coder produces for a block of count samples. A wrapped payload claiming more is refused.
+constexpr size_t maxCoderBytes(uint32_t count) { return 2 * size_t(count) * 7 + count / 128 + 64; }
+
+/// A compressor put around the coder's output. This library has none of its own; the caller supplies them.
+struct Wrapper {
+    uint8_t id;             ///< byte 46 of the blocks it packs
+    const char* name;
+    /// Replaces out with in[0..n) compressed. False if it can't.
+    bool (*compress)(const uint8_t* in, size_t n, std::vector<uint8_t>& out);
+    /// Fills out with exactly outLen bytes. False if the input is bad or holds any other number of bytes.
+    bool (*decompress)(const uint8_t* in, size_t n, uint8_t* out, size_t outLen);
+};
+/// The wrappers a program has.
+struct Packing {
+    std::vector<Wrapper> wrappers;
+    const Wrapper* find(uint8_t id) const;      ///< nullptr if it isn't there
+};
+
+/// A block rounded to its step and not yet packed, so it can be rounded once and packed several ways.
+struct QuantisedBlock {
+    IqHeader header;                ///< codec and transformLog2 are chosen; coder and wrap are 0
+    std::vector<int32_t> ints;      ///< 2 * header.count numbers
+};
+/// Rounds x[0..h.count) to h.step. Sets codec and transformLog2 itself.
+/// A block that can't be split into whole pieces of at least 256 samples is always coded as samples.
+QuantisedBlock quantiseIq(const IqHeader& h, const cfloat* x, Coding coding = Coding::Auto);
+/// Builds a complete Iq message. A coder that can't be applied, or whose output is over maxCoderBytes, is replaced by
+/// Rice; a wrapper that isn't in packing, or doesn't make the payload smaller, is left out. The header says what was used.
+std::vector<uint8_t> packIq(const QuantisedBlock& q, uint8_t coder = CoderRice, uint8_t wrap = WrapNone,
+                            const Packing* packing = nullptr);
+/// packIq(quantiseIq(h, x, coding)): Rice, no wrapper.
+std::vector<uint8_t> encodeIq(const IqHeader& h, const cfloat* x, Coding coding = Coding::Auto);
+
+/// Unwraps and decodes an Iq message payload to its 2 * count numbers. Returns false if it is malformed or uses a
+/// coder or wrapper that isn't available. Never reads outside payload[0..n).
+bool decodeIqInts(const uint8_t* payload, size_t n, IqHeader& h, std::vector<int32_t>& ints, const Packing* packing = nullptr);
+/// decodeIqInts, then the numbers turned into samples.
+bool decodeIq(const uint8_t* payload, size_t n, IqHeader& h, std::vector<cfloat>& samples, const Packing* packing = nullptr);
 
 // ---- dropped samples ----
 enum DropCause : uint8_t { DropQueue = 1 };   ///< this client's queue filled up

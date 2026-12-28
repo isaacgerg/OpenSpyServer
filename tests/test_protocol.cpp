@@ -260,6 +260,150 @@ TEST(transformDecodeRefusesPiecesThatDoNotFillTheBlock)
     }
 }
 
+// ---- packing: representation, integer coder, wrapper
+static uint64_t fnv1a(const std::vector<uint8_t>& b)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint8_t c : b) h = (h ^ c) * 0x100000001b3ull;
+    return h;
+}
+
+TEST(todaysBlocksAreUnchanged)
+{
+    const auto x = noiseBlock(8192, 0.01f, 7);
+    oss::IqHeader h; h.count = 8192; h.step = 1.0f / 1024;
+    // size and FNV-1a 64 hash of each whole message, recorded before the header could name a coder or a wrapper
+    struct Was { oss::Coding coding; size_t bytes; uint64_t hash; };
+    for (const auto& was : {Was{oss::Coding::Auto, 11432, 0xe54ef405118f2664ull},
+                            Was{oss::Coding::Samples, 11445, 0xdc26498e764b3db8ull},
+                            Was{oss::Coding::Transform, 11432, 0xe54ef405118f2664ull}}) {
+        const auto m = oss::encodeIq(h, x.data(), was.coding);
+        CHECK_MSG(m.size() == was.bytes && fnv1a(m) == was.hash, "coding %d: %zu bytes", int(was.coding), m.size());
+        CHECK(m == oss::packIq(oss::quantiseIq(h, x.data(), was.coding)));
+        CHECK(m.size() > oss::MsgHeaderSize + oss::IqHeaderSize);
+        if (m.size() <= oss::MsgHeaderSize + oss::IqHeaderSize) continue;
+        for (size_t at : {45, 46, 47}) CHECK(m[oss::MsgHeaderSize + at] == 0);
+    }
+}
+
+TEST(headerCarriesCoderAndWrap)
+{
+    auto h = sampleHeader();
+    h.coder = oss::CoderArith;
+    h.wrap = oss::WrapXz;
+    uint8_t p[oss::IqHeaderSize];
+    oss::writeIqHeader(p, h);
+    CHECK(p[45] == 1 && p[46] == 2 && p[47] == 0);
+    oss::IqHeader back;
+    CHECK(oss::readIqHeader(p, sizeof p, back));
+    CHECK(back.coder == oss::CoderArith && back.wrap == oss::WrapXz);
+}
+
+static bool decodes(const std::vector<uint8_t>& m, const oss::Packing* packing = nullptr)
+{
+    oss::IqHeader h;
+    std::vector<cfloat> y;
+    return oss::decodeIq(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, h, y, packing);
+}
+
+TEST(unknownCoderOrWrapIsRejected)
+{
+    const auto x = noiseBlock(1024, 0.01f, 31);
+    oss::IqHeader h; h.count = 1024; h.step = 0.01f;
+    const auto m = oss::encodeIq(h, x.data());
+    CHECK(decodes(m));
+    auto bad = m; bad[oss::MsgHeaderSize + 45] = 7;
+    CHECK(!decodes(bad));
+    bad = m; bad[oss::MsgHeaderSize + 46] = 9;
+    CHECK(!decodes(bad));
+    bad = m; bad[oss::MsgHeaderSize + 46] = 1;
+    CHECK(!decodes(bad));
+    const oss::Packing none;
+    CHECK(!decodes(bad, &none));
+}
+
+TEST(decodeIqIntsGivesTheRoundedNumbers)
+{
+    const auto x = noiseBlock(2048, 0.01f, 32);
+    oss::IqHeader h; h.count = 2048; h.step = 0.001f;
+    for (auto coding : {oss::Coding::Samples, oss::Coding::Transform}) {
+        const auto q = oss::quantiseIq(h, x.data(), coding);
+        CHECK(q.ints.size() == 4096 && q.header.coder == oss::CoderRice && q.header.wrap == oss::WrapNone);
+        const auto m = oss::packIq(q);
+        oss::IqHeader back;
+        std::vector<int32_t> ints;
+        CHECK(oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, back, ints));
+        CHECK(ints == q.ints && back.codec == q.header.codec);
+    }
+}
+
+// a stand-in wrapper: runs of equal bytes as (count, byte). It shrinks the code of a block of zeros and grows noise.
+static bool runsCompress(const uint8_t* in, size_t n, std::vector<uint8_t>& out)
+{
+    out.clear();
+    for (size_t i = 0; i < n;) {
+        size_t j = i + 1;
+        while (j < n && j - i < 255 && in[j] == in[i]) j++;
+        out.push_back(uint8_t(j - i));
+        out.push_back(in[i]);
+        i = j;
+    }
+    return true;
+}
+static bool runsDecompress(const uint8_t* in, size_t n, uint8_t* out, size_t outLen)
+{
+    size_t at = 0;
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        if (in[i] > outLen - at) return false;
+        std::memset(out + at, in[i + 1], in[i]);
+        at += in[i];
+    }
+    return n % 2 == 0 && at == outLen;
+}
+
+TEST(wrappedPayloadCarriesItsLengthAndComesBack)
+{
+    const oss::Packing packing{{{oss::WrapZstd, "runs", runsCompress, runsDecompress}}};
+    oss::IqHeader h; h.count = 4096; h.step = 0.01f;
+    const auto q = oss::quantiseIq(h, std::vector<cfloat>(4096).data(), oss::Coding::Samples);
+    const auto plain = oss::packIq(q);
+    const auto m = oss::packIq(q, oss::CoderRice, oss::WrapZstd, &packing);
+    const size_t at = oss::MsgHeaderSize + oss::IqHeaderSize;
+    CHECK(m.size() < plain.size() && m.size() > at + 4 && m[oss::MsgHeaderSize + 46] == oss::WrapZstd);
+    if (!(m.size() > at + 4)) return;
+    uint32_t len = 0;
+    std::memcpy(&len, &m[at], 4);
+    CHECK(len == plain.size() - at);
+    oss::IqHeader back;
+    std::vector<int32_t> ints;
+    CHECK(oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, back, ints, &packing));
+    CHECK(ints == q.ints && back.wrap == oss::WrapZstd);
+    for (uint32_t lie : {uint32_t(0), len - 1, len + 1, uint32_t(oss::maxCoderBytes(4096) + 1), uint32_t(0xffffffffu)}) {
+        auto bad = m;
+        std::memcpy(&bad[at], &lie, 4);
+        CHECK_MSG(!decodes(bad, &packing), "length %u", lie);
+    }
+    for (size_t keep = 0; keep < 4; keep++) {          // too short to hold the length
+        const std::vector<uint8_t> bad(m.begin(), m.begin() + long(at + keep));
+        CHECK(!decodes(bad, &packing));
+    }
+}
+
+TEST(packingFallsBackWhenItCannotHelp)
+{
+    const oss::Packing packing{{{oss::WrapZstd, "runs", runsCompress, runsDecompress}}};
+    const auto x = noiseBlock(1024, 0.01f, 33);
+    oss::IqHeader h; h.count = 1024; h.step = 0.001f;
+    const auto q = oss::quantiseIq(h, x.data());
+    const auto plain = oss::packIq(q);
+    CHECK(oss::packIq(q, oss::CoderArith) == plain);                                  // no such coder yet
+    CHECK(oss::packIq(q, 7) == plain);
+    CHECK(oss::packIq(q, oss::CoderRice, oss::WrapZstd) == plain);                    // no packing
+    CHECK(oss::packIq(q, oss::CoderRice, oss::WrapXz, &packing) == plain);            // not in it
+    CHECK(oss::packIq(q, oss::CoderRice, oss::WrapZstd, &packing) == plain);          // it would be bigger
+}
+
+
 TEST(protocolNegotiationSupportsV1FallbackV2AndRejectsMismatch)
 {
     // v1 client omits proto_max -> pinned to proto=1, caps=0
