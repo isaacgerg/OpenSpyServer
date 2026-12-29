@@ -1432,6 +1432,14 @@ TEST(changingPackingWhileStreamingLosesNoBlock)
     CHECK(std::find(s.order.begin(), s.order.end(), "bad iq") == s.order.end());
     CHECK(everySampleAccountedFor(s));
     CHECK(s.notices.empty());
+    // from the State that announced the last choice, all blocks are in it, but for one that was already coded
+    size_t before = 0, seen = 0;
+    for (const auto& what : s.order) {
+        if (what.rfind("state ", 0) == 0) before = seen;
+        else if (what.rfind("iq ", 0) == 0) seen++;
+    }
+    CHECK(s.blocks.size() > before + 5);
+    for (size_t i = before + 1; i < s.blocks.size(); i++) CHECK(s.blocks[i].h.coder == oss::CoderRice && s.blocks[i].h.wrap == oss::WrapNone);
 }
 #endif
 

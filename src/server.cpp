@@ -263,8 +263,13 @@ private:
                 h.floorDb = floor.floorPower() > 0 ? float(10 * std::log10(floor.floorPower())) : -200.0f;
                 const QuantisedBlock q = quantiseIq(h, b.samples.data(), coding);      // rounded once, packed as often as wanted
                 e.bytes = std::make_shared<const std::vector<uint8_t>>(packIq(q));
-                for (const uint16_t key : packings)
-                    e.packed[key] = std::make_shared<const std::vector<uint8_t>>(packIq(q, uint8_t(key >> 8), uint8_t(key & 255), &systemPacking()));
+                std::map<uint8_t, Bytes> coded{{CoderRice, e.bytes}};         // each coder runs once, however many wrappers follow
+                for (const uint16_t key : packings) {
+                    const uint8_t coder = uint8_t(key >> 8), wrap = uint8_t(key & 255);
+                    Bytes& plain = coded[coder];
+                    if (!plain) plain = std::make_shared<const std::vector<uint8_t>>(packIq(q, coder));
+                    e.packed[key] = wrap == WrapNone ? plain : std::make_shared<const std::vector<uint8_t>>(wrapIq(*plain, wrap, &systemPacking()));
+                }
                 e.encodeMs = (monotonicSeconds() - t0) * 1000.0;
             }
             e.samples = std::make_shared<const std::vector<cfloat>>(std::move(b.samples));

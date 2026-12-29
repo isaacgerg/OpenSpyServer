@@ -96,6 +96,20 @@ TEST(aWrapperThatDoesNotHelpIsLeftOff)
     CHECK(m == oss::packIq(q));
 }
 
+TEST(codingOnceAndWrappingItGivesTheSameBytes)
+{
+    for (const auto& q : {toneBlock(oss::Coding::Samples), noiseBlock(oss::Coding::Transform)})
+        for (uint8_t coder : {oss::CoderRice, oss::CoderArith}) {
+            const auto coded = oss::packIq(q, coder);
+            for (uint8_t wrap : {oss::WrapNone, oss::WrapZstd, oss::WrapXz, uint8_t(9)}) {
+                const auto m = oss::wrapIq(coded, wrap, &oss::systemPacking());
+                CHECK_MSG(m == oss::packIq(q, coder, wrap, &oss::systemPacking()), "coder %d wrap %d", coder, wrap);
+                CHECK(oss::wrapIq(m, oss::WrapZstd, &oss::systemPacking()) == (m[oss::MsgHeaderSize + 46] ? m : oss::packIq(q, coder, oss::WrapZstd, &oss::systemPacking())));
+            }
+            CHECK(oss::wrapIq(coded, oss::WrapZstd, nullptr) == coded);
+        }
+}
+
 // PROTOCOL.md: a zstd frame that states its content size; an .xz stream with a CRC32 check
 TEST(theWrappedBytesAreTheFormatsNamed)
 {

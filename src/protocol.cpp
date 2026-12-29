@@ -378,16 +378,24 @@ std::vector<uint8_t> detail::packIqLimited(const QuantisedBlock& q, uint8_t code
         else m.resize(at);
     }
     if (h.coder == CoderRice) riceEncode(q.ints.data(), q.ints.size(), m);
+    writeIqHeader(m.data() + MsgHeaderSize, h);
+    writeMsgHeader(m.data(), Msg::Iq, uint32_t(m.size() - MsgHeaderSize));
+    return wrap == WrapNone ? m : wrapIq(m, wrap, packing);
+}
 
+std::vector<uint8_t> wrapIq(const std::vector<uint8_t>& coded, uint8_t wrap, const Packing* packing)
+{
+    constexpr size_t at = MsgHeaderSize + IqHeaderSize;
     const Wrapper* w = packing && wrap != WrapNone ? packing->find(wrap) : nullptr;
-    const size_t coded = m.size() - at;
+    IqHeader h;
+    if (!w || coded.size() < at || !readIqHeader(coded.data() + MsgHeaderSize, coded.size() - MsgHeaderSize, h) || h.wrap != WrapNone) return coded;
+    const size_t length = coded.size() - at;
     std::vector<uint8_t> packed;
-    if (w && coded <= maxCoderBytes(h.count) && w->compress(m.data() + at, coded, packed) && 4 + packed.size() < coded) {
-        h.wrap = wrap;
-        m.resize(at + 4);
-        put32(m.data() + at, uint32_t(coded));
-        m.insert(m.end(), packed.begin(), packed.end());
-    }
+    if (length > maxCoderBytes(h.count) || !w->compress(coded.data() + at, length, packed) || 4 + packed.size() >= length) return coded;
+    h.wrap = wrap;
+    std::vector<uint8_t> m(at + 4);
+    put32(m.data() + at, uint32_t(length));
+    m.insert(m.end(), packed.begin(), packed.end());
     writeIqHeader(m.data() + MsgHeaderSize, h);
     writeMsgHeader(m.data(), Msg::Iq, uint32_t(m.size() - MsgHeaderSize));
     return m;
