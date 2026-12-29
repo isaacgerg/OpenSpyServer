@@ -104,7 +104,8 @@ TEST(theWrappedBytesAreTheFormatsNamed)
         const auto m = wrapped(q, oss::WrapZstd);
         CHECK(m.size() > At + 4 + 6 && !std::memcmp(&m[At + 4], "\x28\xb5\x2f\xfd", 4));
         const uint8_t descriptor = m[At + 4 + 4];
-        CHECK((descriptor & 0x20) || (descriptor >> 6));
+        CHECK((descriptor & 0x20) || (descriptor >> 6));     // the content size is there
+        CHECK(descriptor & 0x04);                            // and a content checksum
     }
     if (have(oss::WrapXz)) {
         const auto m = wrapped(q, oss::WrapXz);
@@ -112,7 +113,20 @@ TEST(theWrappedBytesAreTheFormatsNamed)
     }
 }
 
-// xz -9 names a dictionary that needs more memory than the decoder allows itself
+// without its checksum a frame is still good zstd, and damage to it would go unseen
+TEST(aZstdFrameWithoutAChecksumIsRejected)
+{
+    if (!have(oss::WrapZstd)) return;
+    const auto q = toneBlock(oss::Coding::Samples);
+    auto m = wrapped(q, oss::WrapZstd);
+    CHECK(m[oss::MsgHeaderSize + 46] == oss::WrapZstd);
+    m[At + 4 + 4] &= uint8_t(~0x04);
+    m.erase(m.end() - 4, m.end());                           // the checksum is the frame's last four bytes
+    std::vector<int32_t> ints;
+    CHECK(!decodeInts(m, ints));
+}
+
+// a preset above 6 is taken as 6: the encoder's memory, allocated for every block, grows with it
 TEST(theHighestLevelsStillDecode)
 {
     oss::setPackingLevels(22, 9);
@@ -122,6 +136,12 @@ TEST(theHighestLevelsStillDecode)
         const auto m = wrapped(q, wrap);
         std::vector<int32_t> ints;
         CHECK_MSG(m[oss::MsgHeaderSize + 46] == wrap && decodeInts(m, ints) && ints == q.ints, "wrap %d", wrap);
+        // the first block header of an .xz stream names the dictionary: 22 is preset 6's 8 MiB
+        if (wrap == oss::WrapXz) {
+            size_t i = At + 4 + 14;                                                  // past the sizes the header may state
+            while (i + 3 < m.size() && !(m[i] == 0x21 && m[i + 1] == 0x01)) i++;     // the LZMA2 filter and its one byte
+            CHECK_MSG(i + 3 < m.size() && m[i + 2] == 22, "dictionary %d", m[i + 2]);
+        }
     }
     oss::setPackingLevels(3, 1);
 }
@@ -165,9 +185,7 @@ TEST(brokenWrappedPayloadsAreRejected)
             const size_t where = At + g() % (m.size() - At);
             bad[where] ^= uint8_t(1 + g() % 255);
             const bool ok = decodeInts(bad, ints);
-            // .xz carries a CRC32, so damage is seen. A zstd frame has no checksum: a changed byte can give other
-            // numbers, and all that is asked is that reading it is safe.
-            CHECK_MSG(!ok || ints == q.ints || (wrap == oss::WrapZstd && ints.size() == q.ints.size()), "wrap %d byte %zu", wrap, where - At);
+            CHECK_MSG(!ok || ints == q.ints, "wrap %d byte %zu", wrap, where - At);       // both formats carry a checksum
         }
     }
 }

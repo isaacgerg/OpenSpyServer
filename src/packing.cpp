@@ -2,6 +2,8 @@
 #include <oss/packing.h>
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <memory>
 #ifdef OSS_HAVE_ZSTD
 #include <zstd.h>
 #endif
@@ -16,8 +18,12 @@ std::atomic<int> zstdLevel{3}, xzPreset{1};
 #ifdef OSS_HAVE_ZSTD
 bool zstdCompress(const uint8_t* in, size_t n, std::vector<uint8_t>& out)
 {
+    // kept from block to block, one a thread
+    thread_local const std::unique_ptr<ZSTD_CCtx, size_t (*)(ZSTD_CCtx*)> context(ZSTD_createCCtx(), ZSTD_freeCCtx);
+    if (!context || ZSTD_isError(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, zstdLevel))
+        || ZSTD_isError(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_checksumFlag, 1))) return false;
     out.resize(ZSTD_compressBound(n));
-    const size_t size = ZSTD_compress(out.data(), out.size(), in, n, zstdLevel);
+    const size_t size = ZSTD_compress2(context.get(), out.data(), out.size(), in, n);
     if (ZSTD_isError(size)) return false;
     out.resize(size);
     return true;
@@ -25,7 +31,8 @@ bool zstdCompress(const uint8_t* in, size_t n, std::vector<uint8_t>& out)
 
 bool zstdDecompress(const uint8_t* in, size_t n, uint8_t* out, size_t outLen)
 {
-    // one frame that says it holds outLen bytes, and nothing after it
+    // one frame that says it holds outLen bytes and carries a checksum (ZSTD_decompress verifies it), and nothing after it
+    if (n < 5 || std::memcmp(in, "\x28\xb5\x2f\xfd", 4) != 0 || !(in[4] & 0x04)) return false;
     if (ZSTD_getFrameContentSize(in, n) != outLen || ZSTD_findFrameCompressedSize(in, n) != n) return false;
     return ZSTD_decompress(out, outLen, in, n) == outLen;
 }
@@ -45,7 +52,8 @@ bool xzDecompress(const uint8_t* in, size_t n, uint8_t* out, size_t outLen)
 {
     uint64_t memoryLimit = 64 << 20;       // a stream can name a dictionary of gigabytes
     size_t inAt = 0, outAt = 0;
-    return lzma_stream_buffer_decode(&memoryLimit, 0, nullptr, in, &inAt, n, out, &outAt, outLen) == LZMA_OK && inAt == n && outAt == outLen;
+    // the stream's check is verified; one that liblzma cannot verify is refused, not passed over
+    return lzma_stream_buffer_decode(&memoryLimit, LZMA_TELL_UNSUPPORTED_CHECK, nullptr, in, &inAt, n, out, &outAt, outLen) == LZMA_OK && inAt == n && outAt == outLen;
 }
 #endif
 }
@@ -66,8 +74,9 @@ const Packing& systemPacking()
 void setPackingLevels(int zstd, int xz)
 {
     zstdLevel = zstd;
-    // preset 9 differs from 8 only in a dictionary far bigger than a block, which the decoder's memory limit refuses
-    xzPreset = std::clamp(xz, 0, 8);
+    // the encoder's memory is allocated for every block: about 100 MB at preset 6 and four times that at 8. A block for
+    // which it can't be had goes out unwrapped, and a preset's bigger dictionary is of no use to something block sized.
+    xzPreset = std::clamp(xz, 0, 6);
 }
 
 } // namespace oss

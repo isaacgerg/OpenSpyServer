@@ -8,7 +8,8 @@ namespace oss {
 
 /// The wrappers this build has, to give to packIq and decodeIq.
 const Packing& systemPacking();
-/// How hard they compress from now on: zstd's level (3 to start with) and xz's preset (1; 0 to 9).
+/// How hard they compress from now on. zstdLevel is zstd's level (3 to start with). xzPreset is xz's preset, 0 to 6
+/// (1 to start with); a value outside that range is taken as the nearest end of it.
 void setPackingLevels(int zstdLevel, int xzPreset);
 
 } // namespace oss
