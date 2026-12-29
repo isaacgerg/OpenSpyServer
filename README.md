@@ -326,6 +326,8 @@ on a different `--port`.
     --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)
     --iq-coders LIST     the integer coders a client may choose for its blocks (default rice,arith; rice is
                          always among them)
+    --iq-default-coder NAME  the coder a client gets when it lists that coder but chooses none itself
+                         (default rice; a client that does not list it always gets rice)
     --iq-wraps LIST      the wrappers a client may choose (default: none, and zstd if the build has it; none is
                          always among them). xz is off by default because it takes several milliseconds per
                          block on a desktop and can exceed the block's own duration; turn it on with

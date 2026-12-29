@@ -104,6 +104,8 @@ or a later one. Spaces around the names are ignored, as are names the server doe
 * Each list a message carries replaces the client's earlier one. A choice that is no longer listed goes back to
   `rice` or `none`.
 * `rice` and `none` are always acceptable, listed or not.
+* A server may have a default coder (`--iq-default-coder`). A client that lists it and has never sent `iq_coder` gets
+  it without asking, and the server sends a State to say so; a client that has not listed it gets `rice`.
 * Any other choice is accepted if the server offers it and the client has listed it (in this message or before).
   Otherwise the server sends a warning Notice, `iq_coder X is not offered by this server or not listed by this client`
   (or the same with `iq_wrap`), and leaves the setting as it was.

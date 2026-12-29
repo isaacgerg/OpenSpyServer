@@ -195,6 +195,7 @@ struct Options {
     std::vector<std::string> wsOrigins;       // the web sites whose pages may open /ws; none: any
     double idleSeconds = 120;           // a client from outside that listens to nothing for so long is closed; 0: never
     std::vector<std::string> offerCoders = {"rice", "arith"}, offerWraps = defaultWraps();   // the packings a client may choose
+    std::string defaultCoder = "rice";      // given to a client that lists it and chooses no coder itself
     int zstdLevel = 3, xzPreset = 1;
 };
 
@@ -342,6 +343,7 @@ struct Conn {
     uint32_t epochSent = 0;          // the epoch of the last State it was sent
     std::vector<std::string> iqCoders, iqWraps;       // the packings it says it can decode
     uint8_t coder = CoderRice, wrap = WrapNone;       // the one it chose
+    bool coderChosen = false;                         // it sent iq_coder itself: the server's default no longer applies
 
     // SpyServer session state
     spy::SessionState spy;
@@ -2454,8 +2456,12 @@ void Server::handlePacking(Conn& c, const Fields& f)
         if (id && (*id == always || (contains(offered, name) && contains(list, name)))) choice = *id;
         else notice(c, "warning", std::string(key) + " " + plainText(v->substr(0, 64)) + " is not offered by this server or not listed by this client");
     };
+    if (find(f, "iq_coder")) c.coderChosen = true;
     choose("iq_coder", c.coder, coderId, CoderRice, opt_.offerCoders, c.iqCoders);
     choose("iq_wrap", c.wrap, wrapId, WrapNone, opt_.offerWraps, c.iqWraps);
+    // A client that lists the server's default coder and has not chosen one gets it; one that lists it no more goes back to rice.
+    if (!c.coderChosen && contains(opt_.offerCoders, opt_.defaultCoder))
+        c.coder = contains(c.iqCoders, opt_.defaultCoder) ? *coderId(opt_.defaultCoder) : CoderRice;
     if (c.coder != coderWas || c.wrap != wrapWas) sendStateNow(c);
 }
 
@@ -3013,6 +3019,8 @@ void usage()
         "  --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)\n"
         "  --iq-coders LIST     the integer coders a client may choose for its blocks (default rice,arith; rice is\n"
         "                       always among them)\n"
+        "  --iq-default-coder NAME  the coder a client gets when it lists that coder but chooses none itself\n"
+        "                       (default rice; a client that does not list it always gets rice)\n"
         "  --iq-wraps LIST      the wrappers a client may choose, of %s (default %s; none is\n"
         "                       always among them). xz is off by default: it takes several milliseconds per block\n"
         "                       on a desktop and can exceed the block's own duration\n"
@@ -3075,6 +3083,10 @@ int main(int argc, char** argv)
                 }
                 if (!contains(offer, name)) offer.push_back(name);
             }
+        }
+        else if (a == "--iq-default-coder") {
+            o.defaultCoder = value();
+            if (!coderId(o.defaultCoder)) { std::fprintf(stderr, "--iq-default-coder: %s is not one this server has (%s)\n", o.defaultCoder.c_str(), joined(Options().offerCoders).c_str()); return 2; }
         }
         else if (a == "--zstd-level") o.zstdLevel = std::atoi(value().c_str());
         else if (a == "--xz-preset") o.xzPreset = std::atoi(value().c_str());

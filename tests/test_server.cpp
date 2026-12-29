@@ -1323,6 +1323,33 @@ TEST(aClientThatAsksForNothingGetsTodaysBlocks)
     for (const Block& b : s.blocks) CHECK(b.h.coder == oss::CoderRice && b.h.wrap == oss::WrapNone);
 }
 
+TEST(theServersDefaultCoderGoesOnlyToClientsThatListIt)
+{
+    ServerProcess server({"--iq-default-coder", "arith"});
+    Session lists;
+    CHECK(lists.hello(server.port(), {{"iq_coders", "rice,arith"}}));
+    CHECK(lists.until([&] { return packing(lists) == "arith+none"; }, 3));      // listed and chose nothing: the default (a second State)
+    CHECK(lists.start({}));
+    CHECK(lists.until([&] { return lists.blocks.size() >= 10; }, 6));
+    CHECK(std::any_of(lists.blocks.begin(), lists.blocks.end(), [](const Block& b) { return b.h.coder == oss::CoderArith; }));
+    CHECK(lists.set({{"iq_coder", "rice"}}));                    // its own choice wins, and stays
+    CHECK(packing(lists) == "rice+none");
+    CHECK(lists.set({{"iq_coders", "rice,arith"}}));
+    CHECK(packing(lists) == "rice+none");
+    Session old;
+    CHECK(old.c.connect("127.0.0.1", server.port()));
+    CHECK(old.c.send({{"name", "old"}, {"streaming", "1"}}));
+    CHECK(old.until([&] { return old.blocks.size() >= 10; }, 6));
+    CHECK(packing(old) == "rice+none");                            // lists nothing: today's blocks
+    for (const Block& b : old.blocks) CHECK(b.h.coder == oss::CoderRice);
+    Session riceOnly;
+    CHECK(riceOnly.hello(server.port(), {{"iq_coders", "rice"}}));
+    CHECK(packing(riceOnly) == "rice+none");
+    ServerProcess wrong({"--iq-default-coder", "lzw"});
+    CHECK(wrong.port() == 0);
+    CHECK(wrong.log().find("--iq-default-coder: lzw") != std::string::npos);
+}
+
 #ifdef OSS_HAVE_ZSTD
 TEST(aClientGetsThePackingItChose)
 {
