@@ -128,6 +128,13 @@ if(OSS_BUILD_TESTS)
     oss_test(test_protocol)
     oss_test(test_parts oss_parts)
     oss_test(test_packing oss_packing)
+    add_executable(oss-vectors tools/oss-vectors.cpp)     # writes tests/vectors; not installed
+    target_link_libraries(oss-vectors PRIVATE oss_packing oss oss_warnings)
+    oss_test(test_vectors oss_packing)
+    target_compile_definitions(test_vectors PRIVATE OSS_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+    if(EMSCRIPTEN)                                        # tests/wasm/run.sh: under node, reading the files where they are
+        target_link_options(test_vectors PRIVATE -sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1)
+    endif()
     if(OSS_BUILD_SERVER AND NOT WIN32)                    # these start programs the POSIX way
         oss_test(test_server oss_client oss_packing)
         target_compile_definitions(test_server PRIVATE

@@ -245,6 +245,9 @@ integer coder, and it limits the memory a block can make a decoder use. Each blo
 **Adding a method** takes a new id in its layer's table, a new name in the lists with which client and server say
 what they can do, and new test vectors. The meaning of an id never changes once it has been sent.
 
+**Test vectors** for every representation, coder and wrapper, with the integers and samples they decode to, are in
+[tests/vectors](../tests/vectors/README.md).
+
 ### Representation 1: samples
 
 The payload holds, for each sample in order, the two integers `round(I / step)` and `round(Q / step)`. This gives
