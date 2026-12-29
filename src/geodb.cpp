@@ -155,6 +155,7 @@ bool GeoDb::openMemory(const uint8_t* data, size_t size)
     recordBits_ = uint32_t(bits);
     treeBytes_ = size_t(tree);
     ipv4Start_ = 0;
+    ipv6_ = version == 6;
     if (version == 6) for (int i = 0; i < 96 && ipv4Start_ < nodes_; i++) ipv4Start_ = record(ipv4Start_, 0);      // ::a.b.c.d
     return true;
 }
@@ -174,14 +175,23 @@ uint32_t GeoDb::record(uint32_t node, int bit) const
     return v;
 }
 
-std::optional<Place> GeoDb::find(const std::string& ipv4) const
+std::optional<Place> GeoDb::find(const std::string& text) const
 {
+    if (!data_) return {};
     unsigned a, b, c, d;
     char rest;
-    if (!data_ || std::sscanf(ipv4.c_str(), "%3u.%3u.%3u.%3u%c", &a, &b, &c, &d, &rest) != 4 || std::max({a, b, c, d}) > 255) return {};
-    const uint32_t ip = a << 24 | b << 16 | c << 8 | d;
-    uint32_t node = ipv4Start_;
-    for (int i = 31; i >= 0 && node < nodes_; i--) node = record(node, int(ip >> i & 1));
+    uint32_t node;
+    if (std::sscanf(text.c_str(), "%3u.%3u.%3u.%3u%c", &a, &b, &c, &d, &rest) == 4) {
+        if (std::max({a, b, c, d}) > 255) return {};
+        const uint32_t ip = a << 24 | b << 16 | c << 8 | d;
+        node = ipv4Start_;
+        for (int i = 31; i >= 0 && node < nodes_; i--) node = record(node, int(ip >> i & 1));
+    } else {
+        in6_addr six{};
+        if (!ipv6_ || text.find(':') == std::string::npos || inet_pton(AF_INET6, text.c_str(), &six) != 1) return {};
+        node = 0;
+        for (int i = 0; i < 128 && node < nodes_; i++) node = record(node, six.s6_addr[i / 8] >> (7 - i % 8) & 1);
+    }
     if (node <= nodes_ || size_t(node) - nodes_ < 16) return {};
     size_t at = size_t(node) - nodes_ - 16;
     const Value v = readValue(data_ + treeBytes_ + 16, size_ - treeBytes_ - 16, at);

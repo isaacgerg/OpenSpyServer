@@ -24,7 +24,7 @@ public:
     bool open(const std::string& path);                 ///< maps the file into memory; replaces the one open before
     bool openMemory(const uint8_t* data, size_t size);  ///< the caller keeps the data
     bool isOpen() const { return data_ != nullptr; }
-    std::optional<Place> find(const std::string& ipv4) const;
+    std::optional<Place> find(const std::string& ip) const;    ///< an IPv4 address, or an IPv6 one in a file that has them
 
 private:
     void close();
@@ -34,6 +34,7 @@ private:
     void* map_ = nullptr;
     size_t mapSize_ = 0;
     uint32_t nodes_ = 0, recordBits_ = 0, ipv4Start_ = 0;
+    bool ipv6_ = false;
     size_t treeBytes_ = 0;
 };
 

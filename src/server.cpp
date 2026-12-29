@@ -118,6 +118,24 @@ std::string numberText(double v)
     return b;
 }
 
+/// An IPv4 or IPv6 address as one string, written the usual short way (an IPv4 address written as IPv6 comes back as IPv4); empty when it is neither.
+std::string canonicalAddress(const std::string& text)
+{
+    in_addr four{};
+    if (inet_pton(AF_INET, text.c_str(), &four) == 1) {
+        char out[INET_ADDRSTRLEN];
+        return inet_ntop(AF_INET, &four, out, sizeof out) ? out : std::string();
+    }
+    in6_addr six{};
+    if (text.size() > 45 || inet_pton(AF_INET6, text.c_str(), &six) != 1) return {};
+    if (IN6_IS_ADDR_V4MAPPED(&six)) {
+        char out[INET_ADDRSTRLEN];
+        return inet_ntop(AF_INET, six.s6_addr + 12, out, sizeof out) ? out : std::string();
+    }
+    char out[INET6_ADDRSTRLEN];
+    return inet_ntop(AF_INET6, &six, out, sizeof out) ? out : std::string();
+}
+
 /// A name as a client gave it, without control characters.
 std::string plainText(std::string s)
 {
@@ -1125,8 +1143,7 @@ void Server::upgradeWebSocket(Conn& c, const web::HttpRequest& req)
     if (std::find(opt_.trustedProxies.begin(), opt_.trustedProxies.end(), via) != opt_.trustedProxies.end()) {
         const std::string list = header("x-forwarded-for");
         const std::string last = trim(list.substr(list.rfind(',') == std::string::npos ? 0 : list.rfind(',') + 1));
-        in_addr parsed{};
-        if (!last.empty() && inet_pton(AF_INET, last.c_str(), &parsed) == 1) ip = last;
+        if (const std::string named = canonicalAddress(last); !named.empty()) ip = named;
     }
     if (ip != via) {
         visitors_.connected(ip, std::time(nullptr));
@@ -2258,8 +2275,7 @@ std::string Server::visitorsJson()
 /// Bans an address or removes the ban. Whoever is connected from a banned address is cut off.
 bool Server::setBanned(const std::string& ip, bool banned, std::string& error)
 {
-    in_addr a{};
-    if (inet_pton(AF_INET, ip.c_str(), &a) != 1) { error = "not an IPv4 address"; return false; }
+    if (ip.empty() || canonicalAddress(ip) != ip) { error = "not an address (IPv4, or IPv6 written the short way)"; return false; }
     const auto at = std::find(banned_.begin(), banned_.end(), ip);
     if (!banned) {
         if (at != banned_.end()) banned_.erase(at);

@@ -526,7 +526,8 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
 </section>
 <section id="usage-panel" style="display:none">
-  <h2>Used Today (Outside Addresses)</h2>
+  <h2>Used Today</h2>
+  <p style="color:var(--muted);margin:-4px 0 8px">Everyone who connected from outside your home network today, including through the tunnel.</p>
   <table>
     <thead><tr><th>Address</th><th>Name</th><th>Samples</th><th>Daily budget</th><th>Last seen <span class="zone"></span></th><th>Action</th></tr></thead>
     <tbody id="usage"></tbody>
@@ -590,6 +591,7 @@ const $=id=>document.getElementById(id);
     + R"HTML(const places=new Map();                                     // address -> where it is, from the clients and the visitors
 const ipOf=p=>p.lastIndexOf(':')>0?p.slice(0,p.lastIndexOf(':')).replace(/^\[|\]$/g,''):p;
 function placeOf(ip){return places.get(ip)||(atHome(ip)?'Home network':'');}
+function isLoop(ip){return ip==='127.0.0.1'||ip==='::1';}
 function placeLine(ip){const p=placeOf(ip);return p?'<br><small>'+esc(p)+'</small>':'';}
 const esc=v=>String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 // Every time on the page is shown in one zone, this browser's or UTC, by the button at the top. It is remembered here.
@@ -888,7 +890,7 @@ function renderUsage(d){
   $('usage-panel').style.display='';
   bform.rate=d.rate;
   if(!bdirty){bform.elements.free.value=d.budget_free_rate/1e3;bform.elements.daily.value=d.budget_samples/1e9;budgetHours();}
-  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td><span style="white-space:nowrap">'+(live.has(u.ip)?'<span class="live-dot" title="Streaming now"></span>':'')+esc(u.ip)+'</span>'+placeLine(u.ip)+'</td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+clock(u.last,withSeconds)+'</td><td class="act"><button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button>'+banButton(u.ip)+'</td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
+  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td><span style="white-space:nowrap">'+(live.has(u.ip)?'<span class="live-dot" title="Streaming now"></span>':'')+esc(u.ip)+'</span>'+(isLoop(u.ip)?'<br><small>Through the tunnel (address not passed on)</small>':placeLine(u.ip))+'</td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+clock(u.last,withSeconds)+'</td><td class="act"><button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button>'+banButton(u.ip)+'</td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
 }
 async function pollUsage(){
   try{const r=await fetch('/api/usage',{headers:dirHeaders()});if(r.ok)renderUsage(await r.json());}catch(_){}

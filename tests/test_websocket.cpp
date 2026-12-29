@@ -288,6 +288,21 @@ TEST(websocketBehindATrustedProxyIsTheBrowsersAddressAndWorksOnTheSdrPort)
         c.sendFrame(2, ossMessage(16, "name=behind caddy\n"));
         usleep(300000);
         CHECK(server.log().find("203.0.113.9") != std::string::npos);
+        const auto through = [&](const char* forwarded, const char* name) {      // one at a time: one outside listener is allowed
+            WsClient one(server.port(), std::string("X-Forwarded-For: ") + forwarded + "\r\n");
+            std::string got;
+            CHECK_MSG(one.next(got) == 2 && ossType(got) == 1, "%s", forwarded);
+            one.sendFrame(2, ossMessage(16, std::string("name=") + name + "\n"));
+            usleep(300000);
+        };
+        c.sendFrame(8, "");
+        usleep(300000);
+        through("198.51.100.4, 2001:DB8:0:0::7", "on six");          // IPv6, written the long way
+        through("::ffff:198.51.100.77", "mapped");                   // IPv4 written as IPv6
+        through("2001:db8::zz", "junk");                             // not an address: it stays the proxy's
+        CHECK(server.log().find("client 2001:db8::7:") != std::string::npos);
+        CHECK(server.log().find("client 198.51.100.77:") != std::string::npos);
+        CHECK(server.log().find("2001:db8::zz") == std::string::npos);
         const std::string page = httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
         CHECK(page.find("200 OK") == std::string::npos);      // the SDR port serves no page
     }
