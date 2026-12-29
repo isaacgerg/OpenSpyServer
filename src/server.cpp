@@ -139,6 +139,14 @@ std::vector<std::string> builtWraps()
     for (const auto& w : systemPacking().wrappers) names.push_back(w.name);
     return names;
 }
+/// The wrappers offered unless the operator says otherwise. Not xz: a block takes it some 3 to 4 ms on a desktop and
+/// much longer on a Pi, and a server that falls behind drops blocks for every client.
+std::vector<std::string> defaultWraps()
+{
+    std::vector<std::string> names = builtWraps();
+    std::erase(names, "xz");
+    return names;
+}
 
 const char* codingName(Coding c) { return c == Coding::Samples ? "samples" : c == Coding::Transform ? "transform" : "auto"; }
 
@@ -168,7 +176,7 @@ struct Options {
     std::vector<std::string> trustedProxies;  // whose X-Forwarded-For names the browser client behind it
     std::vector<std::string> wsOrigins;       // the web sites whose pages may open /ws; none: any
     double idleSeconds = 120;           // a client from outside that listens to nothing for so long is closed; 0: never
-    std::vector<std::string> offerCoders = {"rice", "arith"}, offerWraps = builtWraps();   // the packings a client may choose
+    std::vector<std::string> offerCoders = {"rice", "arith"}, offerWraps = defaultWraps();   // the packings a client may choose
     int zstdLevel = 3, xzPreset = 1;
 };
 
@@ -2987,7 +2995,9 @@ void usage()
         "  --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)\n"
         "  --iq-coders LIST     the integer coders a client may choose for its blocks (default rice,arith; rice is\n"
         "                       always among them)\n"
-        "  --iq-wraps LIST      the wrappers a client may choose (default %s; none is always among them)\n"
+        "  --iq-wraps LIST      the wrappers a client may choose, of %s (default %s; none is\n"
+        "                       always among them). xz is off by default: it costs about 3-4 ms per block on a\n"
+        "                       desktop and much more on a Pi\n"
         "  --zstd-level N       how hard zstd compresses (default 3)\n"
         "  --xz-preset N        how hard xz compresses, 0 to 6 (default 1); a value above 6 is treated as 6\n"
         "  --log PATH           where the log is kept as well (default: the system's place for logs; none = no file)\n"
@@ -2999,7 +3009,7 @@ void usage()
         "  --directory HOST:PORT  --directory-seconds S    where and how often the listing is sent, when it is on\n"
         "                       (default directory.api.airspy.com:8080, 15); it is turned on in the web page\n"
         "  --version  --help\n",
-        Version, DefaultPort, joined(builtWraps()).c_str());
+        Version, DefaultPort, joined(builtWraps()).c_str(), joined(defaultWraps()).c_str());
 }
 
 } // namespace

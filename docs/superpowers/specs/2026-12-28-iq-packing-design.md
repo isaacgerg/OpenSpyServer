@@ -145,6 +145,9 @@ change without a new coder id.
 * zstd runs at level 3 and xz at preset 1 by default, tuned on the Pi 3 so that coding all six pairs at 768 kS/s
   stays under half of each block's duration. This is measured with a standalone benchmark program run on the Pi
 beside the live service; it doesn't restart or reconfigure the service. *(Pending the user's yes.)* The levels are server settings, not part of the spec.
+* *Amendment:* the server does not offer xz unless its operator asks for it (`--iq-wraps none,zstd,xz`); by default it
+  offers none and zstd. xz costs about 3-4 ms per block on a desktop and much more on a Pi. It is still built, decoded,
+  tested and listed in the spec.
 * The status page's Format column shows a client's packing (e.g. `floor:6 (auto) · arith + zstd`). /api/state
   gives each client's coder, wrapper and bits per sample.
 

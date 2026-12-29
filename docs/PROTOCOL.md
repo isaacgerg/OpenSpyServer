@@ -146,7 +146,7 @@ and Q.
 | `bits`                          | Bits per sample of the radio                                  |
 | `buffer_seconds`                | How many seconds of stream the server will hold for a slow client |
 | `station`, `antenna`, `latitude`, `longitude` | Optional. Whatever the server was started with  |
-| `iq_coders`, `iq_wraps`         | The integer coders and wrappers a client may choose, comma-separated. `rice` and `none` are always among them |
+| `iq_coders`, `iq_wraps`         | The integer coders and wrappers a client may choose, comma-separated. `rice` and `none` are always among them. OpenSpyServer offers `xz` only when its operator asks for it (`--iq-wraps none,zstd,xz`): it is off by default because it costs about 3-4 ms per block on a desktop and much more on a Pi |
 
 ## State (server to client)
 

@@ -324,8 +324,9 @@ on a different `--port`.
     --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)
     --iq-coders LIST     the integer coders a client may choose for its blocks (default rice,arith; rice is
                          always among them)
-    --iq-wraps LIST      the wrappers a client may choose (default: none and those the build has, of zstd and xz;
-                         none is always among them)
+    --iq-wraps LIST      the wrappers a client may choose (default: none, and zstd if the build has it; none is
+                         always among them). xz is off by default because it costs about 3-4 ms per block on a
+                         desktop and much more on a Pi; turn it on with --iq-wraps none,zstd,xz
     --zstd-level N       how hard zstd compresses (default 3)
     --xz-preset N        how hard xz compresses, 0 to 6 (default 1); a value above 6 is treated as 6
     --config PATH        save and reload web UI settings, bans, the day's usage (PATH.usage), the

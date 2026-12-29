@@ -1274,9 +1274,18 @@ TEST(infoListsThePackingsOnOffer)
         CHECK(s.open(server.port()));
         CHECK(Session::get(s.info, "iq_coders") == "rice,arith");
         std::string wraps = "none";
-        for (const auto& w : oss::systemPacking().wrappers) wraps += std::string(",") + w.name;
+        for (const auto& w : oss::systemPacking().wrappers) if (w.id != oss::WrapXz) wraps += std::string(",") + w.name;
         CHECK(Session::get(s.info, "iq_wraps") == wraps);
+        CHECK(Session::get(s.info, "iq_wraps").find("xz") == std::string::npos);      // only an operator who asks offers xz
     }
+#if defined(OSS_HAVE_ZSTD) && defined(OSS_HAVE_XZ)
+    {
+        ServerProcess server({"--iq-wraps", "none,zstd,xz"});
+        Session s;
+        CHECK(s.open(server.port()));
+        CHECK(Session::get(s.info, "iq_wraps") == "none,zstd,xz");
+    }
+#endif
 #ifdef OSS_HAVE_XZ
     {
         ServerProcess server({"--iq-wraps", "none,xz"});
@@ -1375,7 +1384,7 @@ TEST(aPackingNotListedOrNotOfferedIsRefused)
 #ifdef OSS_HAVE_XZ
 TEST(twoClientsWithDifferentPackingsGetTheSameSamples)
 {
-    ServerProcess server;
+    ServerProcess server({"--iq-wraps", "none,xz"});
     Session a, b;
     CHECK(a.hello(server.port(), {}));
     CHECK(b.hello(server.port(), {{"iq_coders", "arith"}, {"iq_wraps", "xz"}, {"iq_coder", "arith"}, {"iq_wrap", "xz"}}));
@@ -1411,7 +1420,7 @@ TEST(twoClientsWithDifferentPackingsGetTheSameSamples)
 #if defined(OSS_HAVE_ZSTD) && defined(OSS_HAVE_XZ)
 TEST(changingPackingWhileStreamingLosesNoBlock)
 {
-    ServerProcess server;
+    ServerProcess server({"--iq-wraps", "none,zstd,xz"});
     Session s;
     CHECK(s.hello(server.port(), {{"iq_coders", "rice,arith"}, {"iq_wraps", "none,zstd,xz"}}));
     CHECK(s.start({{"rate", "192000"}}));
