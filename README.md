@@ -50,7 +50,7 @@ The server runs on the machine that has the radio, and the listening program can
 3. The status page is at `http://HOST:5555/` in a browser. It shows the band and who is connected, and it changes the
    settings of the radio.
 
-<img src="docs/img/webui.png" alt="Top of the OpenSpyServer status page: the band's spectrum with the part each client listens to marked in its color, one OpenShannon client at home and three SpyServer clients from outside with their locations, frequencies and daily budgets, and a 10-minute traffic graph" width="800">
+<img src="docs/img/webui.png" alt="Top of the OpenSpyServer status page: the band's spectrum, one OpenShannon client at home using arithmetic coding and one browser client from outside with its location, frequency and daily budget, and a traffic graph" width="800">
 
 More: [features](#features) · [status page](#status-page) · [using the server](#using-the-server) ·
 [SDR# over Wi-Fi](#using-the-local-shim-oss-bridge) · [comparison with SpyServer](#comparison-with-spyserver) ·
@@ -63,13 +63,16 @@ its own compressed protocol (**OpenShannon**) alongside a clean-room SpyServer c
 web page on the same port (default 5555), or with the web page split onto its own port such as 80. A small C++ client
 library is in this repository, and [the protocol is documented](docs/PROTOCOL.md).
 
-* OpenShannon sends the full band of the radio in 5 to 7 bits per IQ sample on a typical HF band and keeps its full
-  dynamic range. Every block of samples carries its UTC time and the radio settings it was received with.
+* OpenShannon sends the full band of the radio in about 5 to 7 bits per IQ sample on a typical HF band and keeps its full
+  dynamic range. It works in two stages: each sample is rounded to a step set by the noise floor of the band
+  (`floor:N`) or by a fixed number of bits (`bits:N`), and the integers are then coded without loss by Rice-Golomb or
+  arithmetic coding ([how it works](#how-it-works)). Every block of samples carries its UTC time and the radio settings
+  it was received with.
 * SDR# and other SpyServer clients connect to the same port as OpenShannon clients.
 * A [status page](#status-page) in the browser shows the band, who is connected, where they are and what they listen to.
   It also changes the radio settings and disconnects clients.
 * The status page has a [chart of listening time](#listening-by-hour-and-frequency) by hour of the day and frequency
-  band, and a [world map](#map-of-visitors) of the outside addresses that connected in the last 24 hours.
+  band, and a [world map](#visitors-and-daily-budgets) of the outside addresses that connected since midnight.
 * An outside address can be banned on the status page. Its connections are closed and new ones are refused until the
   ban is removed on the same page. Addresses in the home network cannot be banned.
 * The server can be listed in Airspy's public directory, as with SpyServer's `list_in_directory`. The listing is off by
@@ -114,23 +117,16 @@ of each client over the last 10 minutes. Each client has a color, which also mar
 to. The list gives its location, how long it has been connected, the frequency, the format, the sample rate, the
 bitrate, the queue depth, the samples its address was sent today, and how much of the daily budget is used.
 
-### Daily budgets
-
-<img src="docs/img/webui-usage.png" alt="Used Today panel: four outside addresses with their samples and budget bars, one of them used up, Reset and Ban buttons, and the two settings for the free rate and the daily budget" width="800">
-
-Every address outside the home network that connected since midnight is listed with the samples it was sent. The bar
-fills as wide streams use up the budget, and the Reset button gives an address its whole budget back. The two fields
-below the list set the sample rate up to which a stream is free and the size of the budget.
-
 ### Activity log and bans
 
-<img src="docs/img/webui-log.png" alt="Activity log with times, addresses and what each client did" width="800">
+<img src="docs/img/webui-log.png" alt="Activity log with times, addresses with their locations, and what each client did" width="800">
 
-<img src="docs/img/webui-bans.png" alt="Banned Addresses panel with one address and its Remove button" width="800">
+<img src="docs/img/webui-bans.png" alt="Banned Addresses panel with one address, its location and its Remove button" width="800">
 
 The log shows the last 100 events. The Times button at the top of the page switches every time on it between UTC and the
-browser's local time, and the browser remembers the choice. The lists of daily budgets and of visitors have a Ban button
-for each address, which asks before it bans, and the Remove button lifts the ban.
+browser's local time, and the browser remembers the choice. The table of visitors has a Ban button for each address, which
+asks before it bans, and the Remove button lifts the ban. The location of an outside address is shown under it, here
+and wherever else the address appears on the page.
 
 ### Radio settings
 
@@ -153,14 +149,22 @@ Times button is set to it.
 A frequency counts once a client has received samples on it for 10 seconds. The waterfall alone does not count, and a
 full-band stream counts at its center. No addresses are stored with these times.
 
-### Map of visitors
+### Visitors and daily budgets
 
-<img src="docs/img/webui-visitors.png" alt="World map with dots for ten made-up visitors, blue for SDR clients and orange for others, above a table with the address, location, client, connections and times of each" width="800">
+<img src="docs/img/webui-visitors.png" alt="Today, Since Midnight panel: a world map with a dot for each made-up outside address, green for the one streaming now, above one table with each address and its location, client, connections, samples, daily budget bar and times, Reset and Ban buttons, and the two settings for the free rate and the daily budget" width="800">
 
-At the bottom of the page is a world map of every outside address that connected in the last 24 hours, with a table of
-the same addresses. It includes those that were turned away or sent something the server does not know. The mouse wheel
-zooms the map, dragging moves it, and a double-click shows all of it again. Only the home network, or someone with the
-web token, can see it.
+At the bottom of the page is a world map of every outside address that connected since midnight, above a table of the
+same addresses. The table includes addresses that were turned away or sent something the server does not know. Each
+address has its location under it, and a green dot marks an address that is streaming now. A browser that comes through a trusted
+proxy (`--trusted-proxy`) is listed under its own address, IPv4 or IPv6.
+
+Each address outside the home network has a daily budget of samples. For an address that streamed IQ, the table gives
+the samples it was sent today, and its bar fills as wide streams use up the budget. The Reset button gives an address
+its whole budget back, and the two fields below the table set the sample rate up to which a stream is free and the size
+of the budget. The list and the budgets both start again at midnight by the server's clock.
+
+The mouse wheel zooms the map, dragging moves it, and a double-click shows all of it again. Only the home network, or
+someone with the web token, can see the map and the table.
 
 The locations come from a file on the server's own disk, so no address is sent to a lookup service. Without the file the
 table still works. `deploy/get-locations.sh` fetches the free city database of [DB-IP](https://db-ip.com) (CC BY 4.0,
@@ -465,19 +469,34 @@ December 2026. Other links and other bands will differ.
 
 ## How it works
 
-OpenSpyServer encodes the samples in three steps.
+<img src="docs/img/two-stage.svg" alt="Diagram of the two stages: float IQ from the radio is rounded to integers with floor:N or bits:N, which is lossy, and the integers are then coded with arithmetic coding or Rice-Golomb, which is lossless, before they go on the wire" width="820">
 
-1. **Measure the noise floor.** The server keeps a running spectrum of the band and takes a low percentile of it as
-   the floor, so strong signals do not move it.
-2. **Round to a step tied to the floor.** By default the step is half the standard deviation of the noise, which
-   raises the floor by 0.09 dB. A quiet band gets a small step and a noisy band a large one, so both cost about the
-   same number of bits.
-3. **Compress.** The rounded numbers are small, and a Rice code stores them in a few bits each. Each block is coded
-   either as samples or as its Fourier transform, whichever comes out smaller. The transform wins whenever carriers
-   and narrow signals stand well above the noise, because a strong signal then costs its bits in a few frequency
-   bins rather than in every sample.
+OpenSpyServer encodes the samples in two stages. The first stage rounds the samples to integers and is the only place
+anything is lost; the second stage codes the integers without loss.
 
-The client undoes the last two steps and gets ordinary complex float samples.
+1. **Round to integers.** With `floor:N` (the default is `floor:6`), the server keeps a running spectrum of the band
+   and takes a low percentile of it as the noise floor, so strong signals do not move it. The step is set N dB below the
+   standard deviation of the noise. At `floor:6` the step is half of it, which raises the floor by 0.09 dB. A quiet
+   band gets a small step and a noisy band a large one, so both cost about the same number of bits. With `bits:N` the
+   step is fixed at N bits of full scale instead, whatever the band.
+2. **Code the integers.** Each block is coded either as samples or as its Fourier transform, whichever comes out
+   smaller. The transform wins whenever carriers and narrow signals stand well above the noise, because a strong signal
+   then costs its bits in a few frequency bins rather than in every sample. The integers are then coded with Rice-Golomb
+   coding or with arithmetic coding. Both give back exactly the same integers, so the choice changes only the number of
+   bits.
+
+The client undoes both stages and gets ordinary complex float samples.
+
+| Coder                 | Lossy or lossless | In practice at `floor:6`  | In practice at `bits:16`  |
+|-----------------------|-------------------|---------------------------|---------------------------|
+| Rice-Golomb (`rice`)  | lossless          | about 6.5 bits per sample | about 21 bits per sample  |
+| Arithmetic (`arith`)  | lossless          | about 6.3 bits per sample | about 21.5 bits per sample |
+
+Raw 16-bit IQ is 32 bits per sample. Arithmetic coding comes out smaller when the integers are small, as they are with
+the floor settings, and Rice-Golomb when they are large, as with `bits:16`. A client chooses its coder (`--coder` in
+`oss-cli`). A server started with `--iq-default-coder arith` gives arithmetic coding to every client that can decode
+it and has not chosen, and the other clients get Rice-Golomb. zstd and xz can also be wrapped around either coder
+(`--iq-wraps`), but they save little or nothing on these integers, and xz is off by default.
 
 ## The OpenShannon protocol
 
@@ -489,7 +508,7 @@ The OpenShannon protocol provides four main benefits over uncompressed IQ stream
 
 1. **Lower wire rate while keeping full dynamic range.** The server tracks the band's noise floor continuously, sets
    the quantization step relative to that floor (half of the noise standard deviation by default, which raises the
-   floor by 0.09 dB), and Rice-codes each block in either the time domain or the DFT domain. On a typical HF band
+   floor by 0.09 dB), and codes each block, in either the time domain or the DFT domain, with Rice-Golomb or arithmetic coding. On a typical HF band
    this sends full-dynamic-range IQ in 5 to 7 bits per complex sample (9.8 Mbit/s at 1.475 MS/s) instead of 16, 32,
    or 64 bits, and removes the need to track digital gain manually as band conditions change.
 2. **Sample-accurate timing, retunes, and drop accounting.** Every IQ block carries a 64-bit sample index, a UTC
