@@ -185,11 +185,11 @@ Ids from 64 up are reserved for lossy representations.
 
 **Wrapper** (byte 46).
 
-| Id | Name | Exact or lossy | Since protocol                |
-|---:|------|----------------|-------------------------------|
-| 0  | none | exact          | 1                             |
-| 1  | zstd | exact          | 2 (id reserved, not yet sent) |
-| 2  | xz   | exact          | 2 (id reserved, not yet sent) |
+| Id | Name | Format                                                   | Exact or lossy | Since protocol                |
+|---:|------|----------------------------------------------------------|----------------|-------------------------------|
+| 0  | none | the coder's output as it is                              | exact          | 1                             |
+| 1  | zstd | one complete zstd frame (RFC 8878) with its content size | exact          | 2 (id reserved, not yet sent) |
+| 2  | xz   | one complete .xz stream with a CRC32 check               | exact          | 2 (id reserved, not yet sent) |
 
 A block with 0 in bytes 45 and 46 is what every server before these bytes had a meaning sends.
 
@@ -204,8 +204,8 @@ makes samples from them (byte 40). It must reject a block with any id it does no
 | 4      | rest | One complete zstd frame (wrapper 1) or one complete .xz stream (wrapper 2) of those L bytes |
 
 A decoder must reject the block if L is 0, if L is more than 2 × count × 7 + count / 128 + 64 (integer division),
-or if decompressing does not give exactly L bytes. The bound holds for every integer coder, and it limits the memory
-a block can make a decoder use. Each block is wrapped on its own.
+or if decompressing does not give exactly L bytes. Nothing follows the frame or the stream. The bound holds for every
+integer coder, and it limits the memory a block can make a decoder use. Each block is wrapped on its own.
 
 **Adding a method** takes a new id in its layer's table, a new name in the lists with which client and server say
 what they can do, and new test vectors. The meaning of an id never changes once it has been sent.

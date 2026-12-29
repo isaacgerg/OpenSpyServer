@@ -501,6 +501,11 @@ A build needs a C++20 compiler, CMake 3.16 or newer, and [libairspyhf](https://g
 Airspy HF+. It works on Linux, macOS and Windows. The libraries of the
 [other radios](#airspy-r2-and-mini-rtl-sdr-sdrplay-rsp-and-adalm-pluto) are not needed for the build.
 
+The zstd and xz wrappers for IQ blocks use the system's libzstd and liblzma, which CMake finds with pkg-config: on
+Debian and Raspberry Pi OS install `pkg-config`, `libzstd-dev` and `liblzma-dev`, on macOS
+`brew install pkg-config zstd xz`. A library that isn't found is left out, so Windows builds without them.
+`-DOSS_WITH_ZSTD=` and `-DOSS_WITH_XZ=` take `AUTO` (the default), `ON` (stop if it is missing) or `OFF`.
+
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j
     ctest --test-dir build        # runs the server against a simulated radio; never touches a real one
