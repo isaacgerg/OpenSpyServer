@@ -479,6 +479,16 @@ TEST(arithIsNotUsedForNumbersItCannotCode)
     }
 }
 
+TEST(packingNamesAndListsOfThem)
+{
+    for (uint8_t id : {oss::CoderRice, oss::CoderArith}) CHECK(oss::coderId(oss::coderName(id)) == id);
+    for (uint8_t id : {oss::WrapNone, oss::WrapZstd, oss::WrapXz}) CHECK(oss::wrapId(oss::wrapName(id)) == id);
+    CHECK(std::string(oss::coderName(oss::CoderArith)) == "arith" && std::string(oss::wrapName(oss::WrapXz)) == "xz");
+    CHECK(!oss::coderId("zstd") && !oss::wrapId("rice") && !oss::coderId(""));
+    CHECK((oss::parseList(" rice, arith ,,\tx ") == std::vector<std::string>{"rice", "arith", "x"}));
+    CHECK(oss::parseList("").empty() && oss::parseList(" , ").empty());
+}
+
 TEST(protocolNegotiationSupportsV1FallbackV2AndRejectsMismatch)
 {
     // v1 client omits proto_max -> pinned to proto=1, caps=0

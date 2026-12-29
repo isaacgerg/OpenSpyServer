@@ -48,7 +48,9 @@ underscores. The value is everything after the first `=` up to the end of the li
 2. The server resolves the negotiated version (`proto=1` if `proto_max` is omitted, otherwise `min(client_max,
    server_max)` and `active_caps = client_caps & server_caps`) and replies with **Info** and then **State**. If the
    client and server version ranges do not overlap, the server sends an error **Notice** and closes the connection.
-3. The client sends **Set** whenever it wants to change something. `streaming=1` starts the samples.
+3. The client sends **Set** whenever it wants to change something. `streaming=1` starts the samples. A client that
+   wants its blocks packed otherwise than with the Rice code alone lists what it can decode and chooses, see
+   [Choosing a packing](#choosing-a-packing).
 4. While streaming, the client receives **Iq** blocks, a **State** before the first block of each new epoch,
    a **Status** every second, and **Dropped** or **Notice** when there is something to report.
 
@@ -60,7 +62,7 @@ underscores. The value is everything after the first `=` up to the end of the li
 | 1   | `0x02` | `CapFft`      | Server-side spectrum stream (reserved)              |
 | 2   | `0x04` | `CapMultiDdc` | Per-client virtual channel ID in `IqHeader` bytes 43..44 |
 | 3   | `0x08` | `CapPing`     | `Ping` (18) / `Pong` (7) keepalive and RTT probe    |
-| 4   | `0x10` | `CapCodecV2`  | Future IQ sub-codec selector in `IqHeader` byte 45  |
+| 4   | `0x10` | `CapCodecV2`  | Iq blocks can be packed in more than one way. Information only: what allows a method is listing it in `iq_coders` or `iq_wraps` |
 
 The first client to connect controls the radio (its State has `control=1`). Other clients receive the same blocks
 but cannot change the radio; if they try, they get a warning Notice. When the controlling client disconnects,
@@ -81,9 +83,40 @@ The server only opens the radio while at least one client is streaming.
 | `lna`       | `1` or `0`: the radio's preamp                                       |
 | `quality`   | `floor:N` or `bits:N`, see below                                     |
 | `coding`    | `auto` (default), `samples` or `transform`, see below                |
+| `iq_coders` | The integer coders this client can decode, comma-separated (also in Hello) |
+| `iq_wraps`  | The wrappers this client can decode, comma-separated (also in Hello) |
+| `iq_coder`  | The integer coder for this client's blocks: `rice` (default) or `arith` |
+| `iq_wrap`   | The wrapper for this client's blocks: `none` (default), `zstd` or `xz` |
+
+The keys that start with `iq_` change only what the sender is sent, so every client may set them, whether or not it
+controls the radio.
 
 A message can carry any number of keys and they are applied together. If one value is invalid the server sends a
 warning Notice for it and still applies the rest.
+
+### Choosing a packing
+
+The server says in Info what it can send (`iq_coders`, `iq_wraps`). The client says what it can decode, with the same
+two keys in its **Hello**, or in any **Set** (a version 1 client, which opens with Set, and a browser client, which has
+Info before it has said anything, do it this way). Then it chooses with `iq_coder` and `iq_wrap`, in that same message
+or a later one. Spaces around the names are ignored, as are names the server does not know.
+
+* Each list a message carries replaces the client's earlier one. A choice that is no longer listed goes back to
+  `rice` or `none`.
+* `rice` and `none` are always acceptable, listed or not.
+* Any other choice is accepted if the server offers it and the client has listed it (in this message or before).
+  Otherwise the server sends a warning Notice, `iq_coder X is not offered by this server or not listed by this client`
+  (or the same with `iq_wrap`), and leaves the setting as it was.
+* When the choice changes, the server sends the client a State. State says what was chosen; a client goes by it, not by
+  what it asked for. A State without `iq_coder` and `iq_wrap` comes from an older server and means `rice` and `none`.
+* **Any block may use any method the client listed**, or `rice` and `none`: the server falls back when a method does
+  not suit a block. A client decodes each block by bytes 45 and 46 of its header. The server never sends a coder or
+  wrapper the client did not list, other than `rice` and `none`.
+* **Lossy representations**, when there are any, will be listed by the client in an `iq_lossy` key. A lossy
+  representation is never sent to a client that didn't list it.
+
+The protocol version stays 2: these are new keys and formerly reserved bytes, and both sides ignore keys they do not
+know.
 
 ### Quality
 
@@ -113,6 +146,7 @@ and Q.
 | `bits`                          | Bits per sample of the radio                                  |
 | `buffer_seconds`                | How many seconds of stream the server will hold for a slow client |
 | `station`, `antenna`, `latitude`, `longitude` | Optional. Whatever the server was started with  |
+| `iq_coders`, `iq_wraps`         | The integer coders and wrappers a client may choose, comma-separated. `rice` and `none` are always among them |
 
 ## State (server to client)
 
@@ -122,6 +156,7 @@ and Q.
 | `stream`        | Changes whenever the sample index restarts from 0 (a rate change)      |
 | `centre_hz`, `rate`, `att_db`, `agc`, `lna`, `quality`, `coding` | The current settings  |
 | `control`       | `1` if this client controls the radio                                  |
+| `iq_coder`, `iq_wrap` | The integer coder and wrapper chosen for this client, see [Choosing a packing](#choosing-a-packing) |
 | `block_samples` | Number of samples per block at this rate                               |
 
 Every change to the radio's settings starts a new epoch. A streaming client always receives the State for an epoch

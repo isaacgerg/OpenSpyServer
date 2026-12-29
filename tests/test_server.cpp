@@ -16,6 +16,7 @@
 #include <thread>
 #include <unistd.h>
 #include <oss/client.h>
+#include <oss/packing.h>
 #include "cityfile.h"
 #include "serverproc.h"
 #include <fstream>
@@ -50,10 +51,11 @@ struct Session {
         case oss::Msg::Dropped: { oss::DropNotice d; if (oss::readDropNotice(m->payload.data(), m->payload.size(), d)) drops.push_back(d); order.push_back("dropped"); break; }
         case oss::Msg::Iq: {
             Block b;
-            if (oss::decodeIq(m->payload.data(), m->payload.size(), b.h, b.x)) { order.push_back("iq " + std::to_string(b.h.epoch)); blocks.push_back(std::move(b)); }
+            if (oss::decodeIq(m->payload.data(), m->payload.size(), b.h, b.x, &oss::systemPacking())) { order.push_back("iq " + std::to_string(b.h.epoch)); blocks.push_back(std::move(b)); }
             else order.push_back("bad iq");
             break;
         }
+        case oss::Msg::Pong: pongs++; break;
         default: break;
         }
         return true;
@@ -75,6 +77,29 @@ struct Session {
         if (!c.send({{"name", "test-v1"}})) return false;
         return until([&] { return !info.empty() && !state.empty(); }, 3);
     }
+    /// The same with a Hello, as a version 2 client.
+    bool hello(uint16_t port, const oss::Fields& more)
+    {
+        if (!c.connect("127.0.0.1", port)) return false;
+        oss::Fields all{{"name", "test-v2"}, {"proto_min", "1"}, {"proto_max", "2"},
+                        {"caps", oss::formatHexCaps(oss::CapTlv | oss::CapPing | oss::CapCodecV2)}};
+        all.insert(all.end(), more.begin(), more.end());
+        if (!c.hello(all)) return false;
+        return until([&] { return !info.empty() && !state.empty(); }, 3);
+    }
+    /// Sends the settings and waits until the answer to them has come (a Pong follows it).
+    bool set(const oss::Fields& settings)
+    {
+        if (!c.send(settings) || !c.ping()) return false;
+        const auto end = steady_clock::now() + seconds(3);
+        while (steady_clock::now() < end) {
+            const size_t before = pongs;
+            step(0.2);
+            if (pongs != before) return true;
+        }
+        return false;
+    }
+    size_t pongs = 0;
     bool start(const oss::Fields& settings)
     {
         oss::Fields all{{"streaming", "1"}};
@@ -1225,4 +1250,119 @@ TEST(theLogIsKeptInAFileWithDatesAndGoesOnAfterARestart)
     std::remove(path.c_str());
     rmdir((std::string(folder) + "/deeper").c_str());
     rmdir(folder);
+}
+
+// ---- how Iq blocks are packed: what is on offer, what a client chooses -------------------------------------------
+
+/// The one warning Notice since there were `before` of them says this.
+static bool warned(const Session& s, size_t before, const std::string& text)
+{
+    return s.notices.size() == before + 1 && Session::get(s.notices.back(), "level") == "warning" && Session::get(s.notices.back(), "text") == text;
+}
+static std::string packing(const Session& s) { return Session::get(s.state, "iq_coder") + "+" + Session::get(s.state, "iq_wrap"); }
+
+TEST(infoListsThePackingsOnOffer)
+{
+    {
+        ServerProcess server;
+        Session s;
+        CHECK(s.open(server.port()));
+        CHECK(Session::get(s.info, "iq_coders") == "rice,arith");
+        std::string wraps = "none";
+        for (const auto& w : oss::systemPacking().wrappers) wraps += std::string(",") + w.name;
+        CHECK(Session::get(s.info, "iq_wraps") == wraps);
+    }
+#ifdef OSS_HAVE_XZ
+    {
+        ServerProcess server({"--iq-wraps", "none,xz"});
+        Session s;
+        CHECK(s.open(server.port()));
+        CHECK(Session::get(s.info, "iq_wraps") == "none,xz");
+    }
+#endif
+    {
+        ServerProcess server({"--iq-coders", "arith", "--iq-wraps", ""});      // rice and none are always there
+        Session s;
+        CHECK(s.open(server.port()));
+        CHECK(Session::get(s.info, "iq_coders") == "rice,arith" && Session::get(s.info, "iq_wraps") == "none");
+    }
+}
+
+TEST(aPackingTheServerDoesNotHaveStopsItAtStart)
+{
+    for (const char* option : {"--iq-coders", "--iq-wraps"}) {
+        ServerProcess server({option, std::string(option) == "--iq-coders" ? "rice,bogus" : "none,bogus"});
+        CHECK(server.port() == 0);
+        CHECK(server.log().find(std::string(option) + ": bogus") != std::string::npos);
+    }
+}
+
+TEST(aClientThatAsksForNothingGetsTodaysBlocks)
+{
+    ServerProcess server;
+    Session s;
+    CHECK(s.c.connect("127.0.0.1", server.port()));
+    CHECK(s.c.send({{"name", "old"}, {"streaming", "1"}}));
+    CHECK(s.until([&] { return s.blocks.size() >= 20; }, 6));
+    CHECK(packing(s) == "rice+none");
+    CHECK(s.notices.empty());
+    for (const Block& b : s.blocks) CHECK(b.h.coder == oss::CoderRice && b.h.wrap == oss::WrapNone);
+}
+
+#ifdef OSS_HAVE_ZSTD
+TEST(aClientGetsThePackingItChose)
+{
+    ServerProcess server;
+    Session s;
+    CHECK(s.hello(server.port(), {{"iq_coders", "rice,arith"}, {"iq_wraps", "none,zstd"}}));
+    uint64_t caps = 0;
+    CHECK(oss::parseHexCaps(Session::get(s.info, "caps"), caps) && (caps & oss::CapCodecV2));
+    CHECK(packing(s) == "rice+none");                              // listing is not choosing
+    CHECK(s.set({{"iq_coder", "arith"}, {"iq_wrap", "zstd"}}));
+    CHECK(packing(s) == "arith+zstd");
+    CHECK(s.notices.empty());
+    CHECK(s.start({}));
+    CHECK(s.until([&] { return s.blocks.size() >= 20; }, 6));
+    for (const Block& b : s.blocks) CHECK(b.h.coder <= oss::CoderArith && b.h.wrap <= oss::WrapZstd);
+    // needs Task 5: at least one block with coder == CoderArith
+    CHECK(std::find(s.order.begin(), s.order.end(), "bad iq") == s.order.end());
+}
+
+TEST(aChoiceNoLongerListedGoesBackToRiceAndNone)
+{
+    ServerProcess server;
+    Session s;
+    CHECK(s.hello(server.port(), {{"iq_coders", "rice, arith"}, {"iq_wraps", "zstd"}, {"iq_coder", "arith"}, {"iq_wrap", "zstd"}}));
+    CHECK(s.set({}));
+    CHECK(packing(s) == "arith+zstd");                             // chosen in the Hello itself
+    CHECK(s.set({{"iq_wraps", "none"}}));
+    CHECK(packing(s) == "arith+none");                             // each layer on its own
+    CHECK(s.set({{"iq_coders", ""}}));
+    CHECK(packing(s) == "rice+none");
+    CHECK(s.notices.empty());
+    CHECK(s.set({{"iq_coder", "rice"}, {"iq_wrap", "none"}}));     // acceptable without being listed
+    CHECK(s.notices.empty());
+}
+#endif
+
+TEST(aPackingNotListedOrNotOfferedIsRefused)
+{
+    {
+        ServerProcess server;
+        Session s;
+        CHECK(s.hello(server.port(), {{"iq_coders", "rice"}}));
+        const size_t states = s.states.size();
+        CHECK(s.set({{"iq_coder", "arith"}}));
+        CHECK(warned(s, 0, "iq_coder arith is not offered by this server or not listed by this client"));
+        CHECK(s.states.size() == states && packing(s) == "rice+none");
+    }
+    {
+        ServerProcess server({"--iq-wraps", "none"});
+        Session s;
+        CHECK(s.hello(server.port(), {{"iq_wraps", "none,zstd"}}));
+        const size_t states = s.states.size();
+        CHECK(s.set({{"iq_wrap", "zstd"}}));
+        CHECK(warned(s, 0, "iq_wrap zstd is not offered by this server or not listed by this client"));
+        CHECK(s.states.size() == states && packing(s) == "rice+none");
+    }
 }

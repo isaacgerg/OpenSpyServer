@@ -4,6 +4,7 @@
 // other message. docs/PROTOCOL.md is the specification and this is the reference implementation.
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -35,7 +36,7 @@ enum Cap : uint64_t {
     CapFft      = 1ull << 1, ///< server-side spectrum stream
     CapMultiDdc = 1ull << 2, ///< per-client independent virtual channel (channelId)
     CapPing     = 1ull << 3, ///< explicit RTT/keepalive probe
-    CapCodecV2  = 1ull << 4, ///< future IQ compression codecs
+    CapCodecV2  = 1ull << 4, ///< Iq blocks can be packed in more than one way (information only: iq_coders, iq_wraps)
 };
 
 constexpr uint8_t MsgFlagHasTlv = 0x01;
@@ -91,6 +92,13 @@ bool parseHexCaps(std::string_view text, uint64_t& out);
 // samples), the integer coder (IqHeader::coder) and the wrapper around the coder's output (IqHeader::wrap).
 constexpr uint8_t CoderRice = 0, CoderArith = 1;
 constexpr uint8_t WrapNone = 0, WrapZstd = 1, WrapXz = 2;
+/// The names of the coders and wrappers in text messages. "unknown" and nothing for an id or name there is none for.
+const char* coderName(uint8_t id);
+const char* wrapName(uint8_t id);
+std::optional<uint8_t> coderId(std::string_view name);
+std::optional<uint8_t> wrapId(std::string_view name);
+/// The items of a comma-separated list, without the space around them; empty ones are left out.
+std::vector<std::string> parseList(std::string_view text);
 constexpr uint8_t CodecRice = 1;            ///< samples rounded to the step, then Rice coded
 constexpr uint8_t CodecTransformRice = 2;   ///< the block's DFT rounded to the step, then Rice coded
 /// A block is transformed in consecutive pieces of 2^transformLog2 samples (see IqHeader).

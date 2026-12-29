@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <thread>
 
+#include <oss/packing.h>
 #include <oss/protocol.h>
 #include "announcer.h"
 #include "budget.h"
@@ -67,7 +68,7 @@ constexpr int MaxWaitingPerAddress = 8;        //     and from one outside addre
 constexpr size_t MaxReplyBytes = 2u << 20;     // answers waiting for a client that does not read them
 constexpr double FloodWaitSec = 10;             // before an outside address that flooded the server may connect again
 constexpr double CommandsPerSec = 200, CommandBurst = 400;     // far more than a program sends while its user drags the tuning
-constexpr uint64_t ServerCaps = CapTlv | CapPing;
+constexpr uint64_t ServerCaps = CapTlv | CapPing | CapCodecV2;
 
 volatile std::sig_atomic_t quitRequested = 0;
 void onSignal(int) { quitRequested = 1; }
@@ -124,6 +125,21 @@ std::string plainText(std::string s)
     return s;
 }
 
+bool contains(const std::vector<std::string>& list, const std::string& item) { return std::find(list.begin(), list.end(), item) != list.end(); }
+std::string joined(const std::vector<std::string>& list)
+{
+    std::string text;
+    for (const auto& item : list) text += (text.empty() ? "" : ",") + item;
+    return text;
+}
+/// The wrappers there are to offer: none, and those this build has.
+std::vector<std::string> builtWraps()
+{
+    std::vector<std::string> names = {"none"};
+    for (const auto& w : systemPacking().wrappers) names.push_back(w.name);
+    return names;
+}
+
 const char* codingName(Coding c) { return c == Coding::Samples ? "samples" : c == Coding::Transform ? "transform" : "auto"; }
 
 struct Options {
@@ -152,6 +168,8 @@ struct Options {
     std::vector<std::string> trustedProxies;  // whose X-Forwarded-For names the browser client behind it
     std::vector<std::string> wsOrigins;       // the web sites whose pages may open /ws; none: any
     double idleSeconds = 120;           // a client from outside that listens to nothing for so long is closed; 0: never
+    std::vector<std::string> offerCoders = {"rice", "arith"}, offerWraps = builtWraps();   // the packings a client may choose
+    int zstdLevel = 3, xzPreset = 1;
 };
 
 /// How the radio is set. Every change of it starts a new epoch.
@@ -279,6 +297,8 @@ struct Conn {
     uint64_t ossCaps = 0;
     bool haveEpoch = false;
     uint32_t epochSent = 0;          // the epoch of the last State it was sent
+    std::vector<std::string> iqCoders, iqWraps;       // the packings it says it can decode
+    uint8_t coder = CoderRice, wrap = WrapNone;       // the one it chose
 
     // SpyServer session state
     spy::SessionState spy;
@@ -368,6 +388,7 @@ private:
     void broadcastSpyClientSync();
     void broadcastControlChange();
     void handleSet(Conn& c, const Fields& f);
+    void handlePacking(Conn& c, const Fields& f);
     bool applySettingsMap(const std::map<std::string, std::string>& kv, std::string& error);
     void loadConfig();
     bool saveConfig();
@@ -729,7 +750,8 @@ void Server::sendInfo(Conn& c)
                 {"proto_min", std::to_string(ProtocolVersionMin)},
                 {"proto_max", std::to_string(ProtocolVersionMax)},
                 {"caps", formatHexCaps(c.ossCaps)},
-                {"server", std::string("OpenSpyServer ") + Version}};
+                {"server", std::string("OpenSpyServer ") + Version},
+                {"iq_coders", joined(opt_.offerCoders)}, {"iq_wraps", joined(opt_.offerWraps)}};
     if (infoKnown_) {
         std::string rates, att;
         for (uint32_t r : info_.rates) rates += (rates.empty() ? "" : ",") + std::to_string(r);
@@ -759,6 +781,7 @@ void Server::sendState(Conn& c, uint32_t epoch)
                                      {"att_db", numberText(t.attDb)}, {"agc", t.agc ? "1" : "0"}, {"lna", t.lna ? "1" : "0"},
                                      {"quality", toString(pipeline_->quality())}, {"coding", codingName(pipeline_->coding())},
                                      {"control", canControl(c) ? "1" : "0"},
+                                     {"iq_coder", coderName(c.coder)}, {"iq_wrap", wrapName(c.wrap)},
                                      {"block_samples", std::to_string(blockSamplesFor(t.rate))}}));
     c.haveEpoch = true;
     c.epochSent = epoch;
@@ -2363,9 +2386,39 @@ uint32_t Server::newEpoch()
     return currentEpoch_;
 }
 
+/// What a Hello or Set says about how this client's Iq blocks are packed.
+void Server::handlePacking(Conn& c, const Fields& f)
+{
+    const uint8_t coderWas = c.coder, wrapWas = c.wrap;
+    // Only names that mean something are kept, each once, so a long list takes no memory.
+    auto listed = [&](const char* key, std::vector<std::string>& list, auto idOf) {
+        const std::string* v = find(f, key);
+        if (!v) return;
+        list.clear();
+        for (auto& name : parseList(*v)) if (idOf(name) && !contains(list, name)) list.push_back(std::move(name));
+    };
+    listed("iq_coders", c.iqCoders, coderId);
+    listed("iq_wraps", c.iqWraps, wrapId);
+    if (c.coder != CoderRice && !contains(c.iqCoders, coderName(c.coder))) c.coder = CoderRice;
+    if (c.wrap != WrapNone && !contains(c.iqWraps, wrapName(c.wrap))) c.wrap = WrapNone;
+
+    auto choose = [&](const char* key, uint8_t& choice, auto idOf, uint8_t always, const std::vector<std::string>& offered, const std::vector<std::string>& list) {
+        const std::string* v = find(f, key);
+        if (!v) return;
+        const auto id = idOf(*v);
+        if (id && (*id == always || (contains(offered, *v) && contains(list, *v)))) choice = *id;
+        else notice(c, "warning", std::string(key) + " " + *v + " is not offered by this server or not listed by this client");
+    };
+    choose("iq_coder", c.coder, coderId, CoderRice, opt_.offerCoders, c.iqCoders);
+    choose("iq_wrap", c.wrap, wrapId, WrapNone, opt_.offerWraps, c.iqWraps);
+    if (c.coder != coderWas || c.wrap != wrapWas) sendStateNow(c);
+}
+
 void Server::handleSet(Conn& c, const Fields& f)
 {
     if (auto* v = find(f, "name")) { c.name = plainText(v->substr(0, 64)); budget_.seen(c.address(), c.name, !c.home, std::time(nullptr)); visit(c, Visitors::Kind::Client, c.name); logLine("info", "client %s is '%s'", c.peer.c_str(), c.name.c_str()); }
+
+    handlePacking(c, f);      // before the question of control: it changes only what this client is sent
 
     Tuning t = wantedTuning(c);
     Quality q = wantedQuality(c);
@@ -2905,6 +2958,11 @@ void usage()
         "  --ws-allow-origin ORIGIN  only pages of this site (such as https://example.org) may connect at /ws (may be\n"
         "                       repeated; default: any)\n"
         "  --idle-seconds S     close clients from outside that listen to nothing for so long (default 120; 0 = never)\n"
+        "  --iq-coders LIST     the integer coders a client may choose for its blocks (default rice,arith; rice is\n"
+        "                       always among them)\n"
+        "  --iq-wraps LIST      the wrappers a client may choose (default %s; none is always among them)\n"
+        "  --zstd-level N       how hard zstd compresses (default 3)\n"
+        "  --xz-preset N        how hard xz compresses, 0 to 6 (default 1); a value above 6 is treated as 6\n"
         "  --log PATH           where the log is kept as well (default: the system's place for logs; none = no file)\n"
         "  --config PATH        load/save Web UI settings across restarts\n"
         "  --station TEXT  --antenna TEXT  --latitude DEG  --longitude DEG    station details passed on to clients\n"
@@ -2914,7 +2972,7 @@ void usage()
         "  --directory HOST:PORT  --directory-seconds S    where and how often the listing is sent, when it is on\n"
         "                       (default directory.api.airspy.com:8080, 15); it is turned on in the web page\n"
         "  --version  --help\n",
-        Version, DefaultPort);
+        Version, DefaultPort, joined(builtWraps()).c_str());
 }
 
 } // namespace
@@ -2950,6 +3008,21 @@ int main(int argc, char** argv)
         else if (a == "--ws-allow-origin") o.wsOrigins.push_back(value());
         else if (a == "--idle-seconds") o.idleSeconds = std::atof(value().c_str());
         else if (a == "--config") o.configPath = value();
+        else if (a == "--iq-coders" || a == "--iq-wraps") {
+            const bool coders = a == "--iq-coders";
+            const std::vector<std::string> built = coders ? Options().offerCoders : builtWraps();
+            std::vector<std::string>& offer = coders ? o.offerCoders : o.offerWraps;
+            offer = {built.front()};      // rice, or none: a client may always have it
+            for (const auto& name : parseList(value())) {
+                if (!contains(built, name)) {
+                    std::fprintf(stderr, "%s: %s is not one this server has (%s)\n", a.c_str(), name.c_str(), joined(built).c_str());
+                    return 2;
+                }
+                if (!contains(offer, name)) offer.push_back(name);
+            }
+        }
+        else if (a == "--zstd-level") o.zstdLevel = std::atoi(value().c_str());
+        else if (a == "--xz-preset") o.xzPreset = std::atoi(value().c_str());
         else if (a == "--log") { logPath = value(); logGiven = true; }
         else if (a == "--locations") o.locationsPath = value();
         else if (a == "--outside") o.outside.push_back(value());
@@ -2994,5 +3067,6 @@ int main(int argc, char** argv)
         if (logFile.open(logPath, error)) logLine("info", "OpenSpyServer %s starts; this log is also kept in %s", Version, logPath.c_str());
         else logLine("warning", "the log cannot be kept in %s: %s", logPath.c_str(), error.c_str());
     }
+    setPackingLevels(o.zstdLevel, o.xzPreset);
     return Server(o).run();
 }

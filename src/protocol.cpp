@@ -139,6 +139,35 @@ const std::string* find(const Fields& f, std::string_view key)
     return nullptr;
 }
 
+namespace {
+constexpr const char* CoderNames[] = {"rice", "arith"};          // by id
+constexpr const char* WrapNames[] = {"none", "zstd", "xz"};
+template <size_t N> std::optional<uint8_t> idOf(const char* const (&names)[N], std::string_view name)
+{
+    for (size_t i = 0; i < N; i++) if (name == names[i]) return uint8_t(i);
+    return std::nullopt;
+}
+}
+
+const char* coderName(uint8_t id) { return id < std::size(CoderNames) ? CoderNames[id] : "unknown"; }
+const char* wrapName(uint8_t id) { return id < std::size(WrapNames) ? WrapNames[id] : "unknown"; }
+std::optional<uint8_t> coderId(std::string_view name) { return idOf(CoderNames, name); }
+std::optional<uint8_t> wrapId(std::string_view name) { return idOf(WrapNames, name); }
+
+std::vector<std::string> parseList(std::string_view text)
+{
+    std::vector<std::string> items;
+    while (!text.empty()) {
+        const size_t comma = text.find(',');
+        std::string_view item = text.substr(0, comma);
+        text = comma == std::string_view::npos ? std::string_view{} : text.substr(comma + 1);
+        const size_t first = item.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos) continue;
+        items.emplace_back(item.substr(first, item.find_last_not_of(" \t\r\n") - first + 1));
+    }
+    return items;
+}
+
 std::vector<uint8_t> textMessage(Msg type, const Fields& f)
 {
     const std::string s = encodeFields(f);

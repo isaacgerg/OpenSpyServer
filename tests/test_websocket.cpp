@@ -294,3 +294,24 @@ TEST(websocketBehindATrustedProxyIsTheBrowsersAddressAndWorksOnTheSdrPort)
     std::filesystem::remove_all(dir);
 }
 
+TEST(aListenOnlyBrowserClientChoosesItsOwnPacking)
+{
+    ServerProcess server;
+    switchOn(server.port());
+    WsClient c(server.port());
+    std::string m;
+    CHECK(c.next(m) == 2 && ossType(m) == 1);
+    CHECK(m.find("\niq_coders=rice,arith\n") != std::string::npos);
+    c.sendFrame(2, ossMessage(16, "iq_coders=rice,arith\niq_coder=arith\n"));
+    c.sendFrame(2, ossMessage(18, "done"));                    // a Ping: its Pong follows the answer to the Set
+    bool chosen = false, listenOnly = false, pong = false;
+    while (!pong && c.next(m, 2) == 2) {
+        CHECK(ossType(m) != 5);                                // no warning about changing the radio
+        if (ossType(m) == 2) {
+            listenOnly = m.find("\ncontrol=0\n") != std::string::npos;
+            chosen = m.find("\niq_coder=arith\n") != std::string::npos;
+        }
+        pong = ossType(m) == 7;
+    }
+    CHECK(pong && listenOnly && chosen);
+}
