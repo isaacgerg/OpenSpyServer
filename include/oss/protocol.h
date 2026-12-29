@@ -157,6 +157,11 @@ QuantisedBlock quantiseIq(const IqHeader& h, const cfloat* x, Coding coding = Co
 /// Rice; a wrapper that isn't in packing, or doesn't make the payload smaller, is left out. The header says what was used.
 std::vector<uint8_t> packIq(const QuantisedBlock& q, uint8_t coder = CoderRice, uint8_t wrap = WrapNone,
                             const Packing* packing = nullptr);
+namespace detail {
+/// packIq with the most bytes the arithmetic coder may produce given by the caller. It exists for tests: no known input
+/// reaches maxCoderBytes, so the fallback to Rice can only be run with a lower limit.
+std::vector<uint8_t> packIqLimited(const QuantisedBlock& q, uint8_t coder, uint8_t wrap, const Packing* packing, size_t coderLimit);
+}
 /// packIq(quantiseIq(h, x, coding)): Rice, no wrapper.
 std::vector<uint8_t> encodeIq(const IqHeader& h, const cfloat* x, Coding coding = Coding::Auto);
 

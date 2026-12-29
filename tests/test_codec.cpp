@@ -5,7 +5,6 @@
 #include <random>
 #include <oss/arith.h>
 #include <oss/codec.h>
-#include <oss/protocol.h>
 
 using oss::cfloat;
 
@@ -197,6 +196,7 @@ TEST(arithNeverReadsOutsideItsInput)
         CHECK_MSG(!oss::arithDecode(part.data(), part.size(), back.data(), back.size(), 11), "cut at %zu of %zu", cut, code.size());
     }
     std::mt19937 g(17);
+    // corrupted data may well decode to other numbers: this only checks that nothing crashes or reads outside (ASan)
     for (int trial = 0; trial < 2000; trial++) {
         auto bad = code;
         bad[g() % bad.size()] ^= uint8_t(1 + g() % 255);
@@ -221,46 +221,4 @@ TEST(arithBeatsRiceOnNoise)
         CHECK_MSG(double(bytes) < 0.99 * double(rice.size()), "%zu bytes against Rice's %zu", bytes, rice.size());
         CHECK_MSG(bits < 3.25, "%.3f bits a value", bits);
     }
-}
-
-static bool packsAsArith(const oss::QuantisedBlock& q, uint8_t expectCoder)
-{
-    const auto m = oss::packIq(q, oss::CoderArith);
-    if (m.size() <= oss::MsgHeaderSize + oss::IqHeaderSize || m[oss::MsgHeaderSize + 45] != expectCoder) return false;
-    oss::IqHeader h;
-    std::vector<int32_t> ints;
-    return oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, h, ints)
-        && h.coder == expectCoder && ints == q.ints;
-}
-
-TEST(arithBlocksDecodeThroughDecodeIq)
-{
-    std::mt19937 g(18);
-    std::normal_distribution<float> d(0, 0.01f);
-    std::vector<cfloat> x(4096);
-    for (auto& s : x) s = {d(g), d(g)};
-    oss::IqHeader h; h.count = 4096; h.step = 0.004f;
-    for (auto coding : {oss::Coding::Samples, oss::Coding::Transform}) {
-        const auto q = oss::quantiseIq(h, x.data(), coding);
-        CHECK(packsAsArith(q, oss::CoderArith));
-        // byte 42 means nothing in a samples block: the neighbours must not depend on it
-        if (coding == oss::Coding::Samples) {
-            auto m = oss::packIq(q, oss::CoderArith);
-            m[oss::MsgHeaderSize + 42] = 11;
-            oss::IqHeader back;
-            std::vector<int32_t> ints;
-            CHECK(oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, back, ints) && ints == q.ints);
-        }
-    }
-}
-
-TEST(arithFallsBackToRiceWhenItWouldBeTooBig)
-{
-    oss::QuantisedBlock q;
-    q.header.count = 4096; q.header.step = 0.01f;
-    q.ints.resize(8192);
-    for (size_t i = 0; i < q.ints.size(); i++) q.ints[i] = i % 2 ? -oss::MaxQuantised : oss::MaxQuantised;
-    std::vector<uint8_t> code;
-    oss::arithEncode(q.ints.data(), q.ints.size(), 0, code);
-    CHECK(packsAsArith(q, code.size() <= oss::maxCoderBytes(q.header.count) ? oss::CoderArith : oss::CoderRice));
 }

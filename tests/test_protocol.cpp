@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <oss/arith.h>
 #include <oss/protocol.h>
 
 using oss::cfloat;
@@ -414,6 +415,69 @@ TEST(packingFallsBackWhenItCannotHelp)
     CHECK(oss::packIq(q, oss::CoderRice, oss::WrapZstd, &packing) == plain);          // it would be bigger
 }
 
+
+// packs q asking for the arithmetic coder, and says whether the block names expectCoder and gives back q's numbers
+static bool packsAsArith(const oss::QuantisedBlock& q, uint8_t expectCoder)
+{
+    const auto m = oss::packIq(q, oss::CoderArith);
+    if (m.size() <= oss::MsgHeaderSize + oss::IqHeaderSize || m[oss::MsgHeaderSize + 45] != expectCoder) return false;
+    oss::IqHeader h;
+    std::vector<int32_t> ints;
+    return oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, h, ints)
+        && h.coder == expectCoder && ints == q.ints;
+}
+
+TEST(arithBlocksDecodeThroughDecodeIq)
+{
+    const auto x = noiseBlock(4096, 0.01f, 18);
+    oss::IqHeader h; h.count = 4096; h.step = 0.004f;
+    for (auto coding : {oss::Coding::Samples, oss::Coding::Transform}) {
+        const auto q = oss::quantiseIq(h, x.data(), coding);
+        CHECK(packsAsArith(q, oss::CoderArith));
+        // byte 42 means nothing in a samples block: the neighbours must not depend on it
+        if (coding == oss::Coding::Samples) {
+            auto m = oss::packIq(q, oss::CoderArith);
+            m[oss::MsgHeaderSize + 42] = 11;
+            oss::IqHeader back;
+            std::vector<int32_t> ints;
+            CHECK(oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, back, ints) && ints == q.ints);
+        }
+    }
+}
+
+TEST(arithFallsBackToRiceWhenItWouldBeTooBig)
+{
+    // no known input reaches maxCoderBytes, so the limit is lowered to just under what this block takes
+    const auto x = noiseBlock(1024, 0.01f, 19);
+    oss::IqHeader h; h.count = 1024; h.step = 0.001f;
+    const auto q = oss::quantiseIq(h, x.data(), oss::Coding::Samples);
+    std::vector<uint8_t> code;
+    oss::arithEncode(q.ints.data(), q.ints.size(), 0, code);
+    const auto fits = oss::detail::packIqLimited(q, oss::CoderArith, oss::WrapNone, nullptr, code.size());
+    CHECK(fits == oss::packIq(q, oss::CoderArith) && fits[oss::MsgHeaderSize + 45] == oss::CoderArith);
+    const auto m = oss::detail::packIqLimited(q, oss::CoderArith, oss::WrapNone, nullptr, code.size() - 1);
+    CHECK(m[oss::MsgHeaderSize + 45] == oss::CoderRice);
+    CHECK(m == oss::packIq(q, oss::CoderRice));
+    oss::IqHeader back;
+    std::vector<int32_t> ints;
+    CHECK(oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, back, ints) && ints == q.ints);
+}
+
+TEST(arithIsNotUsedForNumbersItCannotCode)
+{
+    for (int32_t v : {oss::MaxQuantised + 5, -oss::MaxQuantised - 5, INT32_MIN}) {
+        oss::QuantisedBlock q;
+        q.header.count = 16; q.header.step = 0.01f;
+        q.ints.assign(32, 3);
+        q.ints[17] = v;
+        const auto m = oss::packIq(q, oss::CoderArith);
+        oss::IqHeader h;
+        std::vector<int32_t> ints, clamped = q.ints;
+        clamped[17] = std::clamp(v, -oss::MaxQuantised, oss::MaxQuantised);      // as Rice sends it
+        CHECK_MSG(m[oss::MsgHeaderSize + 45] == oss::CoderRice, "%d", v);
+        CHECK_MSG(oss::decodeIqInts(m.data() + oss::MsgHeaderSize, m.size() - oss::MsgHeaderSize, h, ints) && ints == clamped, "%d", v);
+    }
+}
 
 TEST(protocolNegotiationSupportsV1FallbackV2AndRejectsMismatch)
 {

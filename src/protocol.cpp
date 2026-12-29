@@ -330,15 +330,22 @@ QuantisedBlock quantiseIq(const IqHeader& h, const cfloat* x, Coding coding)
 
 std::vector<uint8_t> packIq(const QuantisedBlock& q, uint8_t coder, uint8_t wrap, const Packing* packing)
 {
+    return detail::packIqLimited(q, coder, wrap, packing, maxCoderBytes(q.header.count));
+}
+
+std::vector<uint8_t> detail::packIqLimited(const QuantisedBlock& q, uint8_t coder, uint8_t wrap, const Packing* packing, size_t coderLimit)
+{
     constexpr size_t at = MsgHeaderSize + IqHeaderSize;
     IqHeader h = q.header;
     h.coder = CoderRice;
     h.wrap = WrapNone;
     std::vector<uint8_t> m(at);
     m.reserve(at + size_t(h.count) * 2);
-    if (coder == CoderArith) {
+    // the arithmetic coder cannot code larger numbers (quantiseIq makes none); Rice clamps them, so the block still decodes
+    const bool arithCanCode = std::all_of(q.ints.begin(), q.ints.end(), [](int32_t v) { return v >= -MaxQuantised && v <= MaxQuantised; });
+    if (coder == CoderArith && arithCanCode) {
         arithEncode(q.ints.data(), q.ints.size(), pieceLog2Of(h), m);
-        if (m.size() - at <= maxCoderBytes(h.count)) h.coder = CoderArith;
+        if (m.size() - at <= coderLimit) h.coder = CoderArith;
         else m.resize(at);
     }
     if (h.coder == CoderRice) riceEncode(q.ints.data(), q.ints.size(), m);
