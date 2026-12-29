@@ -1381,6 +1381,19 @@ TEST(aPackingNotListedOrNotOfferedIsRefused)
     }
 }
 
+TEST(aChosenNameMayHaveSpacesAndALongOneIsCutShortInTheWarning)
+{
+    ServerProcess server;
+    Session s;
+    CHECK(s.hello(server.port(), {{"iq_coders", "arith"}}));
+    CHECK(s.set({{"iq_coder", " arith "}, {"iq_wrap", " none "}}));
+    CHECK(packing(s) == "arith+none");
+    CHECK(s.notices.empty());
+    CHECK(s.set({{"iq_coder", "\x01" + std::string(1000, 'x')}}));
+    CHECK(warned(s, 0, "iq_coder ?" + std::string(63, 'x') + " is not offered by this server or not listed by this client"));
+    CHECK(packing(s) == "arith+none");
+}
+
 #ifdef OSS_HAVE_XZ
 TEST(twoClientsWithDifferentPackingsGetTheSameSamples)
 {

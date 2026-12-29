@@ -235,8 +235,10 @@ OpenSpyServer clients, SpyServer clients (such as SDR#), and HTTP requests for t
     ./oss-cli HOST --rate 768000 --centre 7200000 --seconds 30
 
 `oss-cli` prints what the server and radio are, then a summary: Mbit/s, bits per sample, gaps, samples lost by the
-radio, samples dropped on the way, and the longest pause in the stream. The option `--out band.cf32` saves the
-samples.
+radio, samples dropped on the way, and the longest pause in the stream, with `packing=` (the coder and wrapper the
+server confirmed) and `decode_ms=` (the average time to decode a block). The options `--coder rice|arith` and
+`--wrap none|zstd|xz` choose how the server packs the blocks (default `rice` and `none`), and `--out band.cf32` saves
+the samples.
 
 ### Using the local shim (`oss-bridge`)
 
@@ -325,8 +327,9 @@ on a different `--port`.
     --iq-coders LIST     the integer coders a client may choose for its blocks (default rice,arith; rice is
                          always among them)
     --iq-wraps LIST      the wrappers a client may choose (default: none, and zstd if the build has it; none is
-                         always among them). xz is off by default because it costs about 3-4 ms per block on a
-                         desktop and much more on a Pi; turn it on with --iq-wraps none,zstd,xz
+                         always among them). xz is off by default because it takes several milliseconds per
+                         block on a desktop and can exceed the block's own duration; turn it on with
+                         --iq-wraps none,zstd,xz
     --zstd-level N       how hard zstd compresses (default 3)
     --xz-preset N        how hard xz compresses, 0 to 6 (default 1); a value above 6 is treated as 6
     --config PATH        save and reload web UI settings, bans, the day's usage (PATH.usage), the
@@ -522,10 +525,13 @@ attacks on the server from outside, such as floods of commands and damaged messa
 
 ## Writing a client
 
-A client needs four files: `include/oss/codec.h`, `include/oss/protocol.h`, `src/codec.cpp` and `src/protocol.cpp`.
-They depend only on the C++ standard library and build anywhere. `tools/oss-cli.cpp` is a complete client in one
-file, and [docs/PROTOCOL.md](docs/PROTOCOL.md) has the byte-level description for a client written in another
-language.
+A client needs six files: `include/oss/codec.h`, `include/oss/protocol.h`, `include/oss/arith.h`, `src/codec.cpp`,
+`src/protocol.cpp` and `src/arith.cpp`. They depend only on the C++ standard library and build anywhere. To decode
+blocks wrapped in zstd or xz, it also needs either `include/oss/packing.h` and `src/packing.cpp`, built with
+`OSS_HAVE_ZSTD` or `OSS_HAVE_XZ` defined and linked with libzstd or liblzma, or its own `Wrapper` (see
+`protocol.h`). `tools/oss-cli.cpp` is an example client; it also uses the packing files and the `oss::Client`
+connection class (`include/oss/client.h`, `src/client.cpp` and `src/platform.cpp`).
+[docs/PROTOCOL.md](docs/PROTOCOL.md) has the byte-level description for a client written in another language.
 
 ## Notes
 

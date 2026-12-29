@@ -109,6 +109,7 @@ or a later one. Spaces around the names are ignored, as are names the server doe
   (or the same with `iq_wrap`), and leaves the setting as it was.
 * When the choice changes, the server sends the client a State. State says what was chosen; a client goes by it, not by
   what it asked for. A State without `iq_coder` and `iq_wrap` comes from an older server and means `rice` and `none`.
+* Blocks already queued before a Set or Hello that changes the lists may still use the earlier choice.
 * **Any block may use any method the client listed**, or `rice` and `none`: the server falls back when a method does
   not suit a block. A client decodes each block by bytes 45 and 46 of its header. The server never sends a coder or
   wrapper the client did not list, other than `rice` and `none`.
@@ -146,7 +147,7 @@ and Q.
 | `bits`                          | Bits per sample of the radio                                  |
 | `buffer_seconds`                | How many seconds of stream the server will hold for a slow client |
 | `station`, `antenna`, `latitude`, `longitude` | Optional. Whatever the server was started with  |
-| `iq_coders`, `iq_wraps`         | The integer coders and wrappers a client may choose, comma-separated. `rice` and `none` are always among them. OpenSpyServer offers `xz` only when its operator asks for it (`--iq-wraps none,zstd,xz`): it is off by default because it costs about 3-4 ms per block on a desktop and much more on a Pi |
+| `iq_coders`, `iq_wraps`         | The integer coders and wrappers a client may choose, comma-separated. `rice` and `none` are always among them. OpenSpyServer offers `xz` only when its operator asks for it (`--iq-wraps none,zstd,xz`): it is off by default because it takes several milliseconds per block on a desktop and can exceed the block's own duration |
 
 ## State (server to client)
 

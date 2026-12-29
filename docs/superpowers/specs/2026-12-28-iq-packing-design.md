@@ -1,6 +1,6 @@
 # OpenShannon IQ packing: more than one way to code a block
 
-Date: 2026-12-28. Status: draft, waiting for approval.
+Date: 2026-12-28. Status: approved and implemented.
 
 ## Intent
 
@@ -130,11 +130,11 @@ probability starts at its initial value at the start of the block.
   block that would exceed it, which can't happen for real data but bounds the decoder. *(Builder's call.)*
 
 Target: on the 40 m capture taken today (650 kS/s, floor:6, coding=auto, 7.295 MHz), at most 3.10 bits per value
-against Rice's 3.22. An excerpt of 32 blocks of it is committed as `tests/vectors/capture-40m.oss` (complete Rice
-Iq messages, about 200 KB); the target is checked on that excerpt. *(Builder's call.)*
-The 3.10 target is for the whole capture (arith: 3.0970); on the 32-block excerpt (arith 3.1034, Rice 3.2354) the test asks for at most 3.11 and at least 4% below Rice. The builder may change the
-details of the context to do better before the spec is frozen. Once test vectors are published, the coder can't
-change without a new coder id.
+against Rice's 3.22. That is the whole capture's target (arith measured 3.0970 there). An excerpt of 32 blocks of it
+is committed as `tests/vectors/capture-40m.oss` (complete Rice Iq messages, about 200 KB); on that excerpt (arith
+3.1034, Rice 3.2354) the test asks for at most 3.11 and at least 4% below Rice. *(Builder's call.)* The builder may
+change the details of the context to do better before the spec is frozen. Once test vectors are published, the coder
+can't change without a new coder id.
 
 ### Server
 
@@ -147,10 +147,11 @@ change without a new coder id.
   stays under half of each block's duration. This is measured with a standalone benchmark program run on the Pi
 beside the live service; it doesn't restart or reconfigure the service. *(Pending the user's yes.)* The levels are server settings, not part of the spec.
 * *Amendment:* the server does not offer xz unless its operator asks for it (`--iq-wraps none,zstd,xz`); by default it
-  offers none and zstd. xz costs about 3-4 ms per block on a desktop and much more on a Pi. It is still built, decoded,
+  offers none and zstd. xz takes several milliseconds per block on a desktop and can exceed the block's own
+  duration. It is still built, decoded,
   tested and listed in the spec.
 * The status page's Format column shows a client's packing (e.g. `floor:6 (auto) · arith + zstd`). /api/state
-  gives each client's coder, wrapper and bits per sample.
+  reports each client's `packing`. Bits per sample per client in /api/state is not built in this change.
 
 ### Reference library and build
 

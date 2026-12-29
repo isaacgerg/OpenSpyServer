@@ -139,8 +139,8 @@ std::vector<std::string> builtWraps()
     for (const auto& w : systemPacking().wrappers) names.push_back(w.name);
     return names;
 }
-/// The wrappers offered unless the operator says otherwise. Not xz: a block takes it some 3 to 4 ms on a desktop and
-/// much longer on a Pi, and a server that falls behind drops blocks for every client.
+/// The wrappers offered unless the operator says otherwise. Not xz: a block takes it several milliseconds on a desktop,
+/// which can be longer than the block lasts, and a server that falls behind drops blocks for every client.
 std::vector<std::string> defaultWraps()
 {
     std::vector<std::string> names = builtWraps();
@@ -2432,9 +2432,11 @@ void Server::handlePacking(Conn& c, const Fields& f)
     auto choose = [&](const char* key, uint8_t& choice, auto idOf, uint8_t always, const std::vector<std::string>& offered, const std::vector<std::string>& list) {
         const std::string* v = find(f, key);
         if (!v) return;
-        const auto id = idOf(*v);
-        if (id && (*id == always || (contains(offered, *v) && contains(list, *v)))) choice = *id;
-        else notice(c, "warning", std::string(key) + " " + *v + " is not offered by this server or not listed by this client");
+        const auto names = parseList(*v);      // spaces around the name are ignored, as in the lists
+        const std::string name = names.size() == 1 ? names.front() : std::string();
+        const auto id = idOf(name);
+        if (id && (*id == always || (contains(offered, name) && contains(list, name)))) choice = *id;
+        else notice(c, "warning", std::string(key) + " " + plainText(v->substr(0, 64)) + " is not offered by this server or not listed by this client");
     };
     choose("iq_coder", c.coder, coderId, CoderRice, opt_.offerCoders, c.iqCoders);
     choose("iq_wrap", c.wrap, wrapId, WrapNone, opt_.offerWraps, c.iqWraps);
@@ -2996,8 +2998,8 @@ void usage()
         "  --iq-coders LIST     the integer coders a client may choose for its blocks (default rice,arith; rice is\n"
         "                       always among them)\n"
         "  --iq-wraps LIST      the wrappers a client may choose, of %s (default %s; none is\n"
-        "                       always among them). xz is off by default: it costs about 3-4 ms per block on a\n"
-        "                       desktop and much more on a Pi\n"
+        "                       always among them). xz is off by default: it takes several milliseconds per block\n"
+        "                       on a desktop and can exceed the block's own duration\n"
         "  --zstd-level N       how hard zstd compresses (default 3)\n"
         "  --xz-preset N        how hard xz compresses, 0 to 6 (default 1); a value above 6 is treated as 6\n"
         "  --log PATH           where the log is kept as well (default: the system's place for logs; none = no file)\n"
