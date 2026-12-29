@@ -724,7 +724,9 @@ TEST(anAddressIsFoundInACityDatabase)
         CHECK_MSG(db.openMemory(bytesOf(f), f.size()), "%d bits, IPv%d", bits, version);
         const auto p = db.find("203.0.113.7");
         CHECK_MSG(p && p->latitude == -33.5 && p->longitude == 151.25 && p->city == "Testville" && p->region == "Teststate" && p->country == "Testland", "%d bits, IPv%d", bits, version);
-        for (const char* none : {"202.0.113.7", "8.8.8.8", "", "203.0.113", "203.0.113.999", "203.0.113.7x", "::1"}) CHECK_MSG(!db.find(none), "'%s'", none);
+        for (const char* none : {"202.0.113.7", "8.8.8.8", "", "203.0.113", "203.0.113.999", "203.0.113.7x", "::1", "2001:db8::7", "::cb00:71zz"}) CHECK_MSG(!db.find(none), "'%s'", none);
+        const auto six = db.find("::cb00:7107");                       // ::203.0.113.7, in the part of an IPv6 file that holds IPv4
+        CHECK_MSG(version == 6 ? six && six->city == "Testville" : !six, "IPv%d", version);
     }
     oss::GeoDb none;
     CHECK(!none.isOpen() && !none.find("203.0.113.7") && !none.open("/nonexistent") && !none.open("/tmp"));
