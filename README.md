@@ -485,6 +485,8 @@ anything is lost; the second stage codes the integers without loss.
    coding or with arithmetic coding. Both give back exactly the same integers, so the choice changes only the number of
    bits.
 
+<img src="docs/img/floor-vs-bits.svg" alt="Diagram comparing floor:N and bits:N on a quiet band and a noisy band: floor:N sets the step from the noise, so both bands lose 0.09 dB and cost about the same; bits:N uses one fixed step, which rounds weak signals away on the quiet band and spends bits coding noise on the noisy band" width="820">
+
 The client undoes both stages and gets ordinary complex float samples.
 
 | Coder                 | Lossy or lossless | In practice at `floor:6`  | In practice at `bits:16`  |
