@@ -275,6 +275,26 @@ TEST(aSecondClientListensButCannotTuneUntilTheFirstLeaves)
     CHECK(second.until([&] { return Session::get(second.state, "centre_hz") == "9000000"; }, 4));
 }
 
+/// Every sample since the first block is either in a block or in a notice of what was left out, in order.
+static bool everySampleAccountedFor(const Session& s)
+{
+    size_t b = 0, d = 0;
+    uint64_t next = 0;
+    bool started = false;
+    for (const auto& what : s.order) {
+        if (what.rfind("iq ", 0) == 0) {
+            const auto& h = s.blocks[b++].h;
+            if (started && h.sampleIndex != next) return false;
+            next = h.sampleIndex + h.count; started = true;
+        } else if (what == "dropped") {
+            const auto& n = s.drops[d++];
+            if (!started || n.firstIndex != next || n.count == 0) return false;
+            next = n.firstIndex + n.count;
+        }
+    }
+    return true;
+}
+
 TEST(aSlowClientIsToldExactlyWhatItMissed)
 {
     ServerProcess server({"--buffer-seconds", "0.5"});
@@ -286,22 +306,7 @@ TEST(aSlowClientIsToldExactlyWhatItMissed)
     std::this_thread::sleep_for(4s);                                // not reading: the server's buffer for us overflows
     CHECK(s.until([&] { return !s.drops.empty(); }, 8));
     CHECK(s.until([&] { return s.order.size() > 5 && s.order.back().rfind("iq", 0) == 0 && s.order[s.order.size() - 2].rfind("iq", 0) == 0; }, 5));
-    // every sample is either in a block or in a notice of what was left out, in order
-    size_t b = 0, d = 0;
-    uint64_t next = 0;
-    bool accounted = true, started = false;
-    for (const auto& what : s.order) {
-        if (what.rfind("iq ", 0) == 0) {
-            const auto& h = s.blocks[b++].h;
-            if (started && h.sampleIndex != next) accounted = false;
-            next = h.sampleIndex + h.count; started = true;
-        } else if (what == "dropped") {
-            const auto& n = s.drops[d++];
-            if (!started || n.firstIndex != next || n.count == 0) accounted = false;
-            next = n.firstIndex + n.count;
-        }
-    }
-    CHECK(accounted);
+    CHECK(everySampleAccountedFor(s));
     CHECK(!s.drops.empty() && s.drops[0].count > 1475000 / 4);      // about the half second that was allowed to wait
     // and the status says so too
     CHECK(s.until([&] { return !s.statuses.empty() && Session::num(s.statuses.back(), "queue_dropped") > 0; }, 4));
@@ -1324,7 +1329,7 @@ TEST(aClientGetsThePackingItChose)
     CHECK(s.start({}));
     CHECK(s.until([&] { return s.blocks.size() >= 20; }, 6));
     for (const Block& b : s.blocks) CHECK(b.h.coder <= oss::CoderArith && b.h.wrap <= oss::WrapZstd);
-    // needs Task 5: at least one block with coder == CoderArith
+    CHECK(std::any_of(s.blocks.begin(), s.blocks.end(), [](const Block& b) { return b.h.coder == oss::CoderArith; }));
     CHECK(std::find(s.order.begin(), s.order.end(), "bad iq") == s.order.end());
 }
 
@@ -1366,3 +1371,94 @@ TEST(aPackingNotListedOrNotOfferedIsRefused)
         CHECK(s.states.size() == states && packing(s) == "rice+none");
     }
 }
+
+#ifdef OSS_HAVE_XZ
+TEST(twoClientsWithDifferentPackingsGetTheSameSamples)
+{
+    ServerProcess server;
+    Session a, b;
+    CHECK(a.hello(server.port(), {}));
+    CHECK(b.hello(server.port(), {{"iq_coders", "arith"}, {"iq_wraps", "xz"}, {"iq_coder", "arith"}, {"iq_wrap", "xz"}}));
+    CHECK(b.set({}));
+    CHECK(packing(a) == "rice+none" && packing(b) == "arith+xz");
+    CHECK(a.start({{"rate", "192000"}}));
+    CHECK(b.start({}));
+    size_t common = 0;
+    bool same = true;
+    auto compare = [&] {
+        common = 0;
+        for (const Block& x : a.blocks)
+            for (const Block& y : b.blocks)
+                if (x.h.sampleIndex == y.h.sampleIndex && x.h.epoch == y.h.epoch) {
+                    common++;
+                    if (x.x != y.x) same = false;
+                }
+    };
+    const auto end = steady_clock::now() + seconds(8);
+    while (common < 20 && steady_clock::now() < end) {
+        a.step(0.05);
+        b.step(0.05);
+        compare();
+    }
+    CHECK(common >= 20);
+    CHECK(same);
+    for (const Block& x : a.blocks) CHECK(x.h.coder == oss::CoderRice && x.h.wrap == oss::WrapNone);
+    CHECK(std::any_of(b.blocks.begin(), b.blocks.end(), [](const Block& y) { return y.h.coder == oss::CoderArith; }));
+    CHECK(std::find(b.order.begin(), b.order.end(), "bad iq") == b.order.end());
+}
+#endif
+
+#if defined(OSS_HAVE_ZSTD) && defined(OSS_HAVE_XZ)
+TEST(changingPackingWhileStreamingLosesNoBlock)
+{
+    ServerProcess server;
+    Session s;
+    CHECK(s.hello(server.port(), {{"iq_coders", "rice,arith"}, {"iq_wraps", "none,zstd,xz"}}));
+    CHECK(s.start({{"rate", "192000"}}));
+    const std::pair<const char*, const char*> choices[] = {{"arith", "zstd"}, {"rice", "xz"}, {"rice", "none"}};
+    const auto from = steady_clock::now();
+    size_t next = 0;
+    while (steady_clock::now() - from < seconds(2)) {
+        if (next < 3 && steady_clock::now() - from >= milliseconds(300 * (next + 1))) {
+            CHECK(s.c.send({{"iq_coder", choices[next].first}, {"iq_wrap", choices[next].second}}));
+            next++;
+        }
+        s.step(0.02);
+    }
+    CHECK(next == 3);
+    CHECK(packing(s) == "rice+none");
+    CHECK(s.blocks.size() >= 20);
+    CHECK(std::any_of(s.blocks.begin(), s.blocks.end(), [](const Block& b) { return b.h.coder == oss::CoderArith; }));
+    CHECK(std::find(s.order.begin(), s.order.end(), "bad iq") == s.order.end());
+    CHECK(everySampleAccountedFor(s));
+    CHECK(s.notices.empty());
+}
+#endif
+
+TEST(arithWorksForFixedBitSamples)
+{
+    ServerProcess server;
+    Session s;
+    CHECK(s.hello(server.port(), {{"iq_coders", "arith"}, {"iq_coder", "arith"}}));
+    CHECK(s.start({{"rate", "192000"}, {"quality", "bits:16"}}));
+    CHECK(s.until([&] { return s.blocks.size() >= 10; }, 4));
+    for (const Block& b : s.blocks) CHECK(b.h.codec == oss::CodecRice && b.h.coder == oss::CoderArith);
+    bool whole = true;
+    for (const Block& b : s.blocks)
+        for (auto v : b.x) if (v.real() * 32768 != std::round(v.real() * 32768) || v.imag() * 32768 != std::round(v.imag() * 32768)) whole = false;
+    CHECK(whole);
+    CHECK(std::find(s.order.begin(), s.order.end(), "bad iq") == s.order.end());
+}
+
+#ifdef OSS_HAVE_ZSTD
+TEST(statusShowsEachClientsPacking)
+{
+    ServerProcess server;
+    Session s;
+    CHECK(s.hello(server.port(), {{"iq_coders", "arith"}, {"iq_wraps", "zstd"}}));
+    auto state = [&] { return httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+    CHECK(state().find("\"packing\":\"rice\"") != std::string::npos);
+    CHECK(s.set({{"iq_coder", "arith"}, {"iq_wrap", "zstd"}}));
+    CHECK(state().find("\"packing\":\"arith+zstd\"") != std::string::npos);
+}
+#endif

@@ -63,6 +63,7 @@ struct ClientSnapshot {
     std::string name;
     std::string place;        // "City, Region, Country", or empty if not known
     std::string format;       // e.g. "Full IQ · Float32" or "Full IQ · floor:6 (auto)"
+    std::string packing;      // how its Iq blocks are packed, e.g. "rice" or "arith+zstd"; empty for SpyServer
     double tunedHz = 0;       // the middle of its samples; 0 while it receives none
     bool inBand = true;       // whether that is in the radio's band
     uint32_t connectedSec = 0;

@@ -223,8 +223,8 @@ Ids from 64 up are reserved for lossy representations.
 | Id | Name | Format                                                                                                                     | Exact or lossy | Since protocol                |
 |---:|------|----------------------------------------------------------------------------------------------------------------------------|----------------|-------------------------------|
 | 0  | none | the coder's output as it is                                                                                                | exact          | 1                             |
-| 1  | zstd | one complete zstd frame (RFC 8878) with its content size and content checksum; a decoder rejects a frame that lacks either | exact          | 2 (id reserved, not yet sent) |
-| 2  | xz   | one complete .xz stream; servers write a CRC32 check; decoders verify whatever check the stream names                      | exact          | 2 (id reserved, not yet sent) |
+| 1  | zstd | one complete zstd frame (RFC 8878) with its content size and content checksum; a decoder rejects a frame that lacks either | exact          | 2                             |
+| 2  | xz   | one complete .xz stream; servers write a CRC32 check; decoders verify whatever check the stream names                      | exact          | 2                             |
 
 A block with 0 in bytes 45 and 46 is what every server before these bytes had a meaning sends.
 

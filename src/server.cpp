@@ -182,12 +182,16 @@ struct Tuning {
 };
 
 struct Encoded {
-    Bytes bytes;
+    Bytes bytes;                                    // Rice, no wrapper
+    std::map<uint16_t, Bytes> packed;               // the other packings in use, by packingKey
     std::shared_ptr<const std::vector<cfloat>> samples;
     uint64_t index = 0;
     uint32_t count = 0, epoch = 0, lostBefore = 0, clipped = 0;
     double encodeMs = 0;
 };
+
+/// A coder and a wrapper as one number.
+static uint16_t packingKey(uint8_t coder, uint8_t wrap) { return uint16_t(coder << 8 | wrap); }
 
 // ------------------------------------------------------------------------------------------------ the coding thread
 class Pipeline {
@@ -219,6 +223,8 @@ public:
     void setQuality(Quality q) { std::lock_guard l(mu_); quality_ = q; }
     void setCoding(Coding c) { std::lock_guard l(mu_); coding_ = c; }
     void setNeedOssEncode(bool need) { needOssEncode_.store(need, std::memory_order_relaxed); }
+    /// The packings, besides Rice without a wrapper, that blocks are wanted in from now on.
+    void setPackings(std::vector<uint16_t> keys) { std::lock_guard l(mu_); packings_ = std::move(keys); }
     Coding coding() { std::lock_guard l(mu_); return coding_; }
     Quality quality() { std::lock_guard l(mu_); return quality_; }
     std::vector<Encoded> take() { std::lock_guard l(outMu_); return std::exchange(out_, {}); }
@@ -231,6 +237,7 @@ private:
         for (;;) {
             RawBlock b;
             Coding coding;
+            std::vector<uint16_t> packings;
             {
                 std::unique_lock l(mu_);
                 cv_.wait(l, [this] { return stop_ || !raw_.empty(); });
@@ -241,6 +248,7 @@ private:
                 chooser.setQuality(quality_);
                 // a fixed number of bits promises the samples themselves to that many bits: never the transform
                 coding = quality_.kind == Quality::Bits ? Coding::Samples : coding_;
+                packings = packings_;
             }
             const double t0 = monotonicSeconds();
             IqHeader h;
@@ -253,7 +261,10 @@ private:
                 floor.add(b.samples.data(), b.samples.size());
                 h.step = chooser.next(floor.floorPower());
                 h.floorDb = floor.floorPower() > 0 ? float(10 * std::log10(floor.floorPower())) : -200.0f;
-                e.bytes = std::make_shared<const std::vector<uint8_t>>(encodeIq(h, b.samples.data(), coding));
+                const QuantisedBlock q = quantiseIq(h, b.samples.data(), coding);      // rounded once, packed as often as wanted
+                e.bytes = std::make_shared<const std::vector<uint8_t>>(packIq(q));
+                for (const uint16_t key : packings)
+                    e.packed[key] = std::make_shared<const std::vector<uint8_t>>(packIq(q, uint8_t(key >> 8), uint8_t(key & 255), &systemPacking()));
                 e.encodeMs = (monotonicSeconds() - t0) * 1000.0;
             }
             e.samples = std::make_shared<const std::vector<cfloat>>(std::move(b.samples));
@@ -270,6 +281,7 @@ private:
     float finestStep_ = StepChooser::Finest;
     Quality quality_;
     Coding coding_ = Coding::Auto;
+    std::vector<uint16_t> packings_;
     std::mutex outMu_;
     std::vector<Encoded> out_;
     std::atomic<bool> needOssEncode_{true};
@@ -1745,6 +1757,8 @@ web::StateSnapshot Server::buildSnapshot(bool addresses) const
             }
         } else {
             cs.format = std::string("Full IQ · ") + toString(pipeline_->quality()) + " (" + codingName(pipeline_->coding()) + ")";
+            cs.packing = coderName(c->coder);
+            if (c->wrap != WrapNone) cs.packing += std::string("+") + wrapName(c->wrap);
         }
         cs.canControl = canControl(*c);
         cs.home = c->home;
@@ -2658,6 +2672,13 @@ void Server::stopRadio()
 void Server::manageRadio()
 {
     pipeline_->setNeedOssEncode(anyOssStreaming());
+    std::vector<uint16_t> packings;
+    for (const auto& c : conns_) {
+        const uint16_t key = packingKey(c->coder, c->wrap);
+        if (c->proto == WireProtocol::Oss && c->streaming && !c->dead && key != packingKey(CoderRice, WrapNone)
+            && std::find(packings.begin(), packings.end(), key) == packings.end()) packings.push_back(key);
+    }
+    pipeline_->setPackings(std::move(packings));
     const bool wanted = anyStreaming();
     if (running_ && !dev_->alive()) {
         stopRadio();
@@ -2713,7 +2734,8 @@ void Server::distribute(const Encoded& e)
             budget_.add(c->address(), e.count, !c->home && budget_.wide(tuning_.rate), std::time(nullptr));
             if (!c->haveEpoch || c->epochSent != e.epoch) sendState(*c, e.epoch);
             Item it;
-            it.bytes = e.bytes; it.iq = true; it.index = e.index; it.count = e.count; it.epoch = e.epoch;
+            const auto packed = e.packed.find(packingKey(c->coder, c->wrap));      // not there: chosen since the block was coded
+            it.bytes = packed != e.packed.end() ? packed->second : e.bytes; it.iq = true; it.index = e.index; it.count = e.count; it.epoch = e.epoch;
             c->queue.push(std::move(it));
             flush(*c);
         } else if (c->proto == WireProtocol::SpyServer && c->spy.helloReceived && e.samples) {
