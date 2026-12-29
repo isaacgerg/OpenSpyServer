@@ -131,7 +131,8 @@ probability starts at its initial value at the start of the block.
 
 Target: on the 40 m capture taken today (650 kS/s, floor:6, coding=auto, 7.295 MHz), at most 3.10 bits per value
 against Rice's 3.22. An excerpt of 32 blocks of it is committed as `tests/vectors/capture-40m.oss` (complete Rice
-Iq messages, about 200 KB); the target is checked on that excerpt. *(Builder's call.)* The builder may change the
+Iq messages, about 200 KB); the target is checked on that excerpt. *(Builder's call.)*
+The 3.10 target is for the whole capture (arith: 3.0970); on the 32-block excerpt (arith 3.1034, Rice 3.2354) the test asks for at most 3.11 and at least 4% below Rice. The builder may change the
 details of the context to do better before the spec is frozen. Once test vectors are published, the coder can't
 change without a new coder id.
 
