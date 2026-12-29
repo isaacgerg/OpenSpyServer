@@ -525,20 +525,6 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <h2>Activity Log <span class="zone"></span></h2>
   <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
 </section>
-<section id="usage-panel" style="display:none">
-  <h2>Used Today</h2>
-  <p style="color:var(--muted);margin:-4px 0 8px">Everyone who connected from outside your home network today, including through the tunnel.</p>
-  <table>
-    <thead><tr><th>Address</th><th>Name</th><th>Samples</th><th>Daily budget</th><th>Last seen <span class="zone"></span></th><th>Action</th></tr></thead>
-    <tbody id="usage"></tbody>
-  </table>
-  <form id="budget" class="form" style="margin-top:14px">
-    <label>Free up to (kS/s)<input name="free" type="number" min="0" step="any"></label>
-    <label>Daily budget (billion samples, 0 = no limit)<input name="daily" type="number" min="0" step="any"></label>
-    <button type="submit">Apply</button>
-  </form>
-  <div class="msg" id="budget-status"></div>
-</section>
 <section>
   <h2>Banned Addresses</h2>
   <table><tbody id="bans"><tr><td style="color:var(--muted)">Nobody is banned</td></tr></tbody></table>
@@ -564,7 +550,8 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <div class="msg"><span id="hours-note"></span> A frequency counts once a client has stayed on it for 10 seconds. A full-band stream counts at its center.</div>
 </section>
 <section id="visitors-panel" style="display:none">
-  <h2>Visitors, Last 24 Hours (Outside Addresses)</h2>
+  <h2>Today, Since Midnight</h2>
+  <p style="color:var(--muted);margin:-4px 0 8px">Everyone outside the home network who connected since midnight, through the tunnel too. The daily budget also starts again at midnight.</p>
   <div class="chartbox mapbox">
     <svg id="world" viewBox="0 0 920 363" role="img" aria-label="World map of the addresses in the table below"><path id="land" fill="#2a3542" d=""/><g id="dots"></g></svg>
     <div class="tip" id="tip"></div>
@@ -576,9 +563,15 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <span id="visitors-note"></span>
   </div>
   <table style="margin-top:12px">
-    <thead><tr><th>Address</th><th>Location</th><th>Client</th><th>Connections</th><th>First <span class="zone"></span></th><th>Last <span class="zone"></span></th><th>Action</th></tr></thead>
+    <thead><tr><th>Address</th><th>Client</th><th>Connections</th><th>Samples</th><th>Daily budget</th><th>First <span class="zone"></span></th><th>Last <span class="zone"></span></th><th>Action</th></tr></thead>
     <tbody id="visitors"></tbody>
   </table>
+  <form id="budget" class="form" style="margin-top:14px">
+    <label>Free up to (kS/s)<input name="free" type="number" min="0" step="any"></label>
+    <label>Daily budget (billion samples, 0 = no limit)<input name="daily" type="number" min="0" step="any"></label>
+    <button type="submit">Apply</button>
+  </form>
+  <div class="msg" id="budget-status"></div>
   <div class="msg">Scroll on the map to zoom, drag to move it, double-click to see all of it. Locations are approximate, and an address behind a VPN shows where the VPN is. <a href="https://db-ip.com" style="color:var(--accent)">IP Geolocation by DB-IP</a></div>
 </section>
 <dialog id="ban-ask">
@@ -887,10 +880,10 @@ function budgetHours(){
 bform.addEventListener('input',()=>{bdirty=true;budgetHours();});
 function renderUsage(d){
   got.usage=d;
-  $('usage-panel').style.display='';
+  $('visitors-panel').style.display='';
   bform.rate=d.rate;
   if(!bdirty){bform.elements.free.value=d.budget_free_rate/1e3;bform.elements.daily.value=d.budget_samples/1e9;budgetHours();}
-  setList($('usage'),d.today.length?d.today.sort((a,b)=>b.counted-a.counted||b.samples-a.samples).map(u=>'<tr><td><span style="white-space:nowrap">'+(live.has(u.ip)?'<span class="live-dot" title="Streaming now"></span>':'')+esc(u.ip)+'</span>'+(isLoop(u.ip)?'<br><small>Through the tunnel (address not passed on)</small>':placeLine(u.ip))+'</td><td>'+esc(u.name)+'</td><td>'+fmtSamples(u.samples)+'</td><td>'+(d.budget_samples?budgetBar(u.counted,d.budget_samples):'no limit')+'</td><td>'+clock(u.last,withSeconds)+'</td><td class="act"><button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(u.ip)+'\'})">Reset</button>'+banButton(u.ip)+'</td></tr>').join(''):'<tr><td colspan="6" style="color:var(--muted)">Nobody from outside today</td></tr>');
+  renderToday();
 }
 async function pollUsage(){
   try{const r=await fetch('/api/usage',{headers:dirHeaders()});if(r.ok)renderUsage(await r.json());}catch(_){}
@@ -1040,7 +1033,15 @@ function renderVisitors(d){
   const lost=all.filter(v=>v.lat===undefined).length, n=all.length;
   $('visitors-note').textContent=n+(n===1?' address':' addresses')+(!d.locations?'. No location database: see deploy/get-locations.sh':lost?', '+lost+' without a known location':'');
 )HTML"
-    + R"HTML(  setList($('visitors'),n?all.map(v=>'<tr><td>'+esc(v.ip)+'</td><td>'+esc(where(v))+'</td><td>'+esc(what(v))+'</td><td>'+v.count+'</td><td>'+when(v.first)+'</td><td>'+when(v.last)+'</td><td class="act">'+banButton(v.ip)+'</td></tr>').join(''):'<tr><td colspan="7" style="color:var(--muted)">Nobody from outside in the last 24 hours</td></tr>');
+    + R"HTML(  renderToday();
+}
+const lastOf=r=>Math.max(r.v?r.v.last:0,r.u?r.u.last:0);
+function renderToday(){              // the visitors and the samples of the day, one row for each address
+  const rows=new Map(), u=got.usage;
+  for(const v of got.visitors?got.visitors.visitors:[])rows.set(v.ip,{ip:v.ip,v});
+  for(const x of u?u.today:[]){if(!rows.has(x.ip))rows.set(x.ip,{ip:x.ip});rows.get(x.ip).u=x;}
+  const list=[...rows.values()].sort((a,b)=>(b.u?b.u.counted:0)-(a.u?a.u.counted:0)||(b.u?b.u.samples:0)-(a.u?a.u.samples:0)||lastOf(b)-lastOf(a));
+  setList($('visitors'),list.length?list.map(r=>'<tr><td><span style="white-space:nowrap">'+(live.has(r.ip)?'<span class="live-dot" title="Streaming now"></span>':'')+esc(r.ip)+'</span>'+(isLoop(r.ip)?'<br><small>Through the tunnel (address not passed on)</small>':placeLine(r.ip))+'</td><td>'+esc(r.v?what(r.v):r.u.name)+'</td><td>'+(r.v?r.v.count:'')+'</td><td>'+(r.u?fmtSamples(r.u.samples):'')+'</td><td>'+(!r.u?'':u.budget_samples?budgetBar(r.u.counted,u.budget_samples):'no limit')+'</td><td>'+(r.v?when(r.v.first):'')+'</td><td>'+when(lastOf(r))+'</td><td class="act">'+(r.u?'<button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(r.ip)+'\'})">Reset</button>':'')+banButton(r.ip)+'</td></tr>').join(''):'<tr><td colspan="8" style="color:var(--muted)">Nobody from outside since midnight</td></tr>');
 }
 function showTip(e){
   const box=$('world').getBoundingClientRect(), k=view.w/box.width, x=view.x+(e.clientX-box.left)*k, y=view.y+(e.clientY-box.top)*k, tip=$('tip');

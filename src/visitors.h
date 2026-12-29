@@ -25,6 +25,14 @@ public:
         uint32_t count() const { uint32_t n = 0; for (const Hour& h : hours) n += h.count; return n; }
     };
 
+    /// The hours of v whose connections ended at or after t (empty when it has none), for a list since midnight.
+    static Visitor since(const Visitor& v, int64_t t)
+    {
+        Visitor out{v.name, v.kind, {}};
+        for (const Hour& h : v.hours) if (h.last >= t) out.hours.push_back(h);
+        return out;
+    }
+
     static constexpr int64_t Window = 24 * 3600;
     static constexpr size_t MaxAddresses = 2000;
 

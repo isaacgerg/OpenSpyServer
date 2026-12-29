@@ -446,7 +446,7 @@ private:
     void loadUsage();
     void saveUsage();
     void keepDay();
-    std::string visitorsJson();
+    std::string visitorsJson(int64_t since = 0);      // since: only the hours that ended at or after it (0: the whole 24 hours)
     void loadVisitors();
     void saveVisitors();
     void countListening(uint32_t seconds);
@@ -1645,7 +1645,12 @@ void Server::readHttp(Conn& c)
         }
         c.closeAfterFlush = true;
     } else if (req.method == "GET" && req.path == "/api/visitors") {
-        if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", visitorsJson()));
+        if (webAllowed(c, req, false)) {
+            tm midnight = platform::localTime(std::time(nullptr));      // the page lists today, as the daily budgets count it
+            midnight.tm_hour = midnight.tm_min = midnight.tm_sec = 0;
+            midnight.tm_isdst = -1;
+            pushString(c, web::httpResponse(200, "OK", "application/json", visitorsJson(int64_t(std::mktime(&midnight)))));
+        }
         c.closeAfterFlush = true;
     } else if (req.method == "GET" && (req.path == "/api/listening/7" || req.path == "/api/listening/30" || req.path == "/api/listening/90")) {
         if (webAllowed(c, req, false)) pushString(c, web::httpResponse(200, "OK", "application/json", listeningJson(std::atoi(req.path.c_str() + 15))));
@@ -2255,13 +2260,15 @@ void Server::locateOne()
 }
 
 /// Who connected from outside the home network in the last 24 hours, and from where.
-std::string Server::visitorsJson()
+std::string Server::visitorsJson(int64_t since)
 {
     const int64_t now = std::time(nullptr);
     visitors_.prune(now);
     auto text = [](const char* key, const std::string& v) { return ",\"" + std::string(key) + "\":\"" + web::jsonEscape(v) + "\""; };
     std::string rows;
-    for (const auto& [ip, v] : visitors_.all()) {
+    for (const auto& [ip, whole] : visitors_.all()) {
+        const Visitors::Visitor v = Visitors::since(whole, since);
+        if (v.hours.empty()) continue;
         rows += std::string(rows.empty() ? "" : ",") + "{\"ip\":\"" + web::jsonEscape(ip) + "\"" + text("name", v.name) + text("kind", toString(v.kind)) +
                 ",\"count\":" + std::to_string(v.count()) + ",\"first\":" + std::to_string(v.first()) + ",\"last\":" + std::to_string(v.last());
         if (const auto at = places_.find(ip); at != places_.end() && at->second) {
@@ -2271,7 +2278,7 @@ std::string Server::visitorsJson()
         }
         rows += "}";
     }
-    return "{\"locations\":" + std::string(locations_.isOpen() ? "true" : "false") + ",\"visitors\":[" + rows + "]}";
+    return "{\"locations\":" + std::string(locations_.isOpen() ? "true" : "false") + ",\"since\":" + std::to_string(since) + ",\"visitors\":[" + rows + "]}";
 }
 
 /// Bans an address or removes the ban. Whoever is connected from a banned address is cut off.

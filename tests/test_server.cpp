@@ -1169,7 +1169,7 @@ TEST(visitorsFromOutsideAreListedAndRemembered)
     auto list = [](uint16_t port) { return httpExchange(port, "GET /api/visitors HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
     {
         ServerProcess server(args);
-        CHECK(list(server.port()).find("{\"locations\":false,\"visitors\":[]}") != std::string::npos);
+        CHECK(list(server.port()).find("{\"locations\":false,\"since\":") != std::string::npos && list(server.port()).find("\"visitors\":[]}") != std::string::npos);
         { SpyFrom a("127.0.0.2", server.port()); CHECK(a.control == 0); }
         { SpyFrom b("127.0.0.2", server.port()); CHECK(b.control == 0); }
         SpyFrom home("127.0.0.1", server.port());

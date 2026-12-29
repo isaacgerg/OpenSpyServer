@@ -696,6 +696,9 @@ TEST(visitorsAreKeptFor24Hours)
     CHECK(again.save() == v.save() && again.all().size() == 2);
     const auto& a = again.all().at("203.0.113.7");
     CHECK(a.kind == K::Client && a.name == "SDR sharp 1 2 3" && a.count() == 3 && a.first() == t && a.last() == t + 20 * h);
+    const auto today = oss::Visitors::since(a, t + 12 * h);                // since midnight: only the later visit
+    CHECK(today.count() == 1 && today.first() == t + 20 * h && today.kind == K::Client && today.name == a.name);
+    CHECK(oss::Visitors::since(a, t + 21 * h).hours.empty());
     again.prune(t + 24 * h);
     CHECK(again.all().size() == 2);
     again.prune(t + 24 * h + 11);                                       // the first hour is out of the window
