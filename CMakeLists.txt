@@ -111,7 +111,7 @@ if(OSS_BUILD_SERVER)
         message(STATUS "libairspyhf not found: building without the Airspy HF+")
     endif()
     add_executable(oss-cli tools/oss-cli.cpp)
-    target_link_libraries(oss-cli PRIVATE oss_client oss oss_warnings)
+    target_link_libraries(oss-cli PRIVATE oss_client oss_packing oss oss_warnings)
     target_compile_definitions(oss-cli PRIVATE OSS_VERSION="${PROJECT_VERSION}")
     oss_windows_version(oss-cli "OpenSpyServer command-line client")
     install(TARGETS openspyserver oss-cli oss-bridge RUNTIME DESTINATION bin)
@@ -132,8 +132,9 @@ if(OSS_BUILD_TESTS)
         oss_test(test_server oss_client oss_packing)
         target_compile_definitions(test_server PRIVATE
             OSS_SERVER_PATH="$<TARGET_FILE:openspyserver>"
-            OSS_BRIDGE_PATH="$<TARGET_FILE:oss-bridge>")
-        add_dependencies(test_server openspyserver oss-bridge)
+            OSS_BRIDGE_PATH="$<TARGET_FILE:oss-bridge>"
+            OSS_CLI_PATH="$<TARGET_FILE:oss-cli>")
+        add_dependencies(test_server openspyserver oss-bridge oss-cli)
 
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")            # it calls from 127.0.0.2 and further, which only Linux has by itself
             oss_test(test_security)

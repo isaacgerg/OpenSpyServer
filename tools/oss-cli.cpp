@@ -9,6 +9,7 @@
 #include <cstring>
 #include <string>
 #include <oss/client.h>
+#include <oss/packing.h>
 
 using namespace std::chrono;
 
@@ -21,6 +22,8 @@ static void usage()
         "  --centre HZ       centre frequency\n"
         "  --quality Q       floor:N (round N dB below the noise floor) or bits:N (fixed N-bit samples)\n"
         "  --att DB          attenuator        --agc 0|1    radio AGC        --lna 0|1    preamp\n"
+        "  --coder rice|arith    how the server codes each block's numbers (default rice)\n"
+        "  --wrap none|zstd|xz   what it compresses the coded block with (default none)\n"
         "  --seconds S       how long to stream (default 10; 0 just prints the server's Info and State)\n"
         "  --out FILE        save the samples as 32-bit float I/Q pairs (.cf32)\n"
         "  --times FILE      save one line per block: sample index, server time (ns since 1970), samples, epoch, flags\n"
@@ -50,6 +53,12 @@ int main(int argc, char** argv)
         else if (a == "--att") settings.emplace_back("att_db", value());
         else if (a == "--agc") settings.emplace_back("agc", value());
         else if (a == "--lna") settings.emplace_back("lna", value());
+        else if (a == "--coder" || a == "--wrap") {
+            const std::string name = value();
+            const bool coder = a == "--coder";
+            if (!(coder ? oss::coderId(name) : oss::wrapId(name))) { std::fprintf(stderr, "there is no %s %s (see --help)\n", a.c_str(), name.c_str()); return 2; }
+            settings.emplace_back(coder ? "iq_coder" : "iq_wrap", name);
+        }
         else if (a == "--seconds") seconds = std::atof(value().c_str());
         else if (a == "--out") outPath = value();
         else if (a == "--times") timesPath = value();
@@ -57,12 +66,19 @@ int main(int argc, char** argv)
         else { std::fprintf(stderr, "unknown option %s (see --help)\n", a.c_str()); return 2; }
     }
 
+    // what this program can decode, which the server has to hear before a packing can be chosen
+    const std::string coders = std::string(oss::coderName(oss::CoderRice)) + "," + oss::coderName(oss::CoderArith);
+    std::string wraps = oss::wrapName(oss::WrapNone);
+    for (const auto& w : oss::systemPacking().wrappers) wraps += std::string(",") + w.name;
+
     oss::Client client;
     if (!client.connect(host, port)) { std::fprintf(stderr, "%s\n", client.error().c_str()); return 1; }
     if (!client.hello({{"name", "oss-cli"},
                        {"proto_min", std::to_string(oss::ProtocolVersionMin)},
                        {"proto_max", std::to_string(oss::ProtocolVersionMax)},
-                       {"caps", oss::formatHexCaps(oss::CapTlv | oss::CapPing)}})) {
+                       {"caps", oss::formatHexCaps(oss::CapTlv | oss::CapPing | oss::CapCodecV2)},
+                       {"iq_coders", coders},
+                       {"iq_wraps", wraps}})) {
         std::fprintf(stderr, "%s\n", client.error().c_str());
         return 1;
     }
@@ -78,6 +94,7 @@ int main(int argc, char** argv)
     bool haveExpected = false;
     double longestGapMs = 0, maxQueueMs = 0, floorDb = 0, step = 0, rate = 0, ageMs = 0;
     int gapsOver100 = 0, second = 0;
+    double decodeMs = 0;
     steady_clock::time_point firstBlock{}, lastBlock{}, lastReport{};
     std::vector<oss::cfloat> x;
     const auto connected = steady_clock::now();
@@ -125,8 +142,10 @@ int main(int argc, char** argv)
         }
         case oss::Msg::Iq: {
             oss::IqHeader h;
-            if (!oss::decodeIq(m->payload.data(), m->payload.size(), h, x)) { std::fprintf(stderr, "a block could not be decoded\n"); break; }
+            const auto received = steady_clock::now();
+            if (!oss::decodeIq(m->payload.data(), m->payload.size(), h, x, &oss::systemPacking())) { std::fprintf(stderr, "a block could not be decoded\n"); break; }
             const auto arrived = steady_clock::now();
+            decodeMs += duration<double, std::milli>(arrived - received).count();
             if (!blocks) { firstBlock = lastReport = arrived; wireAtFirst = client.bytesReceived(); }
             else {
                 const double gapMs = duration<double, std::milli>(arrived - lastBlock).count();
@@ -165,12 +184,15 @@ int main(int argc, char** argv)
         const double took = std::max(1e-9, duration<double>(lastBlock - firstBlock).count());
         std::printf("summary: seconds=%.1f rate=%.0f samples=%llu samples_per_second=%.0f mbit=%.3f wire_mbit=%.3f bits_per_sample=%.2f blocks=%llu gaps=%llu "
                     "radio_lost=%llu link_dropped=%llu drop_events=%llu longest_arrival_gap_ms=%.0f arrival_gaps_over_100ms=%d clipped=%llu "
-                    "floor_db=%.1f step=%.3g max_queue_ms=%.0f behind_ms=%.0f throttled=%s cpu_temp_c=%s wifi_dbm=%s\n",
+                    "floor_db=%.1f step=%.3g max_queue_ms=%.0f behind_ms=%.0f throttled=%s cpu_temp_c=%s wifi_dbm=%s packing=%s+%s decode_ms=%.3f\n",
                     took, rate, (unsigned long long)samples, double(samples) / took, 8e-6 * double(codedBytes) / took,
                     8e-6 * double(client.bytesReceived() - wireAtFirst) / took, 8.0 * double(codedBytes) / double(samples),
                     (unsigned long long)blocks, (unsigned long long)gaps, (unsigned long long)radioLost, (unsigned long long)queueDropped,
                     (unsigned long long)dropEvents, longestGapMs, gapsOver100, (unsigned long long)clipped, floorDb, step, maxQueueMs, ageMs,
-                    field(status, "throttled").c_str(), field(status, "cpu_temp_c").c_str(), field(status, "wifi_dbm").c_str());
+                    field(status, "throttled").c_str(), field(status, "cpu_temp_c").c_str(), field(status, "wifi_dbm").c_str(),
+                    // as State confirmed it; a server that says nothing of packing sends rice and none
+                    oss::find(state, "iq_coder") ? field(state, "iq_coder").c_str() : "rice",
+                    oss::find(state, "iq_wrap") ? field(state, "iq_wrap").c_str() : "none", decodeMs / double(blocks));
     }
     return blocks || seconds <= 0 ? 0 : 1;
 }

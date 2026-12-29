@@ -1479,3 +1479,51 @@ TEST(statusShowsEachClientsPacking)
     CHECK(state().find("\"packing\":\"arith+zstd\"") != std::string::npos);
 }
 #endif
+
+/// Runs oss-cli and gives what it printed, on both outputs, and how it ended (-1: it did not end by itself).
+static std::pair<int, std::string> ossCli(const std::string& arguments)
+{
+    const std::string command = std::string("'") + OSS_CLI_PATH + "' " + arguments + " 2>&1";
+    std::FILE* pipe = popen(command.c_str(), "r");
+    if (!pipe) return {-1, ""};
+    std::string text;
+    char buffer[4096];
+    for (size_t n; (n = std::fread(buffer, 1, sizeof buffer, pipe)) > 0;) text.append(buffer, n);
+    const int status = pclose(pipe);
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, text};
+}
+
+#ifdef OSS_HAVE_ZSTD
+TEST(ossCliReportsThePackingTheServerConfirmed)
+{
+    ServerProcess server;
+    const std::string where = "127.0.0.1:" + std::to_string(server.port());
+    const auto [code, text] = ossCli(where + " --coder arith --wrap zstd --seconds 2 --quiet");
+    CHECK(code == 0);
+    CHECK(text.find(" packing=arith+zstd ") != std::string::npos);
+    CHECK(text.find(" decode_ms=") != std::string::npos);
+    const size_t blocks = text.find(" blocks=");
+    CHECK(blocks != std::string::npos && std::atoi(text.c_str() + blocks + 8) > 0);
+    CHECK(text.find("could not be decoded") == std::string::npos);
+    CHECK(text.find("warning") == std::string::npos);
+}
+#endif
+
+TEST(ossCliSaysWhenItsPackingWasRefused)
+{
+    ServerProcess server({"--iq-wraps", "none"});
+    const std::string where = "127.0.0.1:" + std::to_string(server.port());
+    const auto [code, text] = ossCli(where + " --wrap zstd --seconds 1 --quiet");
+    CHECK(code == 0);
+    CHECK(text.find("iq_wrap zstd is not offered") != std::string::npos);
+    CHECK(text.find(" packing=rice+none ") != std::string::npos);     // what State says, not what was asked for
+}
+
+TEST(ossCliRefusesAPackingThereIsNoNameFor)
+{
+    for (const char* option : {"--coder", "--wrap"}) {
+        const auto [code, text] = ossCli(std::string("127.0.0.1:1 ") + option + " bogus");
+        CHECK(code == 2);
+        CHECK(text.find(std::string(option) + " bogus") != std::string::npos);
+    }
+}
