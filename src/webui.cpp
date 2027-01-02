@@ -319,6 +319,7 @@ std::string serializeStateJson(const StateSnapshot& st)
         j += "\"packing\":\"" + jsonEscape(c.packing) + "\",";
         j += "\"tuned_hz\":" + fmtDouble(c.tunedHz, 0) + ",\"in_band\":" + (c.inBand ? "true" : "false") + ",\"connected_sec\":" + std::to_string(c.connectedSec) + ",";
         j += "\"can_control\":" + std::string(c.canControl ? "true" : "false") + ",";
+        j += "\"control_given\":" + std::string(c.controlGiven ? "true" : "false") + ",";
         j += "\"home\":" + std::string(c.home ? "true" : "false") + ",";
         j += "\"fft_only\":" + std::string(c.fftOnly ? "true" : "false") + ",";
         j += "\"samples_today\":" + std::to_string(c.samplesToday) + ",";
@@ -430,14 +431,51 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
 .seg button[aria-pressed=true]{background:var(--line);color:var(--fg)}
 .level{display:inline-block;width:11px;height:11px;border-radius:2px;margin-left:3px;vertical-align:middle}
 .swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:middle}
+section{scroll-margin-top:56px}
+nav.jump{position:sticky;top:0;z-index:3;display:flex;flex-wrap:wrap;gap:6px;background:var(--bg);padding:8px 0;margin:-8px 0 10px}
+nav.jump a{color:var(--muted);text-decoration:none;font-size:12px;padding:6px 12px;border:1px solid var(--line);border-radius:999px}
+nav.jump a:hover,nav.jump a:focus-visible{color:var(--fg);border-color:var(--muted)}
+.badge.bad{border-color:#f87171;color:#fca5a5}
+.ro-badge{display:none;border-color:var(--warn);color:var(--warn)}
+body.ro .ro-badge{display:inline-block}
+#lost{display:none;position:fixed;top:0;left:0;right:0;z-index:6;background:#7f1d1d;border-bottom:1px solid #f87171;color:#fff;padding:9px 16px;font-size:13px;text-align:center}
+body.lost #lost{display:block}
+body.lost .live{opacity:.45}
+#say{display:none;position:fixed;left:50%;bottom:16px;transform:translateX(-50%);width:max-content;max-width:min(560px,calc(100vw - 32px));background:var(--panel);border:1px solid var(--muted);border-radius:8px;padding:10px 14px;font-size:13px;z-index:5;box-shadow:0 6px 24px rgba(0,0,0,.5)}
+#say.err,.msg.err{color:#fca5a5}
+#say.err{border-color:#f87171}
+label.changed input,label.changed select{border-color:var(--accent)}
+input[aria-invalid=true],select[aria-invalid=true]{border-color:#f87171}
+.holder{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid var(--ok);color:var(--ok);white-space:nowrap}
+.formacts{display:flex;gap:8px}
+.formacts button{flex:1}
+.btn-sm.quiet{background:var(--bg);border-color:var(--line)}
+.scrollx{overflow-x:auto}
+#psd-svg{height:155px}
+@media(max-width:700px){
+body{padding:12px}
+#clients-table thead{display:none}
+#clients tr[data-id]{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;padding:12px 0;border-bottom:1px solid var(--line)}
+#clients tr[data-id] td{border:0;padding:0}
+#clients td[data-l]::before{content:attr(data-l);display:block;font-size:12px;color:var(--muted)}
+#clients td.wide{grid-column:1/-1}
+#clients .acts{gap:8px}
+#clients .btn-sm{padding:12px 14px;font-size:13px}
+.logrow{grid-template-columns:72px 1fr}
+.logrow span:last-child{grid-column:1/-1}
+.hours .chartbox{overflow-x:auto}
+#squares{min-width:560px}
+}
 </style>
 </head>
 <body>
 <header>
   <div><h1 id="title">OpenSpyServer</h1><div id="sub" style="color:var(--muted);font-size:12px">Connecting...</div></div>
-  <div class="right"><button type="button" class="btn-sm quiet" id="clock" title="Changes every time on this page">Times: local</button><span id="status" class="badge">Disconnected</span></div>
+  <div class="right"><button type="button" class="btn-sm quiet" id="clock" title="Changes every time on this page">Times: local</button><span class="badge ro-badge" title="The server was started with --web-readonly: nothing can be changed from this page">Read-only</span><span id="status" class="badge">Connecting...</span></div>
 </header>
-<div class="grid">
+<div id="lost" role="alert"></div>
+<nav class="jump" aria-label="Parts of this page"><a href="#now">Now</a><a href="#visitors-panel">People</a><a href="#listening-panel">History</a><a href="#dir-panel">Settings</a></nav>
+<div class="grid live">
   <div class="card"><div class="k">Centre Frequency</div><div class="v" id="freq">-</div></div>
   <div class="card"><div class="k">Sample Rate (BW)</div><div class="v" id="rate">-</div></div>
   <div class="card"><div class="k">Band Span (Min – Max)</div><div class="v" id="span" style="font-size:15px">-</div></div>
@@ -446,25 +484,18 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <div class="card"><div class="k">RF Overruns / Clipped</div><div class="v" id="rf">-</div></div>
   <div class="card"><div class="k">DSP Encode</div><div class="v" id="enc">-</div></div>
 </div>
-<section>
+<section id="now" class="live">
   <h2>Live Band PSD (32k FFT · 5 s)</h2>
   <div class="chartbox">
     <svg id="psd-svg" viewBox="0 0 920 155" preserveAspectRatio="none"></svg>
   </div>
 </section>
-<section style="overflow-x:auto">
+<section id="clients-panel" class="live" style="overflow-x:auto">
   <h2>Connected Clients</h2>
-  <table>
+  <table id="clients-table">
     <thead><tr><th>Peer and location</th><th>Name</th><th>Listening to</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Samples today</th><th>Daily budget</th><th>Action</th></tr></thead>
     <tbody id="clients"><tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr></tbody>
   </table>
-</section>
-<section>
-  <h2>Client Traffic (Last 10 Minutes)</h2>
-  <div class="chartbox">
-    <svg id="traffic-svg" viewBox="0 0 920 170" preserveAspectRatio="none"></svg>
-    <div id="traffic-legend" class="legend"><span>No active traffic history</span></div>
-  </div>
 </section>
 <section id="ctrl-panel">
   <h2>Live Radio Control</h2>
@@ -473,7 +504,8 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <label>Sample Rate<select name="rate"></select></label>
     <label>Attenuation (dB)<select name="att_db"></select></label>
     <label>AGC<select name="agc"><option value="true">On</option><option value="false">Off</option></select></label>
-    <label>Preamp / LNA<select name="lna"><option value="false">Off</option><option value="true">On</option></select></label>
+)HTML")
+    + std::string(R"HTML(    <label>Preamp / LNA<select name="lna"><option value="false">Off</option><option value="true">On</option></select></label>
     <label>Quality<input name="quality" type="text" placeholder="floor:6 or bits:16"></label>
     <label>Coding<select name="coding"><option value="auto">auto</option><option value="samples">samples</option><option value="transform">transform</option></select></label>
     <label>Buffer (s)<input name="buffer_seconds" type="number" min="0.5" max="60" step="0.5"></label>
@@ -482,52 +514,48 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
     <label>Client Control<select name="allow_control"><option value="true">Allowed</option><option value="false">Locked</option></select></label>
     <label title="Keep the radio's serial number from SDR clients and from pages outside the home network">Serial Number<select name="hide_serial"><option value="true">Hidden</option><option value="false">Shown</option></select></label>
     <label id="tok-wrap" style="display:none">Auth Token<input id="token" type="password" placeholder="Bearer token"></label>
-    <button id="apply" type="submit">Apply</button>
+    <div class="formacts"><button id="apply" type="submit" disabled>Apply</button><button id="revert" type="button" class="quiet" disabled title="Drop what you changed here and show the radio's own settings again">Revert</button></div>
   </form>
-  <div class="msg" id="msg"></div>
+  <div class="msg" id="apply-note"></div>
+  <div class="msg" id="msg" role="status"></div>
 </section>
-<section id="dir-panel" style="display:none">
-  <h2>Airspy Directory</h2>
-  <form id="directory" class="form">
-    <label>List this server publicly<select name="directory_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
-    <label>Antenna<input name="directory_antenna" type="text" maxlength="200"></label>
-    <label>Location (lat °N, long °E)<input name="directory_location" type="text" placeholder="48.858, 2.294"></label>
-    <label>Description<input name="directory_description" type="text" maxlength="200"></label>
-    <label>Owner name (optional)<input name="directory_owner_name" type="text" maxlength="200" autocomplete="off"></label>
-    <label>Owner e-mail (optional)<input name="directory_owner_email" type="text" maxlength="200" autocomplete="off"></label>
-    <label>Outside listeners at a time<input name="directory_outside_max" type="number" min="0" step="1"></label>
-    <label>Outside listeners may tune<select name="directory_outside_tune"><option value="false">No</option><option value="true">Yes</option></select></label>
-    <label>Outside retunes per second<input name="directory_outside_tunes_per_sec" type="number" min="0" max="100" step="any" title="0 = no limit"></label>
-    <button type="submit">Apply</button>
-  </form>
-  <div class="msg" id="dir-status"></div>
-  <div class="msg" id="dir-place"></div>
-  <div class="msg">Everything typed here is public, and so is this network's internet address. An approximate location is enough.</div>
+<section id="traffic-panel" class="live">
+  <h2>Client Traffic (Last 10 Minutes)</h2>
+  <div class="chartbox">
+    <svg id="traffic-svg" viewBox="0 0 920 170" preserveAspectRatio="none"></svg>
+    <div id="traffic-legend" class="legend"><span>No active traffic history</span></div>
+  </div>
 </section>
-<section id="mcp-panel" style="display:none">
-  <h2>AI Assistant (MCP)</h2>
-  <form id="mcp" class="form">
-    <label>MCP endpoint<select name="mcp_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
-    <button type="submit">Apply</button>
-  </form>
-  <div class="msg" id="mcp-status"></div>
-  <div class="msg">When on, an AI assistant such as Claude can read what the radio can do, look at the band (a picture and a list of signals), record IQ samples to study, and see who is connected and how the server is used. It answers only the home network, or others with the auth token, and it retunes the radio only for those who may change settings here.</div>
-</section>
-<section id="ws-panel" style="display:none">
-  <h2>Browser Clients (WebSocket)</h2>
-  <form id="wsf" class="form">
-    <label>Browser clients<select name="websocket_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
-    <label>Browser clients may tune<select name="websocket_tune"><option value="false">No, they only listen</option><option value="true">When listeners from outside may</option></select></label>
-    <button type="submit">Apply</button>
-  </form>
-  <div class="msg" id="ws-status"></div>
-  <div class="msg">When on, programs that run in a web browser (such as WebAssembly ones) can connect at /ws and get the OpenShannon stream in WebSocket frames. Anyone may connect, from any web page; each is treated as a listener from outside, wherever it is, so the limits for outside listeners and the daily budget apply. They only listen unless they may tune here, and even then only if listeners from outside may tune. --ws-allow-origin lets only pages of the sites it names connect. A page served over https needs wss://: put a proxy such as Caddy or Nginx in front, and name it with --trusted-proxy.</div>
-</section>
-<section>
+<section id="log-panel">
   <h2>Activity Log <span class="zone"></span></h2>
   <div id="log" class="logbox"><div style="color:var(--muted)">Waiting for events...</div></div>
 </section>
-<section>
+<section id="visitors-panel" style="display:none">
+  <h2>Today, Since Midnight</h2>
+  <p style="color:var(--muted);margin:-4px 0 8px">Everyone outside the home network who connected since midnight, through the tunnel too. The daily budget also starts again at midnight.</p>
+  <div class="chartbox mapbox">
+    <svg id="world" viewBox="0 0 920 363" role="img" aria-label="World map of the addresses in the table below"><path id="land" fill="#2a3542" d=""/><g id="dots"></g></svg>
+    <div class="tip" id="tip"></div>
+  </div>
+  <div class="legend">
+    <span><span class="swatch" style="background:#2fbf4a;border-radius:50%;box-shadow:0 0 5px 3px rgba(61,220,92,.55)"></span>Streaming now</span>
+    <span><span class="swatch" style="background:#3987e5;border-radius:50%"></span>SDR client</span>
+    <span><span class="swatch" style="background:#d95926;border-radius:50%"></span>Turned away, not recognized, or web page only</span>
+    <span id="visitors-note"></span>
+  </div>
+  <div class="scrollx"><table style="margin-top:12px">
+    <thead><tr><th>Address</th><th>Client</th><th>Connections</th><th>Samples</th><th>Daily budget</th><th>First <span class="zone"></span></th><th>Last <span class="zone"></span></th><th>Action</th></tr></thead>
+    <tbody id="visitors"></tbody>
+  </table></div>
+  <form id="budget" class="form" style="margin-top:14px">
+    <label>Free up to (kS/s)<input name="free" type="number" min="0" step="any"></label>
+    <label>Daily budget (billion samples, 0 = no limit)<input name="daily" type="number" min="0" step="any"></label>
+    <button type="submit">Apply</button>
+  </form>
+  <div class="msg" id="budget-status"></div>
+  <div class="msg">Scroll on the map to zoom, drag to move it, double-click to see all of it. Locations are approximate, and an address behind a VPN shows where the VPN is. <a href="https://db-ip.com" style="color:var(--accent)">IP Geolocation by DB-IP</a></div>
+</section>
+<section id="bans-panel">
   <h2>Banned Addresses</h2>
   <table><tbody id="bans"><tr><td style="color:var(--muted)">Nobody is banned</td></tr></tbody></table>
   <div class="msg" id="ban-status"></div>
@@ -551,40 +579,69 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <div class="legend"><span>Less <span id="levels"></span> More</span><span id="listening-note"></span></div>
   <div class="msg"><span id="hours-note"></span> A frequency counts once a client has stayed on it for 10 seconds. A full-band stream counts at its center.</div>
 </section>
-<section id="visitors-panel" style="display:none">
-  <h2>Today, Since Midnight</h2>
-  <p style="color:var(--muted);margin:-4px 0 8px">Everyone outside the home network who connected since midnight, through the tunnel too. The daily budget also starts again at midnight.</p>
-  <div class="chartbox mapbox">
-    <svg id="world" viewBox="0 0 920 363" role="img" aria-label="World map of the addresses in the table below"><path id="land" fill="#2a3542" d=""/><g id="dots"></g></svg>
-    <div class="tip" id="tip"></div>
-  </div>
-  <div class="legend">
-    <span><span class="swatch" style="background:#2fbf4a;border-radius:50%;box-shadow:0 0 5px 3px rgba(61,220,92,.55)"></span>Streaming now</span>
-    <span><span class="swatch" style="background:#3987e5;border-radius:50%"></span>SDR client</span>
-    <span><span class="swatch" style="background:#d95926;border-radius:50%"></span>Turned away, not recognized, or web page only</span>
-    <span id="visitors-note"></span>
-  </div>
-  <table style="margin-top:12px">
-    <thead><tr><th>Address</th><th>Client</th><th>Connections</th><th>Samples</th><th>Daily budget</th><th>First <span class="zone"></span></th><th>Last <span class="zone"></span></th><th>Action</th></tr></thead>
-    <tbody id="visitors"></tbody>
-  </table>
-  <form id="budget" class="form" style="margin-top:14px">
-    <label>Free up to (kS/s)<input name="free" type="number" min="0" step="any"></label>
-    <label>Daily budget (billion samples, 0 = no limit)<input name="daily" type="number" min="0" step="any"></label>
+<section id="dir-panel" style="display:none">
+  <h2>Airspy Directory</h2>
+  <form id="directory" class="form">
+    <label>List this server publicly<select name="directory_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
+    <label>Antenna<input name="directory_antenna" type="text" maxlength="200"></label>
+    <label>Location (lat °N, long °E)<input name="directory_location" type="text" placeholder="48.858, 2.294"></label>
+    <label>Description<input name="directory_description" type="text" maxlength="200"></label>
+    <label>Owner name (optional)<input name="directory_owner_name" type="text" maxlength="200" autocomplete="off"></label>
+    <label>Owner e-mail (optional)<input name="directory_owner_email" type="text" maxlength="200" autocomplete="off"></label>
+    <label>Outside listeners at a time<input name="directory_outside_max" type="number" min="0" step="1"></label>
+    <label>Outside listeners may tune<select name="directory_outside_tune"><option value="false">No</option><option value="true">Yes</option></select></label>
+    <label>Outside retunes per second<input name="directory_outside_tunes_per_sec" type="number" min="0" max="100" step="any" title="0 = no limit"></label>
     <button type="submit">Apply</button>
   </form>
-  <div class="msg" id="budget-status"></div>
-  <div class="msg">Scroll on the map to zoom, drag to move it, double-click to see all of it. Locations are approximate, and an address behind a VPN shows where the VPN is. <a href="https://db-ip.com" style="color:var(--accent)">IP Geolocation by DB-IP</a></div>
+  <div class="msg" id="dir-status"></div>
+  <div class="msg" id="dir-place"></div>
+  <div class="msg">Everything typed here is public, and so is this network's internet address. An approximate location is enough.</div>
 </section>
+<section id="ws-panel" style="display:none">
+  <h2>Browser Clients (WebSocket)</h2>
+  <form id="wsf" class="form">
+    <label>Browser clients<select name="websocket_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
+    <label>Browser clients may tune<select name="websocket_tune"><option value="false">No, they only listen</option><option value="true">When listeners from outside may</option></select></label>
+    <button type="submit">Apply</button>
+  </form>
+  <div class="msg" id="ws-status"></div>
+  <div class="msg">When on, programs that run in a web browser (such as WebAssembly ones) can connect at /ws and get the OpenShannon stream in WebSocket frames. Anyone may connect, from any web page; each is treated as a listener from outside, wherever it is, so the limits for outside listeners and the daily budget apply. They only listen unless they may tune here, and even then only if listeners from outside may tune. --ws-allow-origin lets only pages of the sites it names connect. A page served over https needs wss://: put a proxy such as Caddy or Nginx in front, and name it with --trusted-proxy.</div>
+</section>
+<section id="mcp-panel" style="display:none">
+  <h2>AI Assistant (MCP)</h2>
+  <form id="mcp" class="form">
+    <label>MCP endpoint<select name="mcp_enabled"><option value="false">Off</option><option value="true">On</option></select></label>
+    <button type="submit">Apply</button>
+  </form>
+  <div class="msg" id="mcp-status"></div>
+  <div class="msg">When on, an AI assistant such as Claude can read what the radio can do, look at the band (a picture and a list of signals), record IQ samples to study, and see who is connected and how the server is used. It answers only the home network, or others with the auth token, and it retunes the radio only for those who may change settings here.</div>
+</section>
+<div id="say" role="status" aria-live="polite"></div>
 <dialog id="ban-ask">
   <p>Ban <strong id="ban-ip"></strong><span id="ban-who"></span>? It is cut off at once and refused until you remove the ban.</p>
   <form method="dialog"><button value="no" class="quiet" autofocus>Cancel</button><button value="yes" class="btn-sm">Ban</button></form>
 </dialog>
 <script>
 const $=id=>document.getElementById(id);
+let lastState=null, readOnly=false, sayT=0;
+// What an action did, said where it can be seen whatever part of the page is in view.
+function say(text,bad){
+  const el=$('say');
+  el.textContent=text;el.className=bad?'err':'';el.style.display='block';
+  clearTimeout(sayT);sayT=setTimeout(()=>el.style.display='none',bad?12000:6000);
+}
+// The server's refusal in words: its "error" if it sent one, and never the raw reply.
+function errText(status,txt){
+  let e='';
+  try{e=JSON.parse(txt).error||'';}catch(_){}
+  return e?e.charAt(0).toUpperCase()+e.slice(1)+'.':status===401?'The auth token is missing or wrong.':'The server answered '+status+' and changed nothing.';
+}
+const redraw=()=>setTimeout(()=>lastState&&render(lastState));   // after the mouse counts as up again
+const whoIs=id=>{const c=((lastState||{}).clients||[]).find(c=>c.id===id);return c?c.peer+(c.name?' ('+c.name+')':''):'The client';};
 )HTML")
     + R"HTML(const places=new Map();                                     // address -> where it is, from the clients and the visitors
 const ipOf=p=>p.lastIndexOf(':')>0?p.slice(0,p.lastIndexOf(':')).replace(/^\[|\]$/g,''):p;
+const homes=new Map();                                      // address -> whether the server counts it as the home network
 function placeOf(ip){return places.get(ip)||(atHome(ip)?'Home network':'');}
 function isLoop(ip){return ip==='127.0.0.1'||ip==='::1';}
 function placeLine(ip){const p=placeOf(ip);return p?'<br><small>'+esc(p)+'</small>':'';}
@@ -618,8 +675,28 @@ function renderLog(events){
   setList($('log'),events.slice().reverse().map(e=>'<div class="logrow"><span class="logts">'+clock(e.time,withSeconds)+'</span><span class="logip">'+esc(e.ip)+(e.ip&&placeOf(e.ip)?'<small>'+esc(placeOf(e.ip))+'</small>':'')+'</span><span>'+esc(e.msg)+'</span></div>').join(''));
 }
 const form=$('settings');
-let dirty=false, ratesInit=false;
-form.addEventListener('input',()=>dirty=true);
+let ratesInit=false;
+const changed=new Set();                                    // the fields edited here; only these are sent, the rest follow the radio
+const RADIO=['centre_hz','rate','att_db','agc','lna','quality','coding'];
+function showChanged(){
+  for(const el of form.elements)if(el.name)el.parentNode.classList.toggle('changed',changed.has(el.name));
+  $('apply').disabled=readOnly||!changed.size;
+  $('revert').disabled=!changed.size;
+  const n=((lastState||{}).clients||[]).length;
+  $('apply-note').textContent=n&&RADIO.some(k=>changed.has(k))?'Applying this changes what '+(n===1?'the one connected listener receives':'all '+n+' connected listeners receive')+' at once.':'';
+}
+form.addEventListener('input',e=>{
+  if(!e.target.name)return;
+  changed.add(e.target.name);e.target.removeAttribute('aria-invalid');
+  showChanged();
+});
+$('revert').addEventListener('click',()=>{
+  changed.clear();
+  for(const el of form.elements)el.removeAttribute('aria-invalid');
+  $('msg').textContent='';
+  if(lastState)render(lastState);
+  showChanged();
+});
 const fmtSamples=n=>n>=1e9?(n/1e9).toFixed(2)+' G':n>=1e6?(n/1e6).toFixed(1)+' M':(n/1e3).toFixed(0)+' k';
 const fmtTime=sec=>sec>=5400?(sec/3600).toFixed(1)+' h':sec>=60?Math.round(sec/60)+' min':Math.round(sec)+' s';
 function budgetBar(used,all){
@@ -633,8 +710,8 @@ function budgetText(c,s){
   const left=s.budget_samples-c.budget_used;
   return budgetBar(c.budget_used,s.budget_samples)+(left>0?', '+fmtTime(left/c.rate)+' left':'');
 }
-// The server refuses to ban these.
-const atHome=ip=>!/^\d+\.\d+\.\d+\.\d+$/.test(ip)||/^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|127\.0\.0\.1$)/.test(ip);
+// The server refuses to ban these. It says which they are; an address it has said nothing about can be banned.
+const atHome=ip=>homes.has(ip)?homes.get(ip):isLoop(ip);
 // Redraws a list only when it changed, and never while text in it is selected, so that it can be copied.
 let pressed=false;                                          // nor while the mouse is down, or a click on a button would be lost
 addEventListener('pointerdown',()=>pressed=true,true);
@@ -645,15 +722,53 @@ function setList(el,html){
   if(sel&&!sel.isCollapsed&&(el.contains(sel.anchorNode)||el.contains(sel.focusNode)))return;
   el.innerHTML=html;el.drawn=html;
 }
+// Draws the rows of a table in place, one for each id, and only the cells that changed: a button keeps the keyboard's
+// focus, and a click on it is never lost to a redraw.
+function patchRows(tb,rows,empty){
+  const sel=getSelection();
+  if(sel&&!sel.isCollapsed&&(tb.contains(sel.anchorNode)||tb.contains(sel.focusNode)))return;
+  if(!rows.length){if(tb.keyed&&!pressed){tb.keyed=false;tb.drawn=null;}if(!tb.keyed)setList(tb,empty);return;}
+  if(!tb.keyed){if(pressed)return;tb.innerHTML='';tb.drawn=null;tb.keyed=true;}
+  const have=new Map([...tb.children].map(tr=>[tr.dataset.id,tr]));
+  let at=null;
+  for(const r of rows){
+    let tr=have.get(String(r.id));
+    if(!tr){
+      tr=document.createElement('tr');tr.dataset.id=r.id;
+      for(const c of r.cells){const td=document.createElement('td');if(c.l)td.dataset.l=c.l;if(c.wide)td.className='wide';tr.appendChild(td);}
+    }
+    have.delete(String(r.id));
+    const want=at?at.nextSibling:tb.firstChild;
+    if(want!==tr)tb.insertBefore(tr,want);
+    r.cells.forEach((c,i)=>{
+      const td=tr.children[i];
+      if(td.drawn===c.html||(pressed&&td.querySelector('button')))return;
+      const k=td.contains(document.activeElement)?document.activeElement.dataset.k:'';
+      td.innerHTML=c.html;td.drawn=c.html;
+      if(k){const b=td.querySelector('[data-k="'+k+'"]');if(b&&!b.disabled)b.focus();}
+    });
+    at=tr;
+  }
+  for(const tr of have.values())tr.remove();
+}
+let armed=0, armT=0;                                        // the client whose Disconnect was pressed once
 function render(s){
+  lastState=s;
+  if(readOnly!==!!s.read_only){
+    readOnly=!!s.read_only;
+    document.body.classList.toggle('ro',readOnly);
+    for(const el of document.querySelectorAll('form:not([method=dialog]) input,form:not([method=dialog]) select,form:not([method=dialog]) button'))if(el.id!=='token')el.disabled=readOnly;
+    showChanged();
+    if(got.usage)renderUsage(got.usage);
+  }
+  const gone=document.body.classList.contains('lost'), off=readOnly||gone?'disabled ':'';
   $('title').textContent=s.server||'OpenSpyServer';
-  const now=new Set((s.clients||[]).filter(c=>c.streaming&&!c.home&&c.peer!=='hidden').map(c=>c.peer.slice(0,c.peer.lastIndexOf(':'))));
-  for(const c of s.clients||[])if(c.peer!=='hidden'&&(c.home||c.place))places.set(ipOf(c.peer),c.home?'Home network':c.place);
+  const now=new Set((s.clients||[]).filter(c=>c.streaming&&!c.home&&c.peer!=='hidden').map(c=>ipOf(c.peer)));
+  for(const c of s.clients||[])if(c.peer!=='hidden'){if(c.home)homes.set(ipOf(c.peer),true);if(c.home||c.place)places.set(ipOf(c.peer),c.home?'Home network':c.place);}
   if([...now].join()!==[...live].join()){live=now;if(spots.length)drawMap();if(got.usage)renderUsage(got.usage);}
   $('sub').textContent=[s.device||'No device',s.serial?('SN '+s.serial):'',s.station].filter(Boolean).join(' · ');
   const st=$('status');
-  st.textContent=s.radio_running?'Radio Streaming':'Radio Idle';
-  st.className='badge'+(s.radio_running?' on':'');
+  if(!gone){st.textContent=s.radio_running?'Radio Streaming':'Radio Idle';st.className='badge'+(s.radio_running?' on':'');}
   $('freq').textContent=(s.centre_hz/1e6).toFixed(6)+' MHz';
   $('rate').textContent=(s.rate/1e3).toFixed(0)+' kS/s';
   const fMin=(s.centre_hz-s.rate/2)/1e6, fMax=(s.centre_hz+s.rate/2)/1e6;
@@ -665,7 +780,6 @@ function render(s){
   $('rf').textContent=s.radio_lost+' / '+s.rf_clipped;
   $('enc').textContent=s.encode_ms.toFixed(2)+' ms';
   $('tok-wrap').style.display=s.auth_required?'flex':'none';
-  $('apply').disabled=!!s.read_only;
   if(!ratesInit&&s.rates&&s.rates.length){
     const sel=form.elements.rate;sel.innerHTML='';
     for(const r of s.rates){const o=document.createElement('option');o.value=r;o.textContent=(r/1e3)+' kS/s';sel.appendChild(o);}
@@ -675,24 +789,44 @@ function render(s){
     form.elements.agc.parentNode.style.display=s.has_agc?'':'none';
     form.elements.lna.parentNode.style.display=s.has_lna?'':'none';
   }
-  if(!dirty){
-    form.elements.centre_hz.value=s.centre_hz;
-    if(ratesInit)form.elements.rate.value=s.rate;
-    if(ratesInit)form.elements.att_db.value=s.att_steps.reduce((b,a)=>Math.abs(a-s.att_db)<Math.abs(b-s.att_db)?a:b,s.att_steps[0]);
-    form.elements.agc.value=String(s.agc);
-    form.elements.lna.value=String(s.lna);
-    form.elements.quality.value=s.quality;
-    form.elements.coding.value=s.coding;
-    form.elements.buffer_seconds.value=s.buffer_seconds;
-    form.elements.fft_size.value=String(s.fft_size);
-    form.elements.fft_fps.value=s.fft_fps;
-    form.elements.allow_control.value=String(s.allow_control);
-    form.elements.hide_serial.value=String(s.hide_serial);
-  }
+  const put=(name,v)=>{if(!changed.has(name))form.elements[name].value=v;};   // what was edited here is left alone
+  put('centre_hz',s.centre_hz);
+  if(ratesInit)put('rate',s.rate);
+  if(ratesInit)put('att_db',s.att_steps.reduce((b,a)=>Math.abs(a-s.att_db)<Math.abs(b-s.att_db)?a:b,s.att_steps[0]));
+  put('agc',String(s.agc));
+  put('lna',String(s.lna));
+  put('quality',s.quality);
+  put('coding',s.coding);
+  put('buffer_seconds',s.buffer_seconds);
+  put('fft_size',String(s.fft_size));
+  put('fft_fps',s.fft_fps);
+  put('allow_control',String(s.allow_control));
+  put('hide_serial',String(s.hide_serial));
+  showChanged();
   const fmtRate=mbps=>mbps>=1?mbps.toFixed(2)+' Mbps':(mbps*1000).toFixed(0)+' kbps';
   const tb=$('clients');
-  if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr>');}
-  else{setList(tb,s.clients.map(c=>'<tr><td><span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small></td><td>'+esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small></td><td>'+tunedText(c)+'</td><td>'+esc(c.format||'-')+(c.packing&&c.packing!=='rice'?' · '+esc(c.packing.replace('+',' + ')):'')+'<br><small>'+esc(c.protocol)+'</small></td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><span class="acts"><button type="button" class="btn-sm quiet" '+(s.read_only||!s.allow_control||c.can_control?'disabled ':'')+'title="'+(c.can_control?'This client has control of the radio':!s.allow_control?'Client Control is locked':'Let this client tune the radio, whatever the settings for outside and browser clients say')+'" onclick="giveControl('+c.id+')">Give control</button><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></span></td></tr>').join(''));}
+  const holder=(s.clients||[]).find(c=>c.can_control);
+  patchRows(tb,(s.clients||[]).map(c=>{
+    const ip=c.peer==='hidden'?'':ipOf(c.peer);
+    const give='<button type="button" class="btn-sm quiet" data-k="give" '+(off||!s.allow_control||c.can_control?'disabled ':'')+'title="'+(c.can_control?'This client has control of the radio':!s.allow_control?'Client Control is locked':'Let this client tune the radio, whatever the settings for outside and browser clients say.'+(holder?' '+esc(holder.peer)+' will only listen.':''))+'" onclick="giveControl('+c.id+')">Give control</button>';
+    const back=c.control_given?'<button type="button" class="btn-sm quiet" data-k="back" '+off+'title="Take control back from this client. The settings then choose who tunes." onclick="takeBack()">Take back</button>':'';
+)HTML"
+    + R"HTML(    const cut='<button type="button" class="btn-sm'+(armed===c.id?'':' quiet')+'" data-k="cut" '+off+'onclick="disconnectClient('+c.id+')">'+(armed===c.id?'Confirm disconnect':'Disconnect')+'</button>';
+    const ban=ip&&!c.home&&!isLoop(ip)&&!banned.has(ip)?'<button type="button" class="btn-sm quiet" data-k="ban" '+off+'onclick="askBan(\''+esc(ip)+'\')">Ban</button>':'';
+    return {id:c.id,cells:[
+      {wide:1,html:'<span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small>'},
+      {l:'Name',html:esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small>'},
+      {l:'Listening to',html:tunedText(c)},
+      {l:'Format',html:esc(c.format||'-')+(c.packing&&c.packing!=='rice'?' · '+esc(c.packing.replace('+',' + ')):'')+'<br><small>'+esc(c.protocol)+'</small>'},
+      {l:'Control',html:c.can_control?'<span class="holder">Controls the radio</span>':'Listens'},
+      {l:'Rate',html:(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')},
+      {l:'Bitrate',html:fmtRate(c.tx_mbps)},
+      {l:'Dropped',html:String(c.dropped_samples)},
+      {l:'Queue',html:c.queue_fill_pct.toFixed(0)+'%'},
+      {l:'Samples today',html:fmtSamples(c.samples_today)},
+      {l:'Daily budget',html:budgetText(c,s)},
+      {wide:1,html:'<span class="acts">'+give+back+cut+ban+'</span>'}]};
+  }),'<tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr>');
   renderTrafficChart(s.clients||[]);
   if(s.events&&s.events.length)renderLog(s.events);
 }
@@ -711,7 +845,8 @@ function tunedText(c){
 const COLORS=['#22c55e','#3b82f6','#f59e0b','#a855f7','#ec4899','#14b8a6'];
 function renderPsd(bins,fc,rate,running,clients){
   const svg=$('psd-svg');
-  const W=920, H=155, L=52, R=12, T=10, B=24, PW=W-L-R, PH=H-T-B;
+  const W=Math.max(300,Math.round(svg.clientWidth)||920), H=155, L=52, R=12, T=10, B=24, PW=W-L-R, PH=H-T-B;
+  svg.setAttribute('viewBox','0 0 '+W+' '+H);
   if(!running||!bins.length){
     svg.innerHTML='<text x="'+(W/2)+'" y="'+(H/2)+'" text-anchor="middle" fill="#8b98a8" font-size="12" font-family="system-ui,sans-serif">'+(running?'Waiting for spectrum...':'Radio idle — start a client stream to view live PSD')+'</text>';
     return;
@@ -754,7 +889,8 @@ function renderPsd(bins,fc,rate,running,clients){
 }
 function renderTrafficChart(clients){
   const svg=$('traffic-svg'), leg=$('traffic-legend');
-  const W=920, H=170, L=68, R=12, T=12, B=24, PW=W-L-R, PH=H-T-B;
+  const W=Math.max(300,Math.round(svg.clientWidth)||920), H=170, L=68, R=12, T=12, B=24, PW=W-L-R, PH=H-T-B;
+  svg.setAttribute('viewBox','0 0 '+W+' '+H);
   const active=clients.filter(c=>c.tx_history&&c.tx_history.length);
   if(!active.length){
     svg.innerHTML='<text x="'+(W/2)+'" y="'+(H/2)+'" text-anchor="middle" fill="#8b98a8" font-size="12" font-family="system-ui,sans-serif">Waiting for client traffic...</text>';
@@ -800,46 +936,53 @@ function renderTrafficChart(clients){
   leg.innerHTML=legItems.join('');
 }
 async function clientAction(path,id,done){
-  const headers={'Content-Type':'application/json'};
-  const tok=$('token').value.trim();
-  if(tok)headers['Authorization']='Bearer '+tok;
+  const who=whoIs(id);
   try{
-    const r=await fetch(path,{method:'POST',headers,body:JSON.stringify({id})});
+    const r=await fetch(path,{method:'POST',headers:dirHeaders(),body:JSON.stringify({id})});
     const txt=await r.text();
-    $('msg').textContent=r.ok?'Client #'+id+' '+done:'Error '+r.status+': '+txt;
-    if(r.ok)render(JSON.parse(txt));
-  }catch(err){$('msg').textContent='Request failed: '+err;}
+    if(r.ok){say(done(who));render(JSON.parse(txt));}else say(errText(r.status,txt),true);
+  }catch(err){say('The server did not answer, so nothing was changed.',true);}
 }
-function disconnectClient(id){return clientAction('/api/disconnect',id,'disconnected.');}
-function giveControl(id){return clientAction('/api/control',id,'now controls the radio.');}
+// Disconnect takes two presses of the same button: the first asks, and the question goes away by itself.
+function disconnectClient(id){
+  clearTimeout(armT);
+  if(armed!==id){armed=id;armT=setTimeout(()=>{armed=0;redraw();},4000);redraw();return;}
+  armed=0;
+  return clientAction('/api/disconnect',id,who=>who+' is disconnected. It can connect again; Ban keeps an address out.');
+}
+function giveControl(id){
+  const was=((lastState||{}).clients||[]).find(c=>c.can_control);
+  return clientAction('/api/control',id,who=>who+' now controls the radio.'+(was&&was.id!==id?' '+was.peer+' only listens.':''));
+}
+function takeBack(){return clientAction('/api/control',0,()=>'Control is taken back. The settings choose who tunes.');}
 form.addEventListener('submit',async e=>{
   e.preventDefault();
-  const payload={
-    centre_hz:Number(form.elements.centre_hz.value),
-    rate:Number(form.elements.rate.value),
-)HTML"
-    + R"HTML(    att_db:Number(form.elements.att_db.value),
-    agc:form.elements.agc.value==='true',
-    lna:form.elements.lna.value==='true',
-    quality:form.elements.quality.value.trim(),
-    coding:form.elements.coding.value,
-    buffer_seconds:Number(form.elements.buffer_seconds.value),
-    fft_size:Number(form.elements.fft_size.value),
-    fft_fps:Number(form.elements.fft_fps.value),
-    allow_control:form.elements.allow_control.value==='true',
-    hide_serial:form.elements.hide_serial.value==='true'
+  const el=form.elements, num=k=>Number(el[k].value), yes=k=>el[k].value==='true';
+  const read={centre_hz:num,rate:num,att_db:num,buffer_seconds:num,fft_size:num,fft_fps:num,agc:yes,lna:yes,allow_control:yes,hide_serial:yes,quality:k=>el[k].value.trim(),coding:k=>el[k].value};
+  const payload={}, msg=$('msg');
+  const fail=(text,field)=>{
+    msg.textContent=text;msg.className='msg err';say(text,true);
+    if(field){el[field].setAttribute('aria-invalid','true');el[field].focus();}
   };
-  const headers={'Content-Type':'application/json'};
-  const tok=$('token').value.trim();
-  if(tok)headers['Authorization']='Bearer '+tok;
+  for(const k of changed){
+    if(el[k].value.trim()==='')return fail(el[k].parentNode.firstChild.textContent.trim()+' needs a value.',k);
+    payload[k]=read[k](k);
+  }
   try{
-    const r=await fetch('/api/settings',{method:'POST',headers,body:JSON.stringify(payload)});
+    const r=await fetch('/api/settings',{method:'POST',headers:dirHeaders(),body:JSON.stringify(payload)});
     const txt=await r.text();
-    $('msg').textContent=r.ok?'Settings applied.':'Error '+r.status+': '+txt;
-    if(r.ok)dirty=false;
-  }catch(err){$('msg').textContent='Request failed: '+err;}
+    if(!r.ok){
+      const text=errText(r.status,txt), field=[...changed].find(k=>text.toLowerCase().includes(k.split('_')[0]));
+      return fail(text+(field==='quality'?' Quality is floor:N, for N dB below the noise floor, or bits:N.':''),field);
+    }
+    changed.clear();
+    msg.className='msg';msg.textContent='Settings applied at '+clock(Date.now()/1000,withSeconds)+(utc?' UTC':'')+'.';
+    say(msg.textContent);
+    try{render(JSON.parse(txt));}catch(_){showChanged();}
+  }catch(err){fail('The server did not answer, so nothing was changed.');}
 });
-const dform=$('directory');
+)HTML"
+    + R"HTML(const dform=$('directory');
 let ddirty=false;
 // Says which way the numbers point, since a forgotten minus puts the station on the other side of the world.
 function readLocation(){
@@ -906,7 +1049,7 @@ bform.addEventListener('submit',e=>{
 pollUsage();setInterval(pollUsage,3000);
 function renderBans(d){
   banned.clear();for(const ip of d.banned)banned.add(ip);
-  setList($('bans'),!d.banned.length?'<tr><td style="color:var(--muted)">Nobody is banned</td></tr>':d.banned.map(ip=>'<tr><td>'+esc(ip)+placeLine(ip)+'</td><td><button type="button" class="btn-sm" onclick="setBan(\''+esc(ip)+'\',false)">Remove</button></td></tr>').join(''));
+  setList($('bans'),!d.banned.length?'<tr><td style="color:var(--muted)">Nobody is banned</td></tr>':d.banned.map(ip=>'<tr><td>'+esc(ip)+placeLine(ip)+'</td><td><button type="button" class="btn-sm quiet" '+(readOnly?'disabled ':'')+'onclick="setBan(\''+esc(ip)+'\',false)">Remove</button></td></tr>').join(''));
 }
 async function pollBans(){
   try{const r=await fetch('/api/bans',{headers:dirHeaders()});if(r.ok)renderBans(await r.json());}catch(_){}
@@ -915,12 +1058,13 @@ async function setBan(ip,banned){
   try{
     const r=await fetch('/api/bans',{method:'POST',headers:dirHeaders(),body:JSON.stringify({ip,banned})});
     const d=await r.json();
-    $('ban-status').textContent=!r.ok?'Not changed: '+d.error:banned?ip+' is banned. To undo it, use Remove in the list above.':'The ban on '+ip+' is removed.';
-    if(r.ok){renderBans(d);pollUsage();pollVisitors();}
-  }catch(err){$('ban-status').textContent='Request failed: '+err;}
+    $('ban-status').textContent=!r.ok?'Not changed: '+d.error:banned?ip+' is banned. To undo it, use Remove under Banned Addresses.':'The ban on '+ip+' is removed.';
+    say($('ban-status').textContent,!r.ok);
+    if(r.ok){renderBans(d);pollUsage();pollVisitors();redraw();}
+  }catch(err){$('ban-status').textContent='The server did not answer, so nothing was changed.';say($('ban-status').textContent,true);}
 }
 const banned=new Set();
-const banButton=ip=>atHome(ip)?'':banned.has(ip)?'<small style="margin-left:6px">Banned</small>':'<button type="button" class="btn-sm" onclick="askBan(\''+esc(ip)+'\')">Ban</button>';
+const banButton=ip=>atHome(ip)?'':banned.has(ip)?'<small style="margin-left:6px">Banned</small>':'<button type="button" class="btn-sm" '+(readOnly?'disabled ':'')+'onclick="askBan(\''+esc(ip)+'\')">Ban</button>';
 let known=[];                                               // the visitors, to say who an address is
 function askBan(ip){
   const v=known.find(v=>v.ip===ip);
@@ -1024,6 +1168,7 @@ function renderVisitors(d){
   got.visitors=d;
   $('visitors-panel').style.display='';
   known=d.visitors;
+  for(const v of known)homes.set(v.ip,!!v.home);
   for(const v of known)if(v.country||v.city)places.set(v.ip,where(v));
   const all=d.visitors.sort((a,b)=>b.last-a.last), at={};
   for(const v of all)if(v.lat!==undefined){
@@ -1045,7 +1190,7 @@ function renderToday(){              // the visitors and the samples of the day,
   for(const v of got.visitors?got.visitors.visitors:[])rows.set(v.ip,{ip:v.ip,v});
   for(const x of u?u.today:[]){if(!rows.has(x.ip))rows.set(x.ip,{ip:x.ip});rows.get(x.ip).u=x;}
   const list=[...rows.values()].sort((a,b)=>(b.u?b.u.counted:0)-(a.u?a.u.counted:0)||(b.u?b.u.samples:0)-(a.u?a.u.samples:0)||lastOf(b)-lastOf(a));
-  setList($('visitors'),list.length?list.map(r=>'<tr><td><span style="white-space:nowrap">'+(live.has(r.ip)?'<span class="live-dot" title="Streaming now"></span>':'')+esc(r.ip)+'</span>'+(isLoop(r.ip)?'<br><small>Through the tunnel (address not passed on)</small>':placeLine(r.ip))+'</td><td>'+esc(r.v?what(r.v):r.u.name)+'</td><td>'+(r.v?r.v.count:'')+'</td><td>'+(r.u?fmtSamples(r.u.samples):'')+'</td><td>'+(!r.u?'':u.budget_samples?budgetBar(r.u.counted,u.budget_samples):'no limit')+'</td><td>'+(r.v?when(r.v.first):'')+'</td><td>'+when(lastOf(r))+'</td><td class="act">'+(r.u?'<button type="button" class="btn-sm quiet" onclick="postUsage({reset:\''+esc(r.ip)+'\'})">Reset</button>':'')+banButton(r.ip)+'</td></tr>').join(''):'<tr><td colspan="8" style="color:var(--muted)">Nobody from outside since midnight</td></tr>');
+  setList($('visitors'),list.length?list.map(r=>'<tr><td><span style="white-space:nowrap">'+(live.has(r.ip)?'<span class="live-dot" title="Streaming now"></span>':'')+esc(r.ip)+'</span>'+(isLoop(r.ip)?'<br><small>Through the tunnel (address not passed on)</small>':placeLine(r.ip))+'</td><td>'+esc(r.v?what(r.v):r.u.name)+'</td><td>'+(r.v?r.v.count:'')+'</td><td>'+(r.u?fmtSamples(r.u.samples):'')+'</td><td>'+(!r.u?'':u.budget_samples?budgetBar(r.u.counted,u.budget_samples):'no limit')+'</td><td>'+(r.v?when(r.v.first):'')+'</td><td>'+when(lastOf(r))+'</td><td class="act">'+(r.u?'<button type="button" class="btn-sm quiet" '+(readOnly?'disabled ':'')+'onclick="postUsage({reset:\''+esc(r.ip)+'\'})">Reset</button>':'')+banButton(r.ip)+'</td></tr>').join(''):'<tr><td colspan="8" style="color:var(--muted)">Nobody from outside since midnight</td></tr>');
 }
 function showTip(e){
   const box=$('world').getBoundingClientRect(), k=view.w/box.width, x=view.x+(e.clientX-box.left)*k, y=view.y+(e.clientY-box.top)*k, tip=$('tip');
@@ -1134,9 +1279,21 @@ wform.addEventListener('submit',async e=>{
 });
 pollWs();setInterval(pollWs,3000);
 const es=new EventSource('/events');
-es.onmessage=e=>{try{render(JSON.parse(e.data));}catch(_){}};
-es.onerror=()=>{$('status').textContent='Reconnecting...';$('status').className='badge';};
-fetch('/api/state').then(r=>r.json()).then(render).catch(()=>{});
+let lastAt=0;                                               // when the server was last heard from
+// Says so across the page when the server is gone, and stops offering what cannot be done meanwhile.
+function alive(ok){
+  if(ok)lastAt=Date.now()/1000;
+  if(document.body.classList.contains('lost')===!ok)return;
+  document.body.classList.toggle('lost',!ok);
+  if(!ok){
+    $('lost').textContent='The connection to the server is lost. '+(lastAt?'This page shows what it last sent, at '+clock(lastAt,withSeconds)+(utc?' UTC':'')+'.':'Nothing has arrived yet.')+' Trying again...';
+    $('status').textContent='Connection lost';$('status').className='badge bad';
+    if(lastState)render(lastState);
+  }
+}
+es.onmessage=e=>{let s;try{s=JSON.parse(e.data);}catch(_){return;}alive(true);render(s);};
+es.onerror=()=>alive(false);
+fetch('/api/state').then(r=>r.json()).then(s=>{alive(true);render(s);}).catch(()=>alive(false));
 </script>
 </body>
 </html>

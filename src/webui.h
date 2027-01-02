@@ -68,6 +68,7 @@ struct ClientSnapshot {
     bool inBand = true;       // whether that is in the radio's band
     uint32_t connectedSec = 0;
     bool canControl = false;
+    bool controlGiven = false;   // the owner handed it control on the page, and it still has it
     bool home = true;
     bool fftOnly = false;
     uint64_t samplesToday = 0, budgetUsed = 0;   // of its address, since midnight
