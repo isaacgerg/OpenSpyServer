@@ -316,7 +316,7 @@ TEST(aListenOnlyBrowserClientChoosesItsOwnPacking)
     WsClient c(server.port());
     std::string m;
     CHECK(c.next(m) == 2 && ossType(m) == 1);
-    CHECK(m.find("\niq_coders=rice,arith\n") != std::string::npos);
+    CHECK(m.find("\niq_coders=rice,arith,arith2\n") != std::string::npos);
     c.sendFrame(2, ossMessage(16, "iq_coders=rice,arith\niq_coder=arith\n"));
     c.sendFrame(2, ossMessage(18, "done"));                    // a Ping: its Pong follows the answer to the Set
     bool chosen = false, listenOnly = false, pong = false;

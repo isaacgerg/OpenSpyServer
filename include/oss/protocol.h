@@ -90,17 +90,20 @@ bool parseHexCaps(std::string_view text, uint64_t& out);
 // ---- IQ blocks ----
 // A block names how it is packed in three layers: the representation (IqHeader::codec, how the integers become
 // samples), the integer coder (IqHeader::coder) and the wrapper around the coder's output (IqHeader::wrap).
-constexpr uint8_t CoderRice = 0, CoderArith = 1;
+constexpr uint8_t CoderRice = 0, CoderArith = 1, CoderArith2 = 2;
 constexpr uint8_t WrapNone = 0, WrapZstd = 1, WrapXz = 2;
-/// The names of the coders and wrappers in text messages. "unknown" and nothing for an id or name there is none for.
+/// The names of the coders, wrappers, and lossy representations in text messages.
 const char* coderName(uint8_t id);
 const char* wrapName(uint8_t id);
+const char* lossyName(uint8_t id);
 std::optional<uint8_t> coderId(std::string_view name);
 std::optional<uint8_t> wrapId(std::string_view name);
+std::optional<uint8_t> lossyId(std::string_view name);
 /// The items of a comma-separated list, without the space around them; empty ones are left out.
 std::vector<std::string> parseList(std::string_view text);
-constexpr uint8_t CodecRice = 1;            ///< samples rounded to the step, then Rice coded
-constexpr uint8_t CodecTransformRice = 2;   ///< the block's DFT rounded to the step, then Rice coded
+constexpr uint8_t CodecRice = 1;            ///< samples rounded to the step, then coded
+constexpr uint8_t CodecTransformRice = 2;   ///< the block's DFT rounded to the step, then coded
+constexpr uint8_t CodecPns = 64;            ///< lossy: active DFT bins + 64-band parametric noise substitution
 /// A block is transformed in consecutive pieces of 2^transformLog2 samples (see IqHeader).
 constexpr uint8_t MinTransformLog2 = 8, MaxTransformLog2 = 16, PreferredTransformLog2 = 11;
 /// Which codec encodeIq uses. Auto picks whichever gives the smaller block: usually the transform when carriers
@@ -153,6 +156,13 @@ struct Packing {
     const Wrapper* find(uint8_t id) const;      ///< nullptr if it isn't there
 };
 
+/// A pre-transformed block (1/sqrt(N) scaled DFT pieces), reusable across multiple per-client qualities and PNS.
+struct TransformedBlock {
+    uint8_t transformLog2 = 0;                  ///< 0 if the block could not be transformed
+    std::vector<std::complex<double>> bins;     ///< n complex DFT bins (count / N pieces of N)
+};
+TransformedBlock transformIq(const cfloat* x, size_t n);
+
 /// A block rounded to its step and not yet packed, so it can be rounded once and packed several ways.
 struct QuantisedBlock {
     IqHeader header;                ///< codec and transformLog2 are chosen; coder and wrap are 0
@@ -161,6 +171,14 @@ struct QuantisedBlock {
 /// Rounds x[0..h.count) to h.step. Sets codec and transformLog2 itself.
 /// A block that can't be split into whole pieces of at least 256 samples is always coded as samples.
 QuantisedBlock quantiseIq(const IqHeader& h, const cfloat* x, Coding coding = Coding::Auto);
+/// Same as quantiseIq, reusing a precomputed TransformedBlock.
+QuantisedBlock quantiseIqFromTransform(const IqHeader& h, const cfloat* x, const TransformedBlock& tb, Coding coding = Coding::Auto);
+/// Builds a lossy PNS (representation 64) Iq message from a precomputed TransformedBlock.
+/// Active bins with power > floor * 10^(threshDb/10) (plus 1-bin neighbor dilation) are coded at h.step;
+/// remaining bins are replaced by a quantized 64-band noise-floor profile synthesized by the decoder.
+/// Falls back to exact transform coding if tb.transformLog2 == 0 or floorDb is invalid.
+std::vector<uint8_t> packPnsIq(const IqHeader& h, const TransformedBlock& tb, float threshDb = 5.0f,
+                               uint8_t coder = CoderArith2, uint8_t wrap = WrapNone, const Packing* packing = nullptr);
 /// Builds a complete Iq message. A coder that can't be applied, or whose output is over maxCoderBytes, is replaced by
 /// Rice; a wrapper that isn't in packing, or doesn't make the payload smaller, is left out. The header says what was used.
 std::vector<uint8_t> packIq(const QuantisedBlock& q, uint8_t coder = CoderRice, uint8_t wrap = WrapNone,

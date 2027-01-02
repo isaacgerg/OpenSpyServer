@@ -17,4 +17,12 @@ void arithEncode(const int32_t* v, size_t n, uint32_t pieceLog2, std::vector<uin
 /// outside data[0..bytes), whatever the input contains.
 bool arithDecode(const uint8_t* data, size_t bytes, int32_t* out, size_t n, uint32_t pieceLog2);
 
+/// Integer coder 2: adaptive binary arithmetic coder with shared Re/Im tables and complex neighbor context.
+void arith2Encode(const int32_t* v, size_t n, uint32_t pieceLog2, std::vector<uint8_t>& out);
+bool arith2Decode(const uint8_t* data, size_t bytes, int32_t* out, size_t n, uint32_t pieceLog2);
+
+/// Adaptive 2-bit-context binary arithmetic coder for boolean masks (used by representation 64: PNS).
+void arithMaskEncode(const uint8_t* bits, size_t n, std::vector<uint8_t>& out);
+bool arithMaskDecode(const uint8_t* data, size_t bytes, uint8_t* out, size_t n);
+
 } // namespace oss

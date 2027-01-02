@@ -85,8 +85,12 @@ The server only opens the radio while at least one client is streaming.
 | `coding`    | `auto` (default), `samples` or `transform`, see below                |
 | `iq_coders` | The integer coders this client can decode, comma-separated (also in Hello) |
 | `iq_wraps`  | The wrappers this client can decode, comma-separated (also in Hello) |
-| `iq_coder`  | The integer coder for this client's blocks: `rice` (default) or `arith` |
+| `iq_lossy`  | The lossy representations this client can decode, comma-separated (also in Hello) |
+| `iq_coder`  | The integer coder for this client's blocks: `rice` (default), `arith`, or `arith2` |
 | `iq_wrap`   | The wrapper for this client's blocks: `none` (default), `zstd` or `xz` |
+| `iq_rep`    | Lossy representation for this client's blocks: `none` (default) or `pns` |
+| `iq_pns_db` | PNS active-bin threshold above noise floor in dB (1 to 20, default 5) |
+| `iq_quality`| Per-client quality override (`floor:-9..40`, `bits:4..24`, or `default`) |
 
 The keys that start with `iq_` change only what the sender is sent, so every client may set them, whether or not it
 controls the radio.
@@ -126,7 +130,7 @@ know.
 Before samples are coded they are rounded to a step size. Rounding adds noise with a power of step²/12 to each of I
 and Q.
 
-* `floor:N`, with N from −6 to 40 (default `floor:6`). The step is set N dB below the standard deviation of the
+* `floor:N`, with N from −9 to 40 (default `floor:6`). The step is set N dB below the standard deviation of the
   band's noise in I (or Q). The server measures the noise floor continuously and the step follows it, so a quiet
   band and a noisy band cost about the same number of bits. `floor:0` raises the noise floor by 0.35 dB, `floor:6`
   by 0.09 dB and `floor:12` by 0.02 dB.
@@ -211,15 +215,17 @@ The block size is the smallest power of two that covers at least 10 ms of sample
 |---:|-----------|----------------|----------------|
 | 1  | samples   | exact          | 1              |
 | 2  | transform | exact          | 1              |
+| 64 | pns       | lossy          | 2              |
 
 Ids from 64 up are reserved for lossy representations.
 
 **Integer coder** (byte 45).
 
-| Id | Name  | Exact or lossy | Since protocol                |
-|---:|-------|----------------|-------------------------------|
-| 0  | rice  | exact          | 1                             |
-| 1  | arith | exact          | 2                             |
+| Id | Name   | Exact or lossy | Since protocol                |
+|---:|--------|----------------|-------------------------------|
+| 0  | rice   | exact          | 1                             |
+| 1  | arith  | exact          | 2                             |
+| 2  | arith2 | exact          | 2                             |
 
 **Wrapper** (byte 46).
 

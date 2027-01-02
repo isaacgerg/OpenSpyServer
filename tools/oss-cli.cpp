@@ -22,8 +22,11 @@ static void usage()
         "  --centre HZ       centre frequency\n"
         "  --quality Q       floor:N (round N dB below the noise floor) or bits:N (fixed N-bit samples)\n"
         "  --att DB          attenuator        --agc 0|1    radio AGC        --lna 0|1    preamp\n"
-        "  --coder rice|arith    how the server codes each block's numbers (default rice)\n"
-        "  --wrap none|zstd|xz   what it compresses the coded block with (default none)\n"
+        "  --coder rice|arith|arith2  how the server codes each block's numbers (default rice)\n"
+        "  --wrap none|zstd|xz        what it compresses the coded block with (default none)\n"
+        "  --lossy none|pns           opt into a lossy representation (default none)\n"
+        "  --pns-db DB                PNS active-bin threshold above noise floor in dB (1..20, default 5)\n"
+        "  --iq-quality Q             per-client quality override (floor:-9..40 or bits:4..24)\n"
         "  --seconds S       how long to stream (default 10; 0 just prints the server's Info and State)\n"
         "  --out FILE        save the samples as 32-bit float I/Q pairs (.cf32)\n"
         "  --times FILE      save one line per block: sample index, server time (ns since 1970), samples, epoch, flags\n"
@@ -59,6 +62,13 @@ int main(int argc, char** argv)
             if (!(coder ? oss::coderId(name) : oss::wrapId(name))) { std::fprintf(stderr, "there is no %s %s (see --help)\n", a.c_str(), name.c_str()); return 2; }
             settings.emplace_back(coder ? "iq_coder" : "iq_wrap", name);
         }
+        else if (a == "--lossy") {
+            const std::string name = value();
+            if (!oss::lossyId(name)) { std::fprintf(stderr, "there is no --lossy %s (see --help)\n", name.c_str()); return 2; }
+            settings.emplace_back("iq_rep", name);
+        }
+        else if (a == "--pns-db") settings.emplace_back("iq_pns_db", value());
+        else if (a == "--iq-quality") settings.emplace_back("iq_quality", value());
         else if (a == "--seconds") seconds = std::atof(value().c_str());
         else if (a == "--out") outPath = value();
         else if (a == "--times") timesPath = value();
@@ -67,9 +77,10 @@ int main(int argc, char** argv)
     }
 
     // what this program can decode, which the server has to hear before a packing can be chosen
-    const std::string coders = std::string(oss::coderName(oss::CoderRice)) + "," + oss::coderName(oss::CoderArith);
+    const std::string coders = std::string(oss::coderName(oss::CoderRice)) + "," + oss::coderName(oss::CoderArith) + "," + oss::coderName(oss::CoderArith2);
     std::string wraps = oss::wrapName(oss::WrapNone);
     for (const auto& w : oss::systemPacking().wrappers) wraps += std::string(",") + w.name;
+    const std::string lossy = std::string(oss::lossyName(0)) + "," + oss::lossyName(oss::CodecPns);
 
     oss::Client client;
     if (!client.connect(host, port)) { std::fprintf(stderr, "%s\n", client.error().c_str()); return 1; }
@@ -78,7 +89,8 @@ int main(int argc, char** argv)
                        {"proto_max", std::to_string(oss::ProtocolVersionMax)},
                        {"caps", oss::formatHexCaps(oss::CapTlv | oss::CapPing | oss::CapCodecV2)},
                        {"iq_coders", coders},
-                       {"iq_wraps", wraps}})) {
+                       {"iq_wraps", wraps},
+                       {"iq_lossy", lossy}})) {
         std::fprintf(stderr, "%s\n", client.error().c_str());
         return 1;
     }

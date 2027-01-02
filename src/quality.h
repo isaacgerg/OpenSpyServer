@@ -15,7 +15,7 @@ struct Quality {
     bool operator==(const Quality&) const = default;
 };
 
-/// "floor:6", "floor:0", "bits:16". Floor -6..40, bits 4..24; nothing else.
+/// "floor:6", "floor:0", "floor:-3", "bits:16". Floor -9..40, bits 4..24; nothing else.
 std::optional<Quality> parseQuality(std::string_view s);
 std::string toString(const Quality& q);
 
