@@ -454,13 +454,14 @@ input[aria-invalid=true],select[aria-invalid=true]{border-color:#f87171}
 #psd-svg{height:155px}
 @media(max-width:700px){
 body{padding:12px}
+.grid{grid-template-columns:1fr 1fr}
 #clients-table thead{display:none}
 #clients tr[data-id]{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;padding:12px 0;border-bottom:1px solid var(--line)}
 #clients tr[data-id] td{border:0;padding:0}
 #clients td[data-l]::before{content:attr(data-l);display:block;font-size:12px;color:var(--muted)}
 #clients td.wide{grid-column:1/-1}
 #clients .acts{gap:8px}
-#clients .btn-sm{padding:12px 14px;font-size:13px}
+#clients .btn-sm{padding:13px 14px;font-size:13px;min-height:44px}
 .logrow{grid-template-columns:72px 1fr}
 .logrow span:last-child{grid-column:1/-1}
 .hours .chartbox{overflow-x:auto}
