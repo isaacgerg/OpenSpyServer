@@ -184,4 +184,130 @@ bool arithDecode(const uint8_t* data, size_t bytes, int32_t* out, size_t n, uint
     return coder.ok();
 }
 
+namespace {
+
+/// Shared Re/Im probability model for coder 2 (arith2).
+struct Model2 {
+    Prob zero[Classes];
+    Prob prefix[Classes][Positions];
+    Prob mant[Classes][Positions];
+    Model2()
+    {
+        std::fill_n(&zero[0], Classes, Prob(ProbOne / 2));
+        std::fill_n(&prefix[0][0], Classes * Positions, Prob(ProbOne / 2));
+        std::fill_n(&mant[0][0], Classes * Positions, Prob(ProbOne / 2));
+    }
+};
+
+inline uint64_t abs64(int32_t x) { return x < 0 ? uint64_t(-int64_t(x)) : uint64_t(x); }
+
+/// Complex-neighbor class for coder 2: pools |Re|+|Im| from already-decoded neighbors and uses Re[k] when coding Im[k].
+int classOf2(const int32_t* v, size_t i, uint32_t pieceLog2)
+{
+    const size_t j = i >> 1;
+    uint64_t sum = 0;
+    unsigned cnt = 0;
+    if (i & 1) {
+        sum += abs64(v[i - 1]) * 2;
+        cnt += 2;
+    }
+    if (pieceLog2 == 0) {
+        if (j >= 1) { const size_t b = (j - 1) << 1; sum += abs64(v[b]) + abs64(v[b + 1]); cnt += 2; }
+        if (j >= 2) { const size_t b = (j - 2) << 1; sum += abs64(v[b]) + abs64(v[b + 1]); cnt += 2; }
+    } else {
+        const size_t size = size_t(1) << pieceLog2;
+        const size_t k = j & (size - 1);
+        if (k >= 1) { const size_t b = (j - 1) << 1; sum += abs64(v[b]) + abs64(v[b + 1]); cnt += 2; }
+        if (j >= size) {
+            const size_t b = (j - size) << 1;
+            sum += abs64(v[b]) + abs64(v[b + 1]);
+            cnt += 2;
+            if (j >= 2 * size) {
+                const size_t b2 = (j - 2 * size) << 1;
+                sum += abs64(v[b2]) + abs64(v[b2 + 1]);
+                cnt += 2;
+            }
+        } else if (k >= 2) {
+            const size_t b = (j - 2) << 1;
+            sum += abs64(v[b]) + abs64(v[b + 1]);
+            cnt += 2;
+        }
+    }
+    if (cnt > 0) sum = (sum * 2 + (cnt >> 1)) / cnt;
+    return std::min(Classes - 1, int(std::bit_width(sum)));
+}
+
+} // namespace
+
+void arith2Encode(const int32_t* v, size_t n, uint32_t pieceLog2, std::vector<uint8_t>& out)
+{
+    Model2 model;
+    Encoder coder(out);
+    for (size_t i = 0; i < n; i++) {
+        const int c = classOf2(v, i, pieceLog2);
+        coder.bit(model.zero[c], v[i] != 0);
+        if (v[i] == 0) continue;
+        coder.direct(v[i] < 0);
+        const uint32_t m = v[i] < 0 ? 0u - uint32_t(v[i]) : uint32_t(v[i]);
+        const int length = int(std::bit_width(m)) - 1;
+        Prob* prefix = model.prefix[c];
+        for (int t = 0; t < length; t++) coder.bit(prefix[std::min(t, Positions - 1)], 1);
+        coder.bit(prefix[std::min(length, Positions - 1)], 0);
+        if (length == 0) continue;
+        coder.bit(model.mant[c][std::min(length, Positions - 1)], (m >> (length - 1)) & 1);
+        for (int s = length - 2; s >= 0; s--) coder.direct((m >> s) & 1);
+    }
+    coder.finish();
+}
+
+bool arith2Decode(const uint8_t* data, size_t bytes, int32_t* out, size_t n, uint32_t pieceLog2)
+{
+    Model2 model;
+    Decoder coder(data, bytes);
+    for (size_t i = 0; i < n && coder.ok(); i++) {
+        const int c = classOf2(out, i, pieceLog2);
+        if (!coder.bit(model.zero[c])) { out[i] = 0; continue; }
+        const uint32_t negative = coder.direct();
+        Prob* prefix = model.prefix[c];
+        int length = 0;
+        while (coder.bit(prefix[std::min(length, Positions - 1)]))
+            if (++length > MaxLength) return false;
+        uint32_t m = 1;
+        if (length > 0) {
+            m = 2 | coder.bit(model.mant[c][std::min(length, Positions - 1)]);
+            for (int s = length - 2; s >= 0; s--) m = (m << 1) | coder.direct();
+        }
+        out[i] = negative ? -int32_t(m) : int32_t(m);
+    }
+    return coder.ok();
+}
+
+void arithMaskEncode(const uint8_t* bits, size_t n, std::vector<uint8_t>& out)
+{
+    Prob probs[4];
+    std::fill_n(probs, 4, Prob(ProbOne / 2));
+    Encoder coder(out);
+    unsigned ctx = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t b = bits[i] ? 1u : 0u;
+        coder.bit(probs[ctx], b);
+        ctx = ((ctx << 1) | b) & 3u;
+    }
+    coder.finish();
+}
+
+bool arithMaskDecode(const uint8_t* data, size_t bytes, uint8_t* out, size_t n)
+{
+    Prob probs[4];
+    std::fill_n(probs, 4, Prob(ProbOne / 2));
+    Decoder coder(data, bytes);
+    unsigned ctx = 0;
+    for (size_t i = 0; i < n && coder.ok(); i++) {
+        const uint32_t b = coder.bit(probs[ctx]);
+        out[i] = uint8_t(b);
+        ctx = ((ctx << 1) | b) & 3u;
+    }
+    return coder.ok();
+}
+
 } // namespace oss

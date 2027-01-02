@@ -5,6 +5,7 @@
 #include <random>
 #include <oss/arith.h>
 #include <oss/codec.h>
+#include <oss/protocol.h>
 
 using oss::cfloat;
 
@@ -220,5 +221,67 @@ TEST(arithBeatsRiceOnNoise)
         std::printf("    sigma 2, piece 2^%u: arith %.3f bits a value, Rice %.3f\n", log2, bits, riceBits);
         CHECK_MSG(double(bytes) < 0.99 * double(rice.size()), "%zu bytes against Rice's %zu", bytes, rice.size());
         CHECK_MSG(bits < 3.25, "%.3f bits a value", bits);
+    }
+}
+
+TEST(arith2RoundTripsAndRejectsBadInput)
+{
+    for (uint32_t log2 : {0u, 8u, 11u}) {
+        for (const auto& v : {gaussianInts(8192, 2.0, 21), std::vector<int32_t>(4096, 0),
+                              std::vector<int32_t>{0, 1, -1, oss::MaxQuantised, -oss::MaxQuantised, 42, -99, 0}}) {
+            std::vector<uint8_t> code;
+            oss::arith2Encode(v.data(), v.size(), log2, code);
+            std::vector<int32_t> back(v.size(), 12345);
+            CHECK_MSG(oss::arith2Decode(code.data(), code.size(), back.data(), back.size(), log2), "decode failed log2=%u", log2);
+            CHECK_MSG(back == v, "mismatch log2=%u", log2);
+        }
+    }
+    const auto v = gaussianInts(4096, 2.0, 22);
+    std::vector<uint8_t> code;
+    oss::arith2Encode(v.data(), v.size(), 11, code);
+    std::vector<int32_t> back(v.size());
+    for (size_t cut = 0; cut < code.size(); cut += 17) {
+        const std::vector<uint8_t> part(code.begin(), code.begin() + long(cut));
+        CHECK(!oss::arith2Decode(part.data(), part.size(), back.data(), back.size(), 11));
+    }
+    auto bad = code; bad[0] = 1;
+    CHECK(!oss::arith2Decode(bad.data(), bad.size(), back.data(), back.size(), 11));
+}
+
+TEST(pnsRoundTripsDeterministicallyAndCompresses)
+{
+    // 8192 samples: Gaussian noise floor + strong carrier at bin 200
+    constexpr size_t N = 8192, FftN = 2048;
+    std::mt19937 g(99);
+    std::normal_distribution<float> nd(0.0f, 0.01f);
+    std::vector<cfloat> x(N);
+    for (size_t i = 0; i < N; i++) {
+        const float ph = float(2.0 * M_PI * 200.0 * double(i) / double(FftN));
+        x[i] = cfloat(nd(g) + 0.1f * std::cos(ph), nd(g) + 0.1f * std::sin(ph));
+    }
+    oss::IqHeader h;
+    h.sampleIndex = 123456;
+    h.count = N;
+    h.step = 0.005f;
+    h.floorDb = float(10.0 * std::log10(2.0 * 0.01 * 0.01));
+
+    const auto tb = oss::transformIq(x.data(), x.size());
+    const auto exact = oss::packIq(oss::quantiseIqFromTransform(h, x.data(), tb, oss::Coding::Transform), oss::CoderArith2);
+    for (uint8_t coder : {oss::CoderRice, oss::CoderArith, oss::CoderArith2}) {
+        const auto pns = oss::packPnsIq(h, tb, 5.0f, coder);
+        CHECK_MSG(pns.size() < exact.size() / 2, "PNS (%zu) should be < half of exact (%zu)", pns.size(), exact.size());
+        oss::IqHeader dh;
+        std::vector<cfloat> y1, y2;
+        CHECK(oss::decodeIq(pns.data() + oss::MsgHeaderSize, pns.size() - oss::MsgHeaderSize, dh, y1));
+        CHECK(oss::decodeIq(pns.data() + oss::MsgHeaderSize, pns.size() - oss::MsgHeaderSize, dh, y2));
+        CHECK(dh.codec == oss::CodecPns && dh.coder == coder && y1.size() == N);
+        // Deterministic reconstruction from sampleIndex
+        CHECK(y1 == y2);
+        // Carrier bin 200 must be preserved accurately
+        const auto tbOut = oss::transformIq(y1.data(), y1.size());
+        const double origMag = std::abs(tb.bins[200]), outMag = std::abs(tbOut.bins[200]);
+        CHECK_MSG(std::abs(origMag - outMag) < 0.05 * origMag, "carrier mag %.4f vs %.4f", outMag, origMag);
+        // Truncated PNS payload must be rejected
+        CHECK(!oss::decodeIq(pns.data() + oss::MsgHeaderSize, oss::IqHeaderSize + 10, dh, y2));
     }
 }

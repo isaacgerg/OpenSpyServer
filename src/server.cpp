@@ -194,7 +194,8 @@ struct Options {
     std::vector<std::string> trustedProxies;  // whose X-Forwarded-For names the browser client behind it
     std::vector<std::string> wsOrigins;       // the web sites whose pages may open /ws; none: any
     double idleSeconds = 120;           // a client from outside that listens to nothing for so long is closed; 0: never
-    std::vector<std::string> offerCoders = {"rice", "arith"}, offerWraps = defaultWraps();   // the packings a client may choose
+    std::vector<std::string> offerCoders = {"rice", "arith", "arith2"}, offerWraps = defaultWraps();   // the packings a client may choose
+    std::vector<std::string> offerLossy = {"none", "pns"};   // lossy representations a client may opt into via iq_lossy
     std::string defaultCoder = "rice";      // given to a client that lists it and chooses no coder itself
     int zstdLevel = 3, xzPreset = 1;
 };
@@ -208,17 +209,33 @@ struct Tuning {
     bool operator==(const Tuning&) const = default;
 };
 
+/// Per-client packing request: coder, wrapper, optional lossy representation, and optional per-client quality override.
+struct ClientPack {
+    uint8_t coder = CoderRice;
+    uint8_t wrap = WrapNone;
+    uint8_t lossy = 0;               // 0 = none, CodecPns (64) = pns
+    bool hasQuality = false;         // true when client overrode radio-wide quality via iq_quality
+    int8_t qualityKind = 0;          // 0 = Floor, 1 = Bits
+    int32_t qualityValueCenti = 600; // value * 100 for exact ordering
+    int16_t pnsThreshTenths = 50;    // 5.0 dB default
+    bool operator==(const ClientPack&) const = default;
+    bool operator<(const ClientPack& o) const
+    {
+        return std::tie(coder, wrap, lossy, hasQuality, qualityKind, qualityValueCenti, pnsThreshTenths)
+             < std::tie(o.coder, o.wrap, o.lossy, o.hasQuality, o.qualityKind, o.qualityValueCenti, o.pnsThreshTenths);
+    }
+    Quality toQuality() const { return {qualityKind == 0 ? Quality::Floor : Quality::Bits, double(qualityValueCenti) / 100.0}; }
+    bool isDefault() const { return coder == CoderRice && wrap == WrapNone && lossy == 0 && !hasQuality; }
+};
+
 struct Encoded {
-    Bytes bytes;                                    // Rice, no wrapper
-    std::map<uint16_t, Bytes> packed;               // the other packings in use, by packingKey
+    Bytes bytes;                                    // Rice, no wrapper, radio-wide quality
+    std::map<ClientPack, Bytes> packed;             // the other packings in use, by ClientPack
     std::shared_ptr<const std::vector<cfloat>> samples;
     uint64_t index = 0;
     uint32_t count = 0, epoch = 0, lostBefore = 0, clipped = 0;
     double encodeMs = 0;
 };
-
-/// A coder and a wrapper as one number.
-static uint16_t packingKey(uint8_t coder, uint8_t wrap) { return uint16_t(coder << 8 | wrap); }
 
 // ------------------------------------------------------------------------------------------------ the coding thread
 class Pipeline {
@@ -250,8 +267,8 @@ public:
     void setQuality(Quality q) { std::lock_guard l(mu_); quality_ = q; }
     void setCoding(Coding c) { std::lock_guard l(mu_); coding_ = c; }
     void setNeedOssEncode(bool need) { needOssEncode_.store(need, std::memory_order_relaxed); }
-    /// The packings, besides Rice without a wrapper, that blocks are wanted in from now on.
-    void setPackings(std::vector<uint16_t> keys) { std::lock_guard l(mu_); packings_ = std::move(keys); }
+    /// The packings, besides Rice without a wrapper at the radio-wide quality, that blocks are wanted in from now on.
+    void setPackings(std::vector<ClientPack> keys) { std::lock_guard l(mu_); packings_ = std::move(keys); }
     Coding coding() { std::lock_guard l(mu_); return coding_; }
     Quality quality() { std::lock_guard l(mu_); return quality_; }
     std::vector<Encoded> take() { std::lock_guard l(outMu_); return std::exchange(out_, {}); }
@@ -261,17 +278,18 @@ private:
     {
         FloorEstimator floor;
         StepChooser chooser;
+        std::map<std::pair<int8_t, int32_t>, StepChooser> clientChoosers;
         for (;;) {
             RawBlock b;
             Coding coding;
-            std::vector<uint16_t> packings;
+            std::vector<ClientPack> packings;
             {
                 std::unique_lock l(mu_);
                 cv_.wait(l, [this] { return stop_ || !raw_.empty(); });
                 if (stop_) return;
                 b = std::move(raw_.front());
                 raw_.pop_front();
-                if (std::exchange(reset_, false)) { floor.reset(); chooser = StepChooser(quality_, finestStep_); }
+                if (std::exchange(reset_, false)) { floor.reset(); chooser = StepChooser(quality_, finestStep_); clientChoosers.clear(); }
                 chooser.setQuality(quality_);
                 // a fixed number of bits promises the samples themselves to that many bits: never the transform
                 coding = quality_.kind == Quality::Bits ? Coding::Samples : coding_;
@@ -286,16 +304,51 @@ private:
             Encoded e;
             if (needOssEncode_.load(std::memory_order_relaxed)) {
                 floor.add(b.samples.data(), b.samples.size());
-                h.step = chooser.next(floor.floorPower());
-                h.floorDb = floor.floorPower() > 0 ? float(10 * std::log10(floor.floorPower())) : -200.0f;
-                const QuantisedBlock q = quantiseIq(h, b.samples.data(), coding);      // rounded once, packed as often as wanted
+                const double floorPwr = floor.floorPower();
+                h.step = chooser.next(floorPwr);
+                h.floorDb = floorPwr > 0 ? float(10 * std::log10(floorPwr)) : -200.0f;
+
+                // Compute the DFT once per block when any active mode uses transforms
+                bool needTransform = coding != Coding::Samples;
+                for (const ClientPack& k : packings)
+                    if (k.lossy == CodecPns || (k.hasQuality && k.qualityKind == 0)) needTransform = true;
+                TransformedBlock tb;
+                if (needTransform) tb = transformIq(b.samples.data(), b.samples.size());
+
+                const QuantisedBlock q = quantiseIqFromTransform(h, b.samples.data(), tb, coding);
                 e.bytes = std::make_shared<const std::vector<uint8_t>>(packIq(q));
-                std::map<uint8_t, Bytes> coded{{CoderRice, e.bytes}};         // each coder runs once, however many wrappers follow
-                for (const uint16_t key : packings) {
-                    const uint8_t coder = uint8_t(key >> 8), wrap = uint8_t(key & 255);
-                    Bytes& plain = coded[coder];
-                    if (!plain) plain = std::make_shared<const std::vector<uint8_t>>(packIq(q, coder));
-                    e.packed[key] = wrap == WrapNone ? plain : std::make_shared<const std::vector<uint8_t>>(wrapIq(*plain, wrap, &systemPacking()));
+                // Cache (hasQuality, qualityKind, qualityValueCenti, coder) -> unwrapped coded bytes
+                struct PlainKey {
+                    bool hasQ; int8_t qk; int32_t qv; uint8_t lossy; int16_t thresh; uint8_t coder;
+                    bool operator<(const PlainKey& o) const { return std::tie(hasQ, qk, qv, lossy, thresh, coder) < std::tie(o.hasQ, o.qk, o.qv, o.lossy, o.thresh, o.coder); }
+                };
+                std::map<PlainKey, Bytes> coded{{{false, 0, 0, 0, 0, CoderRice}, e.bytes}};
+                std::map<std::pair<int8_t, int32_t>, QuantisedBlock> qCache;
+                for (const ClientPack& key : packings) {
+                    const PlainKey pk{key.hasQuality, key.qualityKind, key.qualityValueCenti, key.lossy, key.lossy == CodecPns ? key.pnsThreshTenths : int16_t(0), key.coder};
+                    Bytes& plain = coded[pk];
+                    if (!plain) {
+                        IqHeader ch = h;
+                        Coding cc = coding;
+                        if (key.hasQuality) {
+                            const auto qid = std::make_pair(key.qualityKind, key.qualityValueCenti);
+                            auto it = clientChoosers.find(qid);
+                            if (it == clientChoosers.end()) it = clientChoosers.emplace(qid, StepChooser(key.toQuality(), finestStep_)).first;
+                            ch.step = it->second.next(floorPwr);
+                            cc = key.qualityKind == 1 ? Coding::Samples : coding;
+                        }
+                        if (key.lossy == CodecPns) {
+                            plain = std::make_shared<const std::vector<uint8_t>>(packPnsIq(ch, tb, float(key.pnsThreshTenths) / 10.0f, key.coder));
+                        } else if (!key.hasQuality) {
+                            plain = std::make_shared<const std::vector<uint8_t>>(packIq(q, key.coder));
+                        } else {
+                            const auto qid = std::make_pair(key.qualityKind, key.qualityValueCenti);
+                            auto qit = qCache.find(qid);
+                            if (qit == qCache.end()) qit = qCache.emplace(qid, quantiseIqFromTransform(ch, b.samples.data(), tb, cc)).first;
+                            plain = std::make_shared<const std::vector<uint8_t>>(packIq(qit->second, key.coder));
+                        }
+                    }
+                    e.packed[key] = key.wrap == WrapNone ? plain : std::make_shared<const std::vector<uint8_t>>(wrapIq(*plain, key.wrap, &systemPacking()));
                 }
                 e.encodeMs = (monotonicSeconds() - t0) * 1000.0;
             }
@@ -313,7 +366,7 @@ private:
     float finestStep_ = StepChooser::Finest;
     Quality quality_;
     Coding coding_ = Coding::Auto;
-    std::vector<uint16_t> packings_;
+    std::vector<ClientPack> packings_;
     std::mutex outMu_;
     std::vector<Encoded> out_;
     std::atomic<bool> needOssEncode_{true};
@@ -341,9 +394,23 @@ struct Conn {
     uint64_t ossCaps = 0;
     bool haveEpoch = false;
     uint32_t epochSent = 0;          // the epoch of the last State it was sent
-    std::vector<std::string> iqCoders, iqWraps;       // the packings it says it can decode
-    uint8_t coder = CoderRice, wrap = WrapNone;       // the one it chose
-    bool coderChosen = false;                         // it sent iq_coder itself: the server's default no longer applies
+    std::vector<std::string> iqCoders, iqWraps, iqLossy;  // the packings & lossy reps it says it can decode
+    uint8_t coder = CoderRice, wrap = WrapNone, lossy = 0; // the ones it chose
+    std::optional<Quality> iqQuality;                      // optional per-client quality override
+    int16_t pnsThreshTenths = 50;                          // PNS threshold in 0.1 dB (default 5.0 dB)
+    bool coderChosen = false;                              // it sent iq_coder itself: the server's default no longer applies
+    ClientPack clientPack() const
+    {
+        ClientPack p;
+        p.coder = coder; p.wrap = wrap; p.lossy = lossy;
+        p.pnsThreshTenths = pnsThreshTenths;
+        if (iqQuality) {
+            p.hasQuality = true;
+            p.qualityKind = iqQuality->kind == Quality::Floor ? 0 : 1;
+            p.qualityValueCenti = int32_t(std::lround(iqQuality->value * 100.0));
+        }
+        return p;
+    }
 
     // SpyServer session state
     spy::SessionState spy;
@@ -799,7 +866,8 @@ void Server::sendInfo(Conn& c)
                 {"proto_max", std::to_string(ProtocolVersionMax)},
                 {"caps", formatHexCaps(c.ossCaps)},
                 {"server", std::string("OpenSpyServer ") + Version},
-                {"iq_coders", joined(opt_.offerCoders)}, {"iq_wraps", joined(opt_.offerWraps)}};
+                {"iq_coders", joined(opt_.offerCoders)}, {"iq_wraps", joined(opt_.offerWraps)},
+                {"iq_lossy", joined(opt_.offerLossy)}};
     if (infoKnown_) {
         std::string rates, att;
         for (uint32_t r : info_.rates) rates += (rates.empty() ? "" : ",") + std::to_string(r);
@@ -824,13 +892,16 @@ void Server::sendState(Conn& c, uint32_t epoch)
     auto it = epochs_.find(epoch);
     const Tuning& t = it != epochs_.end() ? it->second.tuning : tuning_;
     const uint32_t stream = it != epochs_.end() ? it->second.stream : stream_;
-    push(c, textMessage(Msg::State, {{"epoch", std::to_string(epoch)}, {"stream", std::to_string(stream)},
-                                     {"centre_hz", hzText(t.centreHz)}, {"rate", std::to_string(t.rate)},
-                                     {"att_db", numberText(t.attDb)}, {"agc", t.agc ? "1" : "0"}, {"lna", t.lna ? "1" : "0"},
-                                     {"quality", toString(pipeline_->quality())}, {"coding", codingName(pipeline_->coding())},
-                                     {"control", canControl(c) ? "1" : "0"},
-                                     {"iq_coder", coderName(c.coder)}, {"iq_wrap", wrapName(c.wrap)},
-                                     {"block_samples", std::to_string(blockSamplesFor(t.rate))}}));
+    Fields state = {{"epoch", std::to_string(epoch)}, {"stream", std::to_string(stream)},
+                    {"centre_hz", hzText(t.centreHz)}, {"rate", std::to_string(t.rate)},
+                    {"att_db", numberText(t.attDb)}, {"agc", t.agc ? "1" : "0"}, {"lna", t.lna ? "1" : "0"},
+                    {"quality", toString(pipeline_->quality())}, {"coding", codingName(pipeline_->coding())},
+                    {"control", canControl(c) ? "1" : "0"},
+                    {"iq_coder", coderName(c.coder)}, {"iq_wrap", wrapName(c.wrap)},
+                    {"iq_rep", lossyName(c.lossy)},
+                    {"block_samples", std::to_string(blockSamplesFor(t.rate))}};
+    if (c.iqQuality) state.emplace_back("iq_quality", toString(*c.iqQuality));
+    push(c, textMessage(Msg::State, state));
     c.haveEpoch = true;
     c.epochSent = epoch;
 }
@@ -1830,8 +1901,10 @@ web::StateSnapshot Server::buildSnapshot(bool addresses) const
                 cs.format = band + " · " + fmt + suffix;
             }
         } else {
-            cs.format = std::string("Full IQ · ") + toString(pipeline_->quality()) + " (" + codingName(pipeline_->coding()) + ")";
+            const Quality effQ = c->iqQuality ? *c->iqQuality : pipeline_->quality();
+            cs.format = std::string("Full IQ · ") + toString(effQ) + " (" + (c->lossy == CodecPns ? "pns" : codingName(pipeline_->coding())) + ")";
             cs.packing = coderName(c->coder);
+            if (c->lossy == CodecPns) cs.packing = std::string("pns/") + cs.packing;
             if (c->wrap != WrapNone) cs.packing += std::string("+") + wrapName(c->wrap);
         }
         cs.canControl = canControl(*c);
@@ -2480,7 +2553,7 @@ uint32_t Server::newEpoch()
 /// What a Hello or Set says about how this client's Iq blocks are packed.
 void Server::handlePacking(Conn& c, const Fields& f)
 {
-    const uint8_t coderWas = c.coder, wrapWas = c.wrap;
+    const ClientPack was = c.clientPack();
     // Only names that mean something are kept, each once, so a long list takes no memory.
     auto listed = [&](const char* key, std::vector<std::string>& list, auto idOf) {
         const std::string* v = find(f, key);
@@ -2490,8 +2563,10 @@ void Server::handlePacking(Conn& c, const Fields& f)
     };
     listed("iq_coders", c.iqCoders, coderId);
     listed("iq_wraps", c.iqWraps, wrapId);
+    listed("iq_lossy", c.iqLossy, lossyId);
     if (c.coder != CoderRice && !contains(c.iqCoders, coderName(c.coder))) c.coder = CoderRice;
     if (c.wrap != WrapNone && !contains(c.iqWraps, wrapName(c.wrap))) c.wrap = WrapNone;
+    if (c.lossy != 0 && !contains(c.iqLossy, lossyName(c.lossy))) c.lossy = 0;
 
     auto choose = [&](const char* key, uint8_t& choice, auto idOf, uint8_t always, const std::vector<std::string>& offered, const std::vector<std::string>& list) {
         const std::string* v = find(f, key);
@@ -2505,10 +2580,23 @@ void Server::handlePacking(Conn& c, const Fields& f)
     if (find(f, "iq_coder")) c.coderChosen = true;
     choose("iq_coder", c.coder, coderId, CoderRice, opt_.offerCoders, c.iqCoders);
     choose("iq_wrap", c.wrap, wrapId, WrapNone, opt_.offerWraps, c.iqWraps);
+    choose("iq_rep", c.lossy, lossyId, uint8_t(0), opt_.offerLossy, c.iqLossy);
+    if (const std::string* v = find(f, "iq_pns_db")) {
+        char* end = nullptr;
+        const double d = std::strtod(v->c_str(), &end);
+        if (!v->empty() && end == v->c_str() + v->size() && std::isfinite(d) && d >= 1.0 && d <= 20.0)
+            c.pnsThreshTenths = int16_t(std::lround(d * 10.0));
+        else notice(c, "warning", "iq_pns_db " + plainText(v->substr(0, 64)) + " must be 1 to 20 dB");
+    }
+    if (const std::string* v = find(f, "iq_quality")) {
+        if (*v == "default" || *v == "none" || v->empty()) c.iqQuality.reset();
+        else if (auto parsed = parseQuality(*v)) c.iqQuality = *parsed;
+        else notice(c, "warning", "iq_quality " + plainText(v->substr(0, 64)) + " is not understood: floor:N (-9 to 40), bits:N (4 to 24), or default");
+    }
     // A client that lists the server's default coder and has not chosen one gets it; one that lists it no more goes back to rice.
     if (!c.coderChosen && contains(opt_.offerCoders, opt_.defaultCoder))
         c.coder = contains(c.iqCoders, opt_.defaultCoder) ? *coderId(opt_.defaultCoder) : CoderRice;
-    if (c.coder != coderWas || c.wrap != wrapWas) sendStateNow(c);
+    if (!(c.clientPack() == was)) sendStateNow(c);
 }
 
 void Server::handleSet(Conn& c, const Fields& f)
@@ -2755,10 +2843,10 @@ void Server::stopRadio()
 void Server::manageRadio()
 {
     pipeline_->setNeedOssEncode(anyOssStreaming());
-    std::vector<uint16_t> packings;
+    std::vector<ClientPack> packings;
     for (const auto& c : conns_) {
-        const uint16_t key = packingKey(c->coder, c->wrap);
-        if (c->proto == WireProtocol::Oss && c->streaming && !c->dead && key != packingKey(CoderRice, WrapNone)
+        const ClientPack key = c->clientPack();
+        if (c->proto == WireProtocol::Oss && c->streaming && !c->dead && !key.isDefault()
             && std::find(packings.begin(), packings.end(), key) == packings.end()) packings.push_back(key);
     }
     pipeline_->setPackings(std::move(packings));
@@ -2817,7 +2905,7 @@ void Server::distribute(const Encoded& e)
             budget_.add(c->address(), e.count, !c->home && budget_.wide(tuning_.rate), std::time(nullptr));
             if (!c->haveEpoch || c->epochSent != e.epoch) sendState(*c, e.epoch);
             Item it;
-            const auto packed = e.packed.find(packingKey(c->coder, c->wrap));      // not there: chosen since the block was coded
+            const auto packed = e.packed.find(c->clientPack());      // not there: chosen since the block was coded
             it.bytes = packed != e.packed.end() ? packed->second : e.bytes; it.iq = true; it.index = e.index; it.count = e.count; it.epoch = e.epoch;
             c->queue.push(std::move(it));
             flush(*c);

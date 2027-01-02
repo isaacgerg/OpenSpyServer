@@ -19,7 +19,7 @@ std::optional<Quality> parseQuality(std::string_view s)
     if (end != number.c_str() + number.size() || !std::isfinite(v)) return std::nullopt;
     Quality q;
     q.value = v;
-    if (kind == "floor") { q.kind = Quality::Floor; if (v < -6 || v > 40) return std::nullopt; }
+    if (kind == "floor") { q.kind = Quality::Floor; if (v < -9 || v > 40) return std::nullopt; }
     else if (kind == "bits") { q.kind = Quality::Bits; if (v < 4 || v > 24 || v != std::floor(v)) return std::nullopt; }
     else return std::nullopt;
     return q;

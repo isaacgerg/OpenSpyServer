@@ -140,7 +140,7 @@ const std::string* find(const Fields& f, std::string_view key)
 }
 
 namespace {
-constexpr const char* CoderNames[] = {"rice", "arith"};          // by id
+constexpr const char* CoderNames[] = {"rice", "arith", "arith2"};          // by id
 constexpr const char* WrapNames[] = {"none", "zstd", "xz"};
 template <size_t N> std::optional<uint8_t> idOf(const char* const (&names)[N], std::string_view name)
 {
@@ -151,8 +151,15 @@ template <size_t N> std::optional<uint8_t> idOf(const char* const (&names)[N], s
 
 const char* coderName(uint8_t id) { return id < std::size(CoderNames) ? CoderNames[id] : "unknown"; }
 const char* wrapName(uint8_t id) { return id < std::size(WrapNames) ? WrapNames[id] : "unknown"; }
+const char* lossyName(uint8_t id) { return id == 0 ? "none" : id == CodecPns ? "pns" : "unknown"; }
 std::optional<uint8_t> coderId(std::string_view name) { return idOf(CoderNames, name); }
 std::optional<uint8_t> wrapId(std::string_view name) { return idOf(WrapNames, name); }
+std::optional<uint8_t> lossyId(std::string_view name)
+{
+    if (name == "none") return uint8_t(0);
+    if (name == "pns") return CodecPns;
+    return std::nullopt;
+}
 
 std::vector<std::string> parseList(std::string_view text)
 {
@@ -332,10 +339,20 @@ const Wrapper* Packing::find(uint8_t id) const
     return nullptr;
 }
 
-QuantisedBlock quantiseIq(const IqHeader& h, const cfloat* x, Coding coding)
+TransformedBlock transformIq(const cfloat* x, size_t n)
+{
+    TransformedBlock tb;
+    tb.transformLog2 = transformLog2For(n);
+    if (!tb.transformLog2) return tb;
+    tb.bins.assign(x, x + n);
+    transformPieces(tb.bins, size_t(1) << tb.transformLog2, false);
+    return tb;
+}
+
+QuantisedBlock quantiseIqFromTransform(const IqHeader& h, const cfloat* x, const TransformedBlock& tb, Coding coding)
 {
     const size_t n = h.count;
-    const uint8_t log2 = transformLog2For(n);
+    const uint8_t log2 = tb.transformLog2;
     QuantisedBlock block{h, {}};
     IqHeader& out = block.header;
     std::vector<int32_t>& q = block.ints;
@@ -347,14 +364,144 @@ QuantisedBlock quantiseIq(const IqHeader& h, const cfloat* x, Coding coding)
         q.resize(2 * n);
         quantise(x, n, h.step, q.data());
     }
-    if (log2 && coding != Coding::Samples) {
-        std::vector<std::complex<double>> w(x, x + n);
-        transformPieces(w, size_t(1) << log2, false);
+    if (log2 && coding != Coding::Samples && tb.bins.size() == n) {
         std::vector<int32_t> transformed(2 * n);
-        quantise(w.data(), n, h.step, transformed.data());
+        quantise(tb.bins.data(), n, h.step, transformed.data());
         if (coding == Coding::Transform || sizeOf(transformed) < sizeOf(q)) { q.swap(transformed); out.codec = CodecTransformRice; out.transformLog2 = log2; }
     }
     return block;
+}
+
+QuantisedBlock quantiseIq(const IqHeader& h, const cfloat* x, Coding coding)
+{
+    TransformedBlock tb;
+    if (coding != Coding::Samples) tb = transformIq(x, h.count);
+    return quantiseIqFromTransform(h, x, tb, coding);
+}
+
+namespace {
+/// Deterministic SplitMix64 step for PNS noise synthesis.
+inline uint64_t splitMix64(uint64_t& state)
+{
+    uint64_t z = (state += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+/// Approximate unit-variance Gaussian via sum of 4 uniforms in [-1, 1] (Irwin-Hall, variance = 4/3).
+inline double pnsGauss(uint64_t& state)
+{
+    const uint64_t r = splitMix64(state);
+    // 4 x 16-bit signed uniforms in [-32768, 32767]
+    const double s = double(int16_t(r & 0xFFFFu)) + double(int16_t((r >> 16) & 0xFFFFu))
+                   + double(int16_t((r >> 32) & 0xFFFFu)) + double(int16_t((r >> 48) & 0xFFFFu));
+    // Each 16-bit uniform has std = 65536 / sqrt(12); sum of 4 has std = 65536 / sqrt(3) = 37837.226668...
+    return s * (1.0 / 37837.22666886872);
+}
+} // namespace
+
+std::vector<uint8_t> packPnsIq(const IqHeader& h, const TransformedBlock& tb, float threshDb,
+                               uint8_t coder, uint8_t wrap, const Packing* packing)
+{
+    const size_t n = h.count;
+    if (!tb.transformLog2 || tb.bins.size() != n || !std::isfinite(h.floorDb) || h.floorDb <= -190.0f) {
+        QuantisedBlock fb{h, {}};
+        fb.header.codec = CodecTransformRice;
+        fb.header.transformLog2 = tb.transformLog2;
+        fb.ints.resize(2 * n);
+        if (tb.transformLog2 && tb.bins.size() == n) quantise(tb.bins.data(), n, h.step, fb.ints.data());
+        return packIq(fb, coder, wrap, packing);
+    }
+    const size_t N = size_t(1) << tb.transformLog2;
+    const size_t P = n / N;
+    const uint8_t nBands = uint8_t(std::min<size_t>(64, N));
+    const size_t bandW = N / nBands;
+    const double floorLin = std::pow(10.0, double(h.floorDb) / 10.0);
+    const double threshLin = floorLin * std::pow(10.0, double(threshDb) / 10.0);
+
+    // 1. Per-bin average power across the P pieces
+    std::vector<double> binPwr(N, 0.0);
+    for (size_t p = 0; p < P; p++)
+        for (size_t k = 0; k < N; k++)
+            binPwr[k] += std::norm(tb.bins[p * N + k]);
+    for (size_t k = 0; k < N; k++) binPwr[k] /= double(P);
+
+    // 2. Active mask with 1-bin neighbor dilation so narrowband/SSB sidebands are not clipped
+    std::vector<uint8_t> active(N, 0);
+    for (size_t k = 0; k < N; k++) {
+        if (binPwr[k] > threshLin) {
+            active[k] = 1;
+            active[(k + N - 1) & (N - 1)] = 1;
+            active[(k + 1) & (N - 1)] = 1;
+        }
+    }
+
+    // 3. 64-band quantized noise power (in 0.5 dB steps relative to h.floorDb; -128 = silent)
+    std::vector<int8_t> bandDb(nBands, int8_t(-128));
+    for (size_t b = 0; b < nBands; b++) {
+        double sum = 0.0;
+        size_t cnt = 0;
+        for (size_t k = b * bandW; k < (b + 1) * bandW; k++) {
+            if (!active[k]) { sum += binPwr[k]; cnt++; }
+        }
+        if (cnt > 0 && sum > 0.0) {
+            const double relDb = 10.0 * std::log10((sum / double(cnt)) / floorLin);
+            const long q = std::lround(relDb * 2.0);
+            bandDb[b] = int8_t(std::clamp<long>(q, -127, 127));
+        }
+    }
+
+    // 4. Collect active bin values across all P pieces
+    std::vector<size_t> activeIdx;
+    activeIdx.reserve(N / 4);
+    for (size_t k = 0; k < N; k++) if (active[k]) activeIdx.push_back(k);
+    const size_t K = activeIdx.size();
+    std::vector<int32_t> activeInts(2 * P * K);
+    const double inv = 1.0 / double(h.step);
+    size_t outAt = 0;
+    for (size_t p = 0; p < P; p++) {
+        for (size_t k : activeIdx) {
+            const auto& v = tb.bins[p * N + k];
+            const double sr = v.real() * inv, si = v.imag() * inv;
+            activeInts[outAt++] = !std::isfinite(sr) ? 0 : int32_t(std::clamp<double>(std::rint(sr), -double(MaxQuantised), double(MaxQuantised)));
+            activeInts[outAt++] = !std::isfinite(si) ? 0 : int32_t(std::clamp<double>(std::rint(si), -double(MaxQuantised), double(MaxQuantised)));
+        }
+    }
+
+    // 5. Encode mask + active integers
+    std::vector<uint8_t> maskBytes;
+    arithMaskEncode(active.data(), N, maskBytes);
+
+    constexpr size_t at = MsgHeaderSize + IqHeaderSize;
+    IqHeader outH = h;
+    outH.codec = CodecPns;
+    outH.transformLog2 = tb.transformLog2;
+    outH.coder = (coder == CoderArith || coder == CoderArith2) ? coder : CoderRice;
+    outH.wrap = WrapNone;
+
+    std::vector<uint8_t> m(at + 2 + nBands + 2 + maskBytes.size());
+    size_t pos = at;
+    m[pos++] = nBands;
+    m[pos++] = 0; // flags
+    std::memcpy(m.data() + pos, bandDb.data(), nBands); pos += nBands;
+    put16(m.data() + pos, uint16_t(maskBytes.size())); pos += 2;
+    std::memcpy(m.data() + pos, maskBytes.data(), maskBytes.size()); pos += maskBytes.size();
+
+    if (!activeInts.empty()) {
+        const size_t bodyStart = m.size();
+        const size_t limit = maxCoderBytes(h.count);
+        if (outH.coder == CoderArith2) arith2Encode(activeInts.data(), activeInts.size(), 0, m);
+        else if (outH.coder == CoderArith) arithEncode(activeInts.data(), activeInts.size(), 0, m);
+        if (outH.coder != CoderRice && m.size() - at > limit) {
+            m.resize(bodyStart);
+            outH.coder = CoderRice;
+        }
+        if (outH.coder == CoderRice) riceEncode(activeInts.data(), activeInts.size(), m);
+    }
+
+    writeIqHeader(m.data() + MsgHeaderSize, outH);
+    writeMsgHeader(m.data(), Msg::Iq, uint32_t(m.size() - MsgHeaderSize));
+    return wrap == WrapNone ? m : wrapIq(m, wrap, packing);
 }
 
 std::vector<uint8_t> packIq(const QuantisedBlock& q, uint8_t coder, uint8_t wrap, const Packing* packing)
@@ -370,11 +517,12 @@ std::vector<uint8_t> detail::packIqLimited(const QuantisedBlock& q, uint8_t code
     h.wrap = WrapNone;
     std::vector<uint8_t> m(at);
     m.reserve(at + size_t(h.count) * 2);
-    // the arithmetic coder cannot code larger numbers (quantiseIq makes none); Rice clamps them, so the block still decodes
+    // the arithmetic coders cannot code larger numbers (quantiseIq makes none); Rice clamps them, so the block still decodes
     const bool arithCanCode = std::all_of(q.ints.begin(), q.ints.end(), [](int32_t v) { return v >= -MaxQuantised && v <= MaxQuantised; });
-    if (coder == CoderArith && arithCanCode) {
-        arithEncode(q.ints.data(), q.ints.size(), pieceLog2Of(h), m);
-        if (m.size() - at <= coderLimit) h.coder = CoderArith;
+    if ((coder == CoderArith || coder == CoderArith2) && arithCanCode) {
+        if (coder == CoderArith2) arith2Encode(q.ints.data(), q.ints.size(), pieceLog2Of(h), m);
+        else arithEncode(q.ints.data(), q.ints.size(), pieceLog2Of(h), m);
+        if (m.size() - at <= coderLimit) h.coder = coder;
         else m.resize(at);
     }
     if (h.coder == CoderRice) riceEncode(q.ints.data(), q.ints.size(), m);
@@ -413,7 +561,7 @@ bool decodeIqInts(const uint8_t* payload, size_t n, IqHeader& h, std::vector<int
     if (h.codec == CodecTransformRice) {
         if (h.transformLog2 < MinTransformLog2 || h.transformLog2 > MaxTransformLog2 || h.count % (uint32_t(1) << h.transformLog2) != 0) return false;
     } else if (h.codec != CodecRice) return false;
-    if (h.coder != CoderRice && h.coder != CoderArith) return false;
+    if (h.coder != CoderRice && h.coder != CoderArith && h.coder != CoderArith2) return false;
 
     const uint8_t* data = payload + IqHeaderSize;
     size_t bytes = n - IqHeaderSize;
@@ -429,12 +577,94 @@ bool decodeIqInts(const uint8_t* payload, size_t n, IqHeader& h, std::vector<int
         bytes = length;
     }
     ints.resize(2 * size_t(h.count));
+    if (h.coder == CoderArith2) return arith2Decode(data, bytes, ints.data(), ints.size(), pieceLog2Of(h));
     if (h.coder == CoderArith) return arithDecode(data, bytes, ints.data(), ints.size(), pieceLog2Of(h));
     return riceDecode(data, bytes, ints.data(), ints.size());
 }
 
 bool decodeIq(const uint8_t* payload, size_t n, IqHeader& h, std::vector<cfloat>& samples, const Packing* packing)
 {
+    if (!readIqHeader(payload, n, h)) return false;
+    if (h.codec == CodecPns) {
+        if (h.count == 0 || h.count > MaxBlockSamples || !std::isfinite(h.step) || !(h.step > 0) || !std::isfinite(h.floorDb)) return false;
+        if (h.transformLog2 < MinTransformLog2 || h.transformLog2 > MaxTransformLog2) return false;
+        const size_t N = size_t(1) << h.transformLog2;
+        if (h.count % N != 0) return false;
+        if (h.coder != CoderRice && h.coder != CoderArith && h.coder != CoderArith2) return false;
+
+        const uint8_t* data = payload + IqHeaderSize;
+        size_t bytes = n - IqHeaderSize;
+        std::vector<uint8_t> unwrapped;
+        if (h.wrap != WrapNone) {
+            const Wrapper* w = packing ? packing->find(h.wrap) : nullptr;
+            if (!w || bytes < 4) return false;
+            const size_t length = get32(data);
+            if (length == 0 || length > maxCoderBytes(h.count)) return false;
+            unwrapped.resize(length);
+            if (!w->decompress(data + 4, bytes - 4, unwrapped.data(), length)) return false;
+            data = unwrapped.data();
+            bytes = length;
+        }
+        if (bytes < 4) return false;
+        const uint8_t nBands = data[0];
+        if (nBands == 0 || (N % nBands) != 0) return false;
+        const size_t bandW = N / nBands;
+        if (bytes < size_t(2) + nBands + 2) return false;
+        const int8_t* bandDb = reinterpret_cast<const int8_t*>(data + 2);
+        const uint16_t maskLen = get16(data + 2 + nBands);
+        const size_t maskOff = size_t(2) + nBands + 2;
+        if (maskLen < 5 || maskOff + maskLen > bytes) return false;
+
+        std::vector<uint8_t> active(N, 0);
+        if (!arithMaskDecode(data + maskOff, maskLen, active.data(), N)) return false;
+
+        std::vector<size_t> activeIdx;
+        activeIdx.reserve(N / 4);
+        for (size_t k = 0; k < N; k++) if (active[k]) activeIdx.push_back(k);
+
+        const size_t P = h.count / N;
+        const size_t K = activeIdx.size();
+        std::vector<int32_t> activeInts(2 * P * K);
+        if (!activeInts.empty()) {
+            const uint8_t* body = data + maskOff + maskLen;
+            const size_t bodyLen = bytes - (maskOff + maskLen);
+            bool ok = false;
+            if (h.coder == CoderArith2) ok = arith2Decode(body, bodyLen, activeInts.data(), activeInts.size(), 0);
+            else if (h.coder == CoderArith) ok = arithDecode(body, bodyLen, activeInts.data(), activeInts.size(), 0);
+            else ok = riceDecode(body, bodyLen, activeInts.data(), activeInts.size());
+            if (!ok) return false;
+        }
+
+        // Reconstruct frequency-domain pieces: active bins exact, quiet bins synthesized per band
+        std::vector<std::complex<double>> w(h.count, {0.0, 0.0});
+        const double floorLin = std::pow(10.0, double(h.floorDb) / 10.0);
+        std::vector<double> bandSigma(nBands, 0.0);
+        for (size_t b = 0; b < nBands; b++) {
+            if (bandDb[b] != -128)
+                bandSigma[b] = std::sqrt(floorLin * std::pow(10.0, (double(bandDb[b]) * 0.5) / 10.0) * 0.5);
+        }
+        uint64_t rng = h.sampleIndex ^ 0x9E3779B97F4A7C15ull;
+        for (size_t p = 0; p < P; p++) {
+            for (size_t k = 0; k < N; k++) {
+                if (!active[k]) {
+                    const double sig = bandSigma[k / bandW];
+                    if (sig > 0.0) w[p * N + k] = {sig * pnsGauss(rng), sig * pnsGauss(rng)};
+                }
+            }
+        }
+        size_t inAt = 0;
+        for (size_t p = 0; p < P; p++) {
+            for (size_t k : activeIdx) {
+                w[p * N + k] = {double(activeInts[inAt]) * double(h.step), double(activeInts[inAt + 1]) * double(h.step)};
+                inAt += 2;
+            }
+        }
+        transformPieces(w, N, true);
+        samples.resize(h.count);
+        for (size_t i = 0; i < w.size(); i++) samples[i] = cfloat(float(w[i].real()), float(w[i].imag()));
+        return true;
+    }
+
     std::vector<int32_t> q;
     if (!decodeIqInts(payload, n, h, q, packing)) return false;
     samples.resize(h.count);

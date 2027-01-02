@@ -1341,7 +1341,8 @@ TEST(infoListsThePackingsOnOffer)
         ServerProcess server;
         Session s;
         CHECK(s.open(server.port()));
-        CHECK(Session::get(s.info, "iq_coders") == "rice,arith");
+        CHECK(Session::get(s.info, "iq_coders") == "rice,arith,arith2");
+        CHECK(Session::get(s.info, "iq_lossy") == "none,pns");
         std::string wraps = "none";
         for (const auto& w : oss::systemPacking().wrappers) if (w.id != oss::WrapXz) wraps += std::string(",") + w.name;
         CHECK(Session::get(s.info, "iq_wraps") == wraps);
@@ -1630,9 +1631,44 @@ TEST(ossCliSaysWhenItsPackingWasRefused)
 
 TEST(ossCliRefusesAPackingThereIsNoNameFor)
 {
-    for (const char* option : {"--coder", "--wrap"}) {
+    for (const char* option : {"--coder", "--wrap", "--lossy"}) {
         const auto [code, text] = ossCli(std::string("127.0.0.1:1 ") + option + " bogus");
         CHECK(code == 2);
         CHECK(text.find(std::string(option) + " bogus") != std::string::npos);
     }
+}
+
+TEST(perClientQualityArith2AndPnsWorkTogether)
+{
+    ServerProcess server;
+    Session a, b, c;
+    CHECK(a.hello(server.port(), {{"name", "a"}, {"iq_coders", "rice,arith,arith2"}, {"iq_coder", "arith2"}}));
+    CHECK(b.hello(server.port(), {{"name", "b"}, {"iq_coders", "rice,arith,arith2"}, {"iq_coder", "arith2"}, {"iq_quality", "floor:-3"}}));
+    CHECK(c.hello(server.port(), {{"name", "c"}, {"iq_coders", "rice,arith,arith2"}, {"iq_coder", "arith2"}, {"iq_lossy", "none,pns"}, {"iq_rep", "pns"}}));
+    CHECK(a.set({}) && b.set({}) && c.set({}));
+    CHECK(Session::get(a.state, "iq_coder") == "arith2" && Session::get(a.state, "iq_rep") == "none");
+    CHECK(Session::get(b.state, "iq_quality") == "floor:-3");
+    CHECK(Session::get(c.state, "iq_rep") == "pns");
+
+    CHECK(a.start({{"rate", "192000"}}));
+    CHECK(b.start({}));
+    CHECK(c.start({}));
+
+    const auto deadline = steady_clock::now() + seconds(8);
+    while ((a.blocks.size() < 5 || b.blocks.size() < 5 || c.blocks.size() < 5) && steady_clock::now() < deadline) {
+        a.step(0.05);
+        b.step(0.05);
+        c.step(0.05);
+    }
+    CHECK(a.blocks.size() >= 5 && b.blocks.size() >= 5 && c.blocks.size() >= 5);
+    CHECK(std::find(a.order.begin(), a.order.end(), "bad iq") == a.order.end());
+    CHECK(std::find(b.order.begin(), b.order.end(), "bad iq") == b.order.end());
+    CHECK(std::find(c.order.begin(), c.order.end(), "bad iq") == c.order.end());
+    CHECK(std::any_of(a.blocks.begin(), a.blocks.end(), [](const Block& x) { return x.h.coder == oss::CoderArith2; }));
+    CHECK(std::any_of(b.blocks.begin(), b.blocks.end(), [](const Block& x) { return x.h.coder == oss::CoderArith2; }));
+    CHECK(std::any_of(c.blocks.begin(), c.blocks.end(), [](const Block& x) { return x.h.codec == oss::CodecPns && x.h.coder == oss::CoderArith2; }));
+    // Per-client floor:-3 step should be coarser than radio-wide floor:6 step
+    const auto& ba = a.blocks.back();
+    const auto& bb = b.blocks.back();
+    CHECK_MSG(bb.h.step > ba.h.step * 1.5f, "per-client floor:-3 step %.5f should be coarser than floor:6 step %.5f", bb.h.step, ba.h.step);
 }

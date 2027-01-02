@@ -126,7 +126,7 @@ TEST(qualityParsesItsTwoForms)
     CHECK(b && b->kind == oss::Quality::Bits && b->value == 16);
     CHECK(c && c->value == 0);
     CHECK(oss::toString(*a) == "floor:6" && oss::toString(*b) == "bits:16");
-    for (const char* bad : {"", "floor", "floor:", "bits:3", "bits:25", "floor:-7", "floor:41", "float", "bits:sixteen", "floor:6x"})
+    for (const char* bad : {"", "floor", "floor:", "bits:3", "bits:25", "floor:-10", "floor:41", "float", "bits:sixteen", "floor:6x"})
         CHECK_MSG(!oss::parseQuality(bad), "'%s'", bad);
 }
 
