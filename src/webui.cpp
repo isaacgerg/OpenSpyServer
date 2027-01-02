@@ -494,7 +494,7 @@ body{padding:12px}
 <section id="clients-panel" class="live" style="overflow-x:auto">
   <h2>Connected Clients</h2>
   <table id="clients-table">
-    <thead><tr><th>Peer and location</th><th>Name</th><th>Listening to</th><th>Format</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Samples today</th><th>Daily budget</th><th>Action</th></tr></thead>
+    <thead><tr><th>Peer and location</th><th>Name</th><th>Listening to</th><th>Format and codec</th><th>Control</th><th>Rate</th><th>Bitrate</th><th>Dropped</th><th>Queue</th><th>Samples today</th><th>Daily budget</th><th>Action</th></tr></thead>
     <tbody id="clients"><tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr></tbody>
   </table>
 </section>
@@ -818,7 +818,7 @@ function render(s){
       {wide:1,html:'<span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small>'},
       {l:'Name',html:esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small>'},
       {l:'Listening to',html:tunedText(c)},
-      {l:'Format',html:esc(c.format||'-')+(c.packing&&c.packing!=='rice'?' · '+esc(c.packing.replace('+',' + ')):'')+'<br><small>'+esc(c.protocol)+'</small>'},
+      {l:'Format and codec',html:esc(c.format||'-')+'<br><small>'+(c.packing?'Codec: '+esc(c.packing.replace('+',' + '))+' · ':'')+esc(c.protocol)+'</small>'},
       {l:'Control',html:c.can_control?'<span class="holder">Controls the radio</span>':'Listens'},
       {l:'Rate',html:(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')},
       {l:'Bitrate',html:fmtRate(c.tx_mbps)},

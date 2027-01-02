@@ -603,6 +603,7 @@ TEST(webDashboardSseAndLiveSettingsControlWorkOnSamePort)
     CHECK(html.find("EventSource('/events')") != std::string::npos);
     CHECK(html.find("id=\"clock\"") != std::string::npos);                 // the button for UTC or local times
     CHECK(html.find("giveControl(") != std::string::npos && html.find(">Give control<") != std::string::npos);   // beside Disconnect, for each client
+    CHECK(html.find("<th>Format and codec</th>") != std::string::npos && html.find("'Codec: '") != std::string::npos);   // every client's coder, rice too
 
     // GET /api/state returns JSON with connected OSS client
     const std::string stateJson = httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
