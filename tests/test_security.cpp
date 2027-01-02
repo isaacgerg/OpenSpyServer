@@ -301,7 +301,7 @@ TEST(anotherSiteCannotUseTheOwnersBrowser)
     ServerProcess server;
     const std::string body = "{\"centre_hz\":7150000}", plain = "Content-Type: text/plain\r\n";
     const std::string evil = "Host: 192.168.1.50\r\nOrigin: http://evil.example\r\n", rebound = "Host: evil.example\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\n";
-    for (const std::string path : {"/api/settings", "/api/disconnect", "/api/directory", "/api/bans", "/api/usage"}) {
+    for (const std::string path : {"/api/settings", "/api/disconnect", "/api/control", "/api/directory", "/api/bans", "/api/usage"}) {
         CHECK_MSG(has(http(server.port(), post(path, body, evil + plain)), "403 Forbidden"), "%s from another site", path.c_str());
         CHECK_MSG(has(http(server.port(), post(path, body, rebound)), "403 Forbidden"), "%s under another name", path.c_str());
         CHECK_MSG(has(http(server.port(), post(path, body, "Host: 192.168.1.50\r\nOrigin: null\r\n" + plain)), "403 Forbidden"), "%s from a page without a site", path.c_str());
@@ -347,7 +347,7 @@ TEST(aTokenIsNeededWhereOneIsSet)
 {
     ServerProcess server({"--web-token", "right"});
     const std::string b = "{\"centre_hz\":7150000}", h = "Host: localhost\r\nContent-Type: application/json\r\n";
-    for (const std::string path : {"/api/settings", "/api/disconnect", "/api/directory", "/api/bans", "/api/usage"}) {
+    for (const std::string path : {"/api/settings", "/api/disconnect", "/api/control", "/api/directory", "/api/bans", "/api/usage"}) {
         CHECK_MSG(has(http(server.port(), post(path, b, h)), "401 Unauthorized"), "%s", path.c_str());
         CHECK_MSG(has(http(server.port(), post(path, b, h + "Authorization: Bearer wrong\r\n")), "401 Unauthorized"), "%s", path.c_str());
     }
@@ -545,4 +545,6 @@ TEST(settingsThatCannotBeSavedAreStillUsed)
     CHECK(has(http(server.port(), post("/api/settings", "{\"allow_control\":false,\"centre_hz\":7150000}", h)), "\"centre_hz\":7150000"));
     CHECK(has(server.log(), "cannot save settings"));
     CHECK(has(http(server.port(), post("/api/disconnect", "{\"id\":999}", h)), "404 Not Found"));
+    CHECK(has(http(server.port(), post("/api/control", "{\"id\":999}", h)), "404 Not Found"));
+    CHECK(has(http(server.port(), post("/api/control", "{}", h)), "404 Not Found"));
 }

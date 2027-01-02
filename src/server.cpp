@@ -477,8 +477,9 @@ private:
     std::string mcpJson() const;
     bool mayControl(const Conn& c) const
     {
-        return c.isSdrClient() && !c.dead && (c.ws ? wsTune_ && listing_.outsideTune : c.home || listing_.outsideTune);
+        return c.isSdrClient() && !c.dead && (c.id == granted_ || allowedBySettings(c));
     }
+    bool allowedBySettings(const Conn& c) const { return c.ws ? wsTune_ && listing_.outsideTune : c.home || listing_.outsideTune; }
     void chooseController();
     int outsideCount(const std::string& address = {}) const;
     Tuning wantedTuning(const Conn& c) const { return held_ && held_->id == c.id ? held_->tuning : tuning_; }
@@ -534,6 +535,7 @@ private:
     int radioFailures_ = 0;          // starts that failed in a row
     std::vector<std::unique_ptr<Conn>> conns_;
     uint64_t nextId_ = 1, controller_ = 0;
+    uint64_t granted_ = 0;               // the client the owner gave control to, whatever the settings say; 0 for none
     bool wsEnabled_ = false;         // browser (WebSocket) clients, switched on the status page
     bool wsTune_ = false;            // and whether they may tune (only when listeners from outside may)
     bool mcpEnabled_ = false;        // the MCP endpoint, switched on the status page
@@ -1682,6 +1684,30 @@ void Server::readHttp(Conn& c)
             pushString(c, web::httpResponse(200, "OK", "application/json", usageJson()));
         }
         c.closeAfterFlush = true;
+    } else if (req.method == "POST" && req.path == "/api/control") {
+        if (webAllowed(c, req, true)) {
+            std::map<std::string, std::string> kv;
+            Conn* target = nullptr;
+            if (web::parseFlatJsonObject(req.body, kv) && kv.count("id")) {
+                const uint64_t targetId = std::strtoull(kv["id"].c_str(), nullptr, 10);
+                for (auto& other : conns_)
+                    if (!other->dead && other->isSdrClient() && other->id == targetId) target = other.get();
+            }
+            if (!target) {
+                pushString(c, web::httpResponse(404, "Not Found", "application/json", "{\"error\":\"client not found\"}"));
+            } else if (!allowControl_) {
+                pushString(c, web::httpResponse(409, "Conflict", "application/json", "{\"error\":\"client control is locked\"}"));
+            } else {
+                granted_ = allowedBySettings(*target) ? 0 : target->id;    // the settings decide again once it has gone
+                controller_ = target->id;
+                held_.reset();
+                broadcastControlChange();
+                logLine("info", "client %s (%s) given control via Web UI", target->peer.c_str(), target->name.c_str());
+                recordEvent(c.peer, "gave control to " + target->peer + " (" + target->name + ")");
+                pushString(c, web::httpResponse(200, "OK", "application/json", web::serializeStateJson(buildSnapshot())));
+            }
+            c.closeAfterFlush = true;
+        }
     } else if (req.method == "POST" && req.path == "/api/disconnect") {
         if (webAllowed(c, req, true)) {
             std::map<std::string, std::string> kv;
@@ -2840,6 +2866,7 @@ void Server::dropDead()
         }
         net::close((*it)->fd);
         if (controller_ == (*it)->id) controller_ = 0;
+        if (granted_ == (*it)->id) granted_ = 0;
         it = conns_.erase(it);
         changed = true;
     }

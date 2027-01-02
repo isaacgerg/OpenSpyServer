@@ -823,6 +823,21 @@ static std::string postDirectory(uint16_t port, const std::string& body)
     return httpExchange(port, "POST /api/directory HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
                                   std::to_string(body.size()) + "\r\n\r\n" + body);
 }
+static std::string postTo(uint16_t port, const std::string& path, const std::string& body)
+{
+    return httpExchange(port, "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                                  std::to_string(body.size()) + "\r\n\r\n" + body);
+}
+static std::string giveControl(uint16_t port, uint64_t id) { return postTo(port, "/api/control", "{\"id\":" + std::to_string(id) + "}"); }
+/// From the state JSON: the id of the client whose peer starts so (0 if there is none), and whether it controls the radio.
+static std::pair<uint64_t, bool> clientOf(const std::string& state, const std::string& peerPrefix)
+{
+    const size_t peer = state.find("\"peer\":\"" + peerPrefix);
+    if (peer == std::string::npos) return {0, false};
+    const size_t id = state.rfind("\"id\":", peer), can = state.find("\"can_control\":", peer);
+    if (id == std::string::npos || can == std::string::npos) return {0, false};
+    return {std::strtoull(state.c_str() + id + 5, nullptr, 10), state.compare(can + 14, 4, "true") == 0};
+}
 static std::string getDirectory(uint16_t port) { return httpExchange(port, "GET /api/directory HTTP/1.1\r\nHost: localhost\r\n\r\n"); }
 
 /// A SpyServer client coming from `ip` (any 127.x address works on Linux). control: 1 or 0 from its first
@@ -956,6 +971,47 @@ TEST(listenersFromOutsideCannotTuneOrTakeEveryPlace)
     CHECK(third.control == 0);
     CHECK(postDirectory(server.port(), "{\"directory_outside_tune\":true}").find("200 OK") != std::string::npos);
     { SpyFrom fourth("127.0.0.1", server.port()); CHECK(fourth.control == 0); }   // home still has it
+}
+
+TEST(theOwnerGivesControlToAnyClient)
+{
+    ServerProcess server({"--outside", "127.0.0.2"});
+    SpyFrom home("127.0.0.1", server.port());
+    SpyFrom stranger("127.0.0.2", server.port());
+    CHECK(home.control == 1 && stranger.control == 0);
+    auto st = [&] { return httpExchange(server.port(), "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n"); };
+    const uint64_t strangerId = clientOf(st(), "127.0.0.2:").first, homeId = clientOf(st(), "127.0.0.1:").first;
+    CHECK(strangerId && homeId);
+
+    CHECK(giveControl(server.port(), 999999).find("404 Not Found") != std::string::npos);
+    CHECK(clientOf(st(), "127.0.0.1:").second);                          // control did not move
+
+    CHECK(giveControl(server.port(), strangerId).find("200 OK") != std::string::npos);
+    CHECK(clientOf(st(), "127.0.0.2:").second && !clientOf(st(), "127.0.0.1:").second);
+    CHECK(stranger.nextControl() == 1 && home.nextControl() == 0);       // and both were told
+
+    // saving the settings that exclude it does not take it away
+    CHECK(postDirectory(server.port(), "{\"directory_outside_max\":100}").find("200 OK") != std::string::npos);
+    CHECK(clientOf(st(), "127.0.0.2:").second);
+
+    // locked: nobody controls, and control cannot be given
+    CHECK(postTo(server.port(), "/api/settings", "{\"allow_control\":false}").find("200 OK") != std::string::npos);
+    CHECK(!clientOf(st(), "127.0.0.2:").second);
+    CHECK(giveControl(server.port(), homeId).find("409") != std::string::npos);
+    CHECK(postTo(server.port(), "/api/settings", "{\"allow_control\":true}").find("200 OK") != std::string::npos);
+    CHECK(clientOf(st(), "127.0.0.2:").second);                          // the grant outlived the lock
+
+    // given back to a client the settings allow
+    CHECK(giveControl(server.port(), homeId).find("200 OK") != std::string::npos);
+    CHECK(clientOf(st(), "127.0.0.1:").second && !clientOf(st(), "127.0.0.2:").second);
+
+    // granted again, then it leaves: control returns to home, and the next stranger inherits nothing
+    CHECK(giveControl(server.port(), strangerId).find("200 OK") != std::string::npos);
+    close(stranger.fd); stranger.fd = -1;
+    std::this_thread::sleep_for(300ms);
+    CHECK(clientOf(st(), "127.0.0.1:").second);
+    SpyFrom next("127.0.0.2", server.port());
+    CHECK(next.control == 0);
 }
 
 TEST(aPlaceIsKeptForHomeAndTheWebPageIsClosedToStrangers)
