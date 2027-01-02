@@ -396,6 +396,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .quiet:hover:not(:disabled){border-color:var(--muted)}
 td .btn-sm+.btn-sm{margin-left:6px}
 td.act{white-space:nowrap}
+.acts{display:inline-flex;flex-wrap:wrap;gap:4px 6px}
+.acts .btn-sm+.btn-sm{margin-left:0}
 td small{color:var(--muted)}
 dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:18px;max-width:400px}
 dialog::backdrop{background:rgba(0,0,0,.6)}
@@ -690,7 +692,7 @@ function render(s){
   const fmtRate=mbps=>mbps>=1?mbps.toFixed(2)+' Mbps':(mbps*1000).toFixed(0)+' kbps';
   const tb=$('clients');
   if(!s.clients||!s.clients.length){setList(tb,'<tr><td colspan="12" style="color:var(--muted)">No clients connected</td></tr>');}
-  else{setList(tb,s.clients.map(c=>'<tr><td><span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small></td><td>'+esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small></td><td>'+tunedText(c)+'</td><td>'+esc(c.format||'-')+(c.packing&&c.packing!=='rice'?' · '+esc(c.packing.replace('+',' + ')):'')+'<br><small>'+esc(c.protocol)+'</small></td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></td></tr>').join(''));}
+  else{setList(tb,s.clients.map(c=>'<tr><td><span style="white-space:nowrap"><span class="swatch" style="background:'+c.color+'"></span>'+esc(c.peer)+'</span><br><small style="color:var(--muted)">'+(c.home?'Home network':esc(c.place||'Location unknown'))+'</small></td><td>'+esc(c.name)+'<br><small>for '+(c.connected_sec<60?'under a minute':fmtTime(c.connected_sec))+'</small></td><td>'+tunedText(c)+'</td><td>'+esc(c.format||'-')+(c.packing&&c.packing!=='rice'?' · '+esc(c.packing.replace('+',' + ')):'')+'<br><small>'+esc(c.protocol)+'</small></td><td>'+(c.can_control?'Yes':'No')+'</td><td>'+(c.rate/1e3).toFixed(1)+' kS/s'+(c.decimation?(' (/'+(1<<c.decimation)+')'):'')+'</td><td>'+fmtRate(c.tx_mbps)+'</td><td>'+c.dropped_samples+'</td><td>'+c.queue_fill_pct.toFixed(0)+'%</td><td>'+fmtSamples(c.samples_today)+'</td><td>'+budgetText(c,s)+'</td><td><span class="acts"><button type="button" class="btn-sm quiet" '+(s.read_only||!s.allow_control||c.can_control?'disabled ':'')+'title="'+(c.can_control?'This client has control of the radio':!s.allow_control?'Client Control is locked':'Let this client tune the radio, whatever the settings for outside and browser clients say')+'" onclick="giveControl('+c.id+')">Give control</button><button type="button" class="btn-sm" '+(s.read_only?'disabled ':'')+'onclick="disconnectClient('+c.id+')">Disconnect</button></span></td></tr>').join(''));}
   renderTrafficChart(s.clients||[]);
   if(s.events&&s.events.length)renderLog(s.events);
 }
@@ -797,17 +799,19 @@ function renderTrafficChart(clients){
   svg.innerHTML=out;
   leg.innerHTML=legItems.join('');
 }
-async function disconnectClient(id){
+async function clientAction(path,id,done){
   const headers={'Content-Type':'application/json'};
   const tok=$('token').value.trim();
   if(tok)headers['Authorization']='Bearer '+tok;
   try{
-    const r=await fetch('/api/disconnect',{method:'POST',headers,body:JSON.stringify({id})});
+    const r=await fetch(path,{method:'POST',headers,body:JSON.stringify({id})});
     const txt=await r.text();
-    $('msg').textContent=r.ok?'Client #'+id+' disconnected.':'Error '+r.status+': '+txt;
+    $('msg').textContent=r.ok?'Client #'+id+' '+done:'Error '+r.status+': '+txt;
     if(r.ok)render(JSON.parse(txt));
   }catch(err){$('msg').textContent='Request failed: '+err;}
 }
+function disconnectClient(id){return clientAction('/api/disconnect',id,'disconnected.');}
+function giveControl(id){return clientAction('/api/control',id,'now controls the radio.');}
 form.addEventListener('submit',async e=>{
   e.preventDefault();
   const payload={

@@ -70,7 +70,8 @@ library is in this repository, and [the protocol is documented](docs/PROTOCOL.md
   it was received with.
 * SDR# and other SpyServer clients connect to the same port as OpenShannon clients.
 * A [status page](#status-page) in the browser shows the band, who is connected, where they are and what they listen to.
-  It also changes the radio settings and disconnects clients.
+  It also changes the radio settings, disconnects clients and gives control of the radio to a client of your choice,
+  whatever the settings for outside and browser clients say.
 * The status page has a [chart of listening time](#listening-by-hour-and-frequency) by hour of the day and frequency
   band, and a [world map](#visitors-and-daily-budgets) of the outside addresses that connected since midnight.
 * An outside address can be banned on the status page. Its connections are closed and new ones are refused until the
