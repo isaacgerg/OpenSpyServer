@@ -536,6 +536,7 @@ private:
     std::vector<std::unique_ptr<Conn>> conns_;
     uint64_t nextId_ = 1, controller_ = 0;
     uint64_t granted_ = 0;               // the client the owner gave control to, whatever the settings say; 0 for none
+    uint64_t given_ = 0;                 // the client the owner last handed control to, for the page to offer taking it back
     bool wsEnabled_ = false;         // browser (WebSocket) clients, switched on the status page
     bool wsTune_ = false;            // and whether they may tune (only when listeners from outside may)
     bool mcpEnabled_ = false;        // the MCP endpoint, switched on the status page
@@ -1688,18 +1689,28 @@ void Server::readHttp(Conn& c)
         if (webAllowed(c, req, true)) {
             std::map<std::string, std::string> kv;
             Conn* target = nullptr;
+            bool release = false;                                       // {"id":0}: the settings choose again
             if (web::parseFlatJsonObject(req.body, kv) && kv.count("id")) {
                 const uint64_t targetId = std::strtoull(kv["id"].c_str(), nullptr, 10);
+                release = kv["id"] == "0";
                 for (auto& other : conns_)
                     if (!other->dead && other->isSdrClient() && other->id == targetId) target = other.get();
             }
-            if (!target) {
+            if (release) {
+                granted_ = given_ = controller_ = 0;
+                held_.reset();
+                chooseController();
+                broadcastControlChange();
+                logLine("info", "control taken back via Web UI");
+                recordEvent(c.peer, "took control back");
+                pushString(c, web::httpResponse(200, "OK", "application/json", web::serializeStateJson(buildSnapshot())));
+            } else if (!target) {
                 pushString(c, web::httpResponse(404, "Not Found", "application/json", "{\"error\":\"client not found\"}"));
             } else if (!allowControl_) {
                 pushString(c, web::httpResponse(409, "Conflict", "application/json", "{\"error\":\"client control is locked\"}"));
             } else {
                 granted_ = allowedBySettings(*target) ? 0 : target->id;    // the settings decide again once it has gone
-                controller_ = target->id;
+                controller_ = given_ = target->id;
                 held_.reset();
                 broadcastControlChange();
                 logLine("info", "client %s (%s) given control via Web UI", target->peer.c_str(), target->name.c_str());
@@ -1824,6 +1835,7 @@ web::StateSnapshot Server::buildSnapshot(bool addresses) const
             if (c->wrap != WrapNone) cs.packing += std::string("+") + wrapName(c->wrap);
         }
         cs.canControl = canControl(*c);
+        cs.controlGiven = c->id == given_ && controller_ == c->id;
         cs.home = c->home;
         cs.fftOnly = c->proto == WireProtocol::SpyServer && c->spy.streamingMode == spy::ModeFftOnly;
         { const auto use = budget_.of(c->address()); cs.samplesToday = use.samples; cs.budgetUsed = use.counted; }
@@ -2296,7 +2308,8 @@ std::string Server::visitorsJson(int64_t since)
         const Visitors::Visitor v = Visitors::since(whole, since);
         if (v.hours.empty()) continue;
         rows += std::string(rows.empty() ? "" : ",") + "{\"ip\":\"" + web::jsonEscape(ip) + "\"" + text("name", v.name) + text("kind", toString(v.kind)) +
-                ",\"count\":" + std::to_string(v.count()) + ",\"first\":" + std::to_string(v.first()) + ",\"last\":" + std::to_string(v.last());
+                ",\"count\":" + std::to_string(v.count()) + ",\"first\":" + std::to_string(v.first()) + ",\"last\":" + std::to_string(v.last()) +
+                ",\"home\":" + (directory::isHomeAddress(ip, opt_.outside) ? "true" : "false");   // home addresses cannot be banned
         if (const auto at = places_.find(ip); at != places_.end() && at->second) {
             char where[64];
             std::snprintf(where, sizeof where, ",\"lat\":%.4f,\"lon\":%.4f", at->second->latitude, at->second->longitude);

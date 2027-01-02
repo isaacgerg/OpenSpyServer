@@ -991,6 +991,18 @@ TEST(theOwnerGivesControlToAnyClient)
     CHECK(clientOf(st(), "127.0.0.2:").second && !clientOf(st(), "127.0.0.1:").second);
     CHECK(stranger.nextControl() == 1 && home.nextControl() == 0);       // and both were told
 
+    CHECK(st().find("\"control_given\":true") != std::string::npos);    // the page can tell it was handed over
+    const std::string seen = httpExchange(server.port(), "GET /api/visitors HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const size_t out = seen.find("\"ip\":\"127.0.0.2\"");
+    CHECK(out != std::string::npos && seen.compare(seen.find("\"home\":", out), 12, "\"home\":false") == 0);   // so the page offers Ban by what the server says
+
+    // taken back: the settings choose again
+    CHECK(giveControl(server.port(), 0).find("200 OK") != std::string::npos);
+    CHECK(clientOf(st(), "127.0.0.1:").second && !clientOf(st(), "127.0.0.2:").second);
+    CHECK(st().find("\"control_given\":true") == std::string::npos);
+    CHECK(giveControl(server.port(), strangerId).find("200 OK") != std::string::npos);
+    CHECK(stranger.nextControl() == 0 && stranger.nextControl() == 1);   // told of both changes
+
     // saving the settings that exclude it does not take it away
     CHECK(postDirectory(server.port(), "{\"directory_outside_max\":100}").find("200 OK") != std::string::npos);
     CHECK(clientOf(st(), "127.0.0.2:").second);
